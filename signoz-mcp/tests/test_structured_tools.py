@@ -44,8 +44,8 @@ def test_search_logs_builds_scoped_paginated_query():
     assert "resources_string['deployment.environment'] = 'production'" in sql
     assert "resources_string['k8s.deployment.name'] = 'dify-api-oltp'" in sql
     assert "attributes_string['tenant_id'] = 'tenant-123'" in sql
-    assert "severity_text = 'ERROR'" in sql
-    assert "body LIKE '%sandbox%'" in sql
+    assert "lower(severity_text) IN ('error')" in sql
+    assert "positionCaseInsensitive(body, 'sandbox') > 0" in sql
     assert "LIMIT 20 OFFSET 40" in sql
     assert "AS timestamp," not in sql
     assert "AS timestamp_utc" in sql
@@ -114,7 +114,7 @@ def test_aggregate_logs_counts_by_deployment():
     sql = args[1]
     assert "count() AS value" in sql
     assert "resources_string['k8s.deployment.name'] AS `k8s.deployment.name`" in sql
-    assert "severity_text = 'ERROR'" in sql
+    assert "lower(severity_text) IN ('error')" in sql
     assert args[-2:] == ["--hours", "0.5"]
 
 
@@ -393,3 +393,73 @@ def test_search_logs_compact_defaults_on_and_can_be_disabled():
     assert raw.postprocess is None
     with pytest.raises(ValueError, match="compact"):
         build_structured_plan("signoz_search_logs", {"compact": "maybe"}, settings=_settings())
+
+
+@pytest.mark.parametrize("tool", ["signoz_search_logs", "signoz_aggregate_logs"])
+@pytest.mark.parametrize("severity", ["Error, WARN", ["Warn", "ERROR"]])
+def test_log_service_attribute_severity_and_text_filters(tool, severity):
+    args = {"service": "api", "attributes": {"app_id": "app", "workflow_run_id": "run'7"},
+            "severity": severity, "searchText": "WoRK_%"}
+    sql = build_structured_sz_args(tool, args, settings=_settings())[1]
+    assert "resources_string['service.name'] = 'api'" in sql
+    assert "attributes_string['app_id'] = 'app'" in sql
+    assert r"attributes_string['workflow_run_id'] = 'run\'7'" in sql
+    assert "lower(severity_text) IN ('error', 'warn')" in sql
+    assert "positionCaseInsensitive(body, 'WoRK_%') > 0" in sql
+    case_sensitive = build_structured_sz_args(tool, {**args, "caseSensitive": True}, settings=_settings())[1]
+    assert "position(body, 'WoRK_%') > 0" in case_sensitive
+
+
+@pytest.mark.parametrize("tool", ["signoz_search_traces", "signoz_aggregate_traces"])
+@pytest.mark.parametrize("status, clause", [("5XX", "BETWEEN 500 AND 599"), ("4xx", "BETWEEN 400 AND 499"), (502, "= 502")])
+def test_trace_duration_http_and_attribute_filters(tool, status, clause):
+    args = {"minDurationMs": "2.125", "maxDurationMs": 5, "minDuration": 1000,
+            "httpStatus": status, "httpUrlContains": "/v1/_%", "attributes": {"dify.app_id": ""}}
+    sql = build_structured_sz_args(tool, args, settings=_settings())[1]
+    assert "duration_nano >= 2125000" in sql and "duration_nano >= 1000" in sql
+    assert "duration_nano <= 5000000" in sql
+    assert f"toUInt16OrNull(toString(response_status_code)) {clause}" in sql
+    assert "position(http_url, '/v1/_%') > 0" in sql
+    assert "mapContains(attributes_string, 'dify.app_id')" in sql
+    assert "attributes_string['dify.app_id'] = ''" in sql
+
+
+@pytest.mark.parametrize("args, message", [
+    ({"attributes": {"app_id": 42}}, "attributes"),
+    ({"attributes": {"a']": "x"}}, "attribute keys"),
+    ({"httpStatus": "5xx OR 1"}, "httpStatus"),
+    ({"minDurationMs": "Infinity"}, "minDurationMs"),
+    ({"maxDurationMs": -1}, "maxDurationMs"),
+])
+def test_trace_filter_arguments_are_validated(args, message):
+    with pytest.raises(ValueError, match=message):
+        build_structured_sz_args("signoz_search_traces", args, settings=_settings())
+
+
+@pytest.mark.parametrize("tool", ["signoz_get_trace_details", "signoz_search_traces"])
+def test_trace_compaction_and_duration_fields(tool):
+    args = {"traceId": "a" * 32}
+    plan = build_structured_plan(tool, args, settings=_settings())
+    assert "duration_nano / 1000000 AS duration_ms" in plan.args[1]
+    input_rows = [
+        {"span_id": "1", "duration_ms": 2.5, "resources_string": {"host.ip": "a", "service.name": "api"},
+         "attributes_string": {"empty": "", "process.pid": "4", "app_id": "app"}},
+        {"span_id": "2", "resources_string": '{"service.name":"api","host.ip":"b"}'},
+        {"span_id": "3", "resources_string": {"service.name": "web"}},
+    ]
+    rows, meta = plan.postprocess(input_rows)
+    assert rows[0] == {"span_id": "1", "duration_ms": 2.5, "attributes_string": {"app_id": "app"}, "resourcesRef": 0}
+    assert rows[1] == {"span_id": "2", "resourcesRef": 0}
+    assert rows[2] == input_rows[2]
+    assert meta["resourceSets"] == [{"service.name": "api"}]
+    assert meta["droppedKeys"] == ["host.ip", "process.pid"]
+    assert input_rows[0]["resources_string"]["host.ip"] == "a"
+    assert build_structured_plan(tool, {**args, "compact": False}, settings=_settings()).postprocess is None
+
+
+def test_exact_attribute_matches_keep_literal_time_placeholder_text():
+    sql = build_structured_sz_args(
+        "signoz_search_logs", {"attributes": {"app_id": "{start_ns}"}}, settings=_settings(),
+    )[1]
+    assert r"attributes_string['app_id'] = '\x7bstart_ns}'" in sql
+    assert sql.count("{start_ns}") == 2

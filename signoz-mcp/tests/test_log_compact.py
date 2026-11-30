@@ -83,3 +83,22 @@ def test_compact_passes_through_non_list_data():
 
     assert data == {"unexpected": True}
     assert meta == {"compact": True}
+
+
+def test_log_budget_handles_large_error_and_window_metadata():
+    import json
+
+    from signoz_mcp.log_compact import limit_log_payload
+
+    window = {"start": "2026-10-01T00:00:00Z", "end": "2026-10-02T00:00:00Z"}
+    section = {"data": [{"body": "log"}] * 100, "compaction": {"compact": True},
+               "completedWindows": [window] * 50, "remainingWindows": [window] * 50}
+    payload = {"success": False, "code": "SZ_TIMEOUT", "error": "\x01" * 1500,
+               "partial": section, "suggestion": {"windows": [window] * 12, "message": "shorten the window"}}
+
+    limit_log_payload(payload, section, 1024)
+
+    assert len(json.dumps(payload, ensure_ascii=False)) <= 1024
+    assert section["totalCompletedWindows"] == 50
+    assert payload["suggestion"]["totalWindows"] == 12
+    assert section["compaction"]["truncatedRows"] == 100 - len(section["data"])
