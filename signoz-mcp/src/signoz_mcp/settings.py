@@ -20,6 +20,12 @@ class Settings(BaseSettings):
     max_concurrent_runs: int = Field(default=4, validation_alias="SIGNOZ_MCP_MAX_CONCURRENT_RUNS")
     cache_ttl_seconds: float = Field(default=300.0, validation_alias="SIGNOZ_MCP_CACHE_TTL_SECONDS")
     cache_max_entries: int = Field(default=128, validation_alias="SIGNOZ_MCP_CACHE_MAX_ENTRIES")
+    cache_max_entry_bytes: int = Field(
+        default=512 * 1024, validation_alias="SIGNOZ_MCP_CACHE_MAX_ENTRY_BYTES", ge=0,
+    )
+    cache_max_total_bytes: int = Field(
+        default=16 * 1024 * 1024, validation_alias="SIGNOZ_MCP_CACHE_MAX_TOTAL_BYTES", ge=0,
+    )
     history_cache_ttl_seconds: float = Field(
         default=120.0, validation_alias="SIGNOZ_MCP_HISTORY_CACHE_TTL_SECONDS",
     )
