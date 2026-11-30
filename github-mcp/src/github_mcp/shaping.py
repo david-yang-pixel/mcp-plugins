@@ -117,15 +117,19 @@ def repo_from_api_url(url: Any) -> str | None:
     return "/".join(tail[:2]) if len(tail) >= 2 else None
 
 
+def _compact(data: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in data.items() if value is not None and value != []}
+
+
 def _ref(branch: Any) -> dict[str, Any] | None:
     if not isinstance(branch, dict):
         return None
-    return {
+    return _compact({
         "ref": branch.get("ref"),
         "sha": branch.get("sha"),
         "repo": _get(branch, "repo", "full_name"),
         "label": branch.get("label"),
-    }
+    })
 
 
 def shape_pr(raw: dict[str, Any], *, max_body_chars: int = 8000) -> dict[str, Any]:
@@ -146,7 +150,7 @@ def shape_pr(raw: dict[str, Any], *, max_body_chars: int = 8000) -> dict[str, An
         "assignees": logins(raw.get("assignees")),
         "requested_reviewers": logins(raw.get("requested_reviewers")),
         "requested_teams": [
-            team.get("slug") for team in raw.get("requested_teams") or [] if isinstance(team, dict)
+            team["slug"] for team in raw.get("requested_teams") or [] if isinstance(team, dict) and team.get("slug")
         ],
         "milestone": _get(raw, "milestone", "title"),
         "created_at": raw.get("created_at"),
@@ -164,7 +168,7 @@ def shape_pr(raw: dict[str, Any], *, max_body_chars: int = 8000) -> dict[str, An
         "locked": raw.get("locked"),
     }
     put_text(out, "body", raw.get("body"), max_body_chars)
-    return out
+    return _compact(out)
 
 
 def shape_issue(raw: dict[str, Any], *, max_body_chars: int = 8000) -> dict[str, Any]:
@@ -189,7 +193,7 @@ def shape_issue(raw: dict[str, Any], *, max_body_chars: int = 8000) -> dict[str,
         "html_url": raw.get("html_url"),
     }
     put_text(out, "body", raw.get("body"), max_body_chars)
-    return out
+    return _compact(out)
 
 
 def shape_search_issue(raw: dict[str, Any], *, max_body_chars: int = 300) -> dict[str, Any]:
@@ -213,7 +217,7 @@ def shape_search_issue(raw: dict[str, Any], *, max_body_chars: int = 300) -> dic
         out["draft"] = raw.get("draft")
         out["merged_at"] = pull.get("merged_at")
     put_text(out, "body", raw.get("body"), max_body_chars)
-    return out
+    return _compact(out)
 
 
 def shape_code_item(raw: dict[str, Any]) -> dict[str, Any]:
@@ -232,10 +236,10 @@ def shape_code_item(raw: dict[str, Any]) -> dict[str, Any]:
     fragments = []
     for match in raw.get("text_matches") or []:
         if isinstance(match, dict) and isinstance(match.get("fragment"), str):
-            fragments.append(match["fragment"])
+            fragments.append(match["fragment"][:600])
     if fragments:
         out["fragments"] = fragments
-    return out
+    return _compact(out)
 
 
 def shape_comment(raw: dict[str, Any], *, max_body_chars: int = 2000) -> dict[str, Any]:
@@ -248,7 +252,32 @@ def shape_comment(raw: dict[str, Any], *, max_body_chars: int = 2000) -> dict[st
         "html_url": raw.get("html_url"),
     }
     put_text(out, "body", raw.get("body"), max_body_chars)
-    return out
+    return _compact(out)
+
+
+def shape_review(raw: dict[str, Any], *, max_body_chars: int = 2000) -> dict[str, Any]:
+    out = {
+        "id": raw.get("id"),
+        "user": login(raw.get("user")),
+        "state": raw.get("state"),
+        "submitted_at": raw.get("submitted_at"),
+        "commit_id": raw.get("commit_id"),
+        "html_url": raw.get("html_url"),
+    }
+    put_text(out, "body", raw.get("body"), max_body_chars)
+    return _compact(out)
+
+
+def shape_diff_comment(raw: dict[str, Any], *, max_body_chars: int = 2000) -> dict[str, Any]:
+    out = shape_comment(raw, max_body_chars=max_body_chars)
+    out.update({
+        key: raw.get(key) for key in (
+            "path", "line", "original_line", "side", "start_line", "start_side", "subject_type",
+            "pull_request_review_id", "in_reply_to_id",
+        )
+    })
+    put_text(out, "diff_hunk", raw.get("diff_hunk"), 600)
+    return _compact(out)
 
 
 def shape_file(
@@ -265,8 +294,11 @@ def shape_file(
         out["previous_filename"] = raw.get("previous_filename")
     if include_patch:
         # GitHub omits ``patch`` for binary or very large diffs.
-        put_text(out, "patch", raw.get("patch"), max_patch_chars)
-    return out
+        if raw.get("patch") is None:
+            out["patch_unavailable"] = True
+        else:
+            put_text(out, "patch", raw["patch"], max_patch_chars)
+    return _compact(out)
 
 
 def first_line(text: Any) -> str | None:
@@ -278,14 +310,14 @@ def first_line(text: Any) -> str | None:
 def shape_commit(raw: dict[str, Any]) -> dict[str, Any]:
     commit = raw.get("commit") if isinstance(raw.get("commit"), dict) else {}
     author = commit.get("author") if isinstance(commit.get("author"), dict) else {}
-    return {
+    return _compact({
         "sha": raw.get("sha"),
         "message": first_line(commit.get("message")),
         "author_login": login(raw.get("author")),
         "author_name": author.get("name"),
         "date": author.get("date"),
         "html_url": raw.get("html_url"),
-    }
+    })
 
 
 def shape_release(raw: dict[str, Any], *, max_body_chars: int = 1000) -> dict[str, Any]:
@@ -302,19 +334,19 @@ def shape_release(raw: dict[str, Any], *, max_body_chars: int = 1000) -> dict[st
         "html_url": raw.get("html_url"),
     }
     put_text(out, "body", raw.get("body"), max_body_chars)
-    return out
+    return _compact(out)
 
 
 def shape_release_detail(raw: dict[str, Any], *, max_body_chars: int = 8000) -> dict[str, Any]:
     out = shape_release(raw, max_body_chars=max_body_chars)
     out["assets"] = [
-        {
+        _compact({
             "name": asset.get("name"),
             "size": asset.get("size"),
             "download_count": asset.get("download_count"),
             "content_type": asset.get("content_type"),
-        }
+        })
         for asset in raw.get("assets") or []
         if isinstance(asset, dict)
     ]
-    return out
+    return _compact(out)

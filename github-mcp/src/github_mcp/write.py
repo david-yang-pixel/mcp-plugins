@@ -19,6 +19,7 @@ a branch whose current head was merged through a pull request.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import re
@@ -28,6 +29,7 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
+from . import github_http
 from .mcp import (
     failure,
     optional_bool,
@@ -36,8 +38,6 @@ from .mcp import (
     required_str,
     success,
 )
-
-GITHUB_API_BASE = "https://api.github.com"
 
 # Test hook: unit tests install an ``httpx.MockTransport`` here.
 _TRANSPORT: httpx.AsyncBaseTransport | None = None
@@ -435,19 +435,12 @@ async def _send(
     token = getattr(settings, "github_write_token", "")
     if not token:
         raise WriteDenied("WRITE_DISABLED", "write token is not configured")
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "Authorization": f"Bearer {token}",
-    }
-    async with httpx.AsyncClient(
-        timeout=getattr(settings, "github_timeout_seconds", 30.0),
-        trust_env=False,
-        transport=_TRANSPORT,
-    ) as client:
-        resp = await client.request(method, f"{GITHUB_API_BASE}{path}", json=json, headers=headers)
-        resp.raise_for_status()
-        return resp.json() if resp.content else {}
+    resp = await github_http.request(
+        method, path, token=token, timeout=getattr(settings, "github_timeout_seconds", 30.0),
+        transport=_TRANSPORT, json=json,
+    )
+    resp.raise_for_status()
+    return resp.json() if resp.content else {}
 
 
 async def _login(settings: Any) -> str:
@@ -754,17 +747,26 @@ async def _commit_files(arguments: dict[str, Any], settings: Any) -> dict[str, A
         return failure("HEAD_MOVED", f"{branch} is at {head_sha}, not {expected}; nothing was committed")
     base_tree = (await _send(settings, "GET", f"/repos/{repo}/git/commits/{head_sha}"))["tree"]["sha"]
 
-    tree: list[dict[str, Any]] = []
-    for path, raw, executable in files:
-        blob = await _send(
-            settings,
-            "POST",
-            f"/repos/{repo}/git/blobs",
-            json={"content": base64.b64encode(raw).decode("ascii"), "encoding": "base64"},
-        )
-        tree.append(
-            {"path": path, "mode": "100755" if executable else "100644", "type": "blob", "sha": blob["sha"]}
-        )
+    blob_slots = asyncio.Semaphore(5)
+
+    async def upload_blob(path: str, raw: bytes, executable: bool) -> dict[str, Any]:
+        async with blob_slots:
+            blob = await _send(
+                settings,
+                "POST",
+                f"/repos/{repo}/git/blobs",
+                json={"content": base64.b64encode(raw).decode("ascii"), "encoding": "base64"},
+            )
+        return {"path": path, "mode": "100755" if executable else "100644", "type": "blob", "sha": blob["sha"]}
+
+    uploads = [asyncio.create_task(upload_blob(*file)) for file in files]
+    try:
+        tree = await asyncio.gather(*uploads)
+    except BaseException:
+        for upload in uploads:
+            upload.cancel()
+        await asyncio.gather(*uploads, return_exceptions=True)
+        raise
     # A null sha removes the path from the new tree.
     tree += [{"path": path, "mode": "100644", "type": "blob", "sha": None} for path in deletes]
 
