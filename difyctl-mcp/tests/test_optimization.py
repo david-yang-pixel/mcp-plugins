@@ -15,7 +15,7 @@ import pytest
 from mcp.server.auth.provider import TokenError
 
 from difyctl_mcp import files
-from difyctl_mcp.app import LargeRequestLimit
+from difyctl_mcp.app import LARGE_REQUEST_BYTES, LargeRequestLimit
 from difyctl_mcp.login import Login
 from difyctl_mcp.oauth import Provider
 from difyctl_mcp.runner import Run, Runner
@@ -236,15 +236,90 @@ def test_storage_reclaims_least_recently_used_outputs_and_keeps_uploads(tmp_path
     assert (root / "uploads/input").read_text() == "keep"
 
 
-def test_chunked_mcp_requests_take_a_slot_only_after_crossing_threshold(monkeypatch):
-    monkeypatch.setattr("difyctl_mcp.app.LARGE_REQUEST_BYTES", 4)
-    gate, started = asyncio.Event(), asyncio.Event()
-    forwarded, statuses = [], []
+@pytest.fixture
+def chunked_limiter():
+    app = AsyncMock()
+    app.state = SimpleNamespace()
 
-    class Inner:
-        state = SimpleNamespace()
+    async def load_access_token(token):
+        if "/" in token:
+            return SimpleNamespace(subject=token.split("/")[0], client_id=token)
+        return None
 
-        async def __call__(self, scope, receive, send):
+    return LargeRequestLimit(app, SimpleNamespace(load_access_token=load_access_token),
+                             Settings(max_concurrent_uploads=1, max_account_uploads=1,
+                                      max_concurrent_prefix_reads=2, max_account_prefix_reads=1))
+
+
+async def chunked_request(limiter, receive, token="alice/first", extra_headers=()):
+    scope = {"type": "http", "path": "/mcp", "method": "POST",
+             "headers": [(b"authorization", b"Bearer " + token.encode()), *extra_headers]}
+    send = AsyncMock()
+    await limiter(scope, receive, send)
+    return [call.args[0]["status"] for call in send.await_args_list if call.args[0]["type"] == "http.response.start"]
+
+
+def body_message(body, *, more_body=False):
+    return {"type": "http.request", "body": body, "more_body": more_body}
+
+
+def test_chunked_mcp_requests_limit_prefix_reads_before_reading(chunked_limiter):
+    async def exercise():
+        ready, gate = asyncio.Queue(), asyncio.Event()
+
+        async def hold_prefix():
+            ready.put_nowait(None)
+            await gate.wait()
+            return body_message(b"ok")
+
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(chunked_request(chunked_limiter, hold_prefix))
+            await ready.get()
+            unread = AsyncMock()
+            assert await chunked_request(chunked_limiter, unread, "alice/second") == [503]
+            duplicate = [(b"authorization", b"Bearer invalid")]
+            assert await chunked_request(chunked_limiter, unread, "alice/third", extra_headers=duplicate) == [503]
+            tasks.create_task(chunked_request(chunked_limiter, hold_prefix, "bob/first"))
+            await ready.get()
+            assert await chunked_request(chunked_limiter, unread, "carol/first") == [503]
+            unread.assert_not_awaited()
+            gate.set()
+
+        assert chunked_limiter.app.await_count == 2
+        assert chunked_limiter.prefix_slots.active == 0 and not chunked_limiter.prefix_slots.per_account
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=2))
+
+
+def test_chunked_prefix_timeout_releases_slots_and_forwards_next_request(chunked_limiter, monkeypatch):
+    monkeypatch.setattr("difyctl_mcp.app.PREFIX_READ_TIMEOUT_SECONDS", 0.05)
+
+    async def exercise():
+        sent_prefix = asyncio.Event()
+
+        async def slow_prefix():
+            if sent_prefix.is_set():
+                await asyncio.Future()
+            sent_prefix.set()
+            return body_message(b"ab", more_body=True)
+
+        assert await chunked_request(chunked_limiter, slow_prefix) == [408]
+        chunked_limiter.app.assert_not_awaited()
+        assert chunked_limiter.prefix_slots.active == 0 and not chunked_limiter.prefix_slots.per_account
+        assert chunked_limiter.upload_slots.active == 0
+        assert await chunked_request(chunked_limiter, AsyncMock(return_value=body_message(b"ok"))) == []
+        chunked_limiter.app.assert_awaited_once()
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=2))
+
+
+def test_chunked_mcp_requests_only_take_upload_slot_over_threshold(chunked_limiter):
+    async def exercise():
+        prefix = b"x" * (LARGE_REQUEST_BYTES - 1)
+        gate, started = asyncio.Event(), asyncio.Event()
+        forwarded = []
+
+        async def inner(scope, receive, send):
             data = bytearray()
             while True:
                 message = await receive()
@@ -252,41 +327,48 @@ def test_chunked_mcp_requests_take_a_slot_only_after_crossing_threshold(monkeypa
                 if not message["more_body"]:
                     break
             forwarded.append(bytes(data))
-            if data == b"12345":
+            assert chunked_limiter.prefix_slots.active == 0
+            assert chunked_limiter.upload_slots.active == 1
+            if len(data) > LARGE_REQUEST_BYTES:
                 started.set()
                 await gate.wait()
 
-    provider = SimpleNamespace(load_access_token=AsyncMock(return_value=TOKEN))
-    limiter = LargeRequestLimit(Inner(), provider, Settings(max_concurrent_uploads=1, max_account_uploads=1))
+        chunked_limiter.app.side_effect = inner
+        large = AsyncMock(side_effect=[body_message(prefix, more_body=True), body_message(b"yz", more_body=True),
+                                       body_message(b"!")])
+        small = AsyncMock(side_effect=[body_message(prefix, more_body=True), body_message(b"?")])
+        rejected = AsyncMock(side_effect=[body_message(prefix, more_body=True), body_message(b"yz", more_body=True)])
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(chunked_request(chunked_limiter, large))
+            await started.wait()
+            assert await chunked_request(chunked_limiter, small) == []
+            assert await chunked_request(chunked_limiter, rejected) == [503]
+            assert rejected.await_count == 2
+            assert chunked_limiter.prefix_slots.active == 0 and not chunked_limiter.prefix_slots.per_account
+            gate.set()
 
-    async def request(*parts):
-        scope = {"type": "http", "path": "/mcp", "method": "POST", "headers": [(b"authorization", b"Bearer mock")]}
-        chunks = iter(parts)
-        reads = 0
-
-        async def receive():
-            nonlocal reads
-            reads += 1
-            return {"type": "http.request", "body": next(chunks), "more_body": reads < len(parts)}
-
-        async def send(message):
-            if message["type"] == "http.response.start":
-                statuses.append(message["status"])
-
-        await limiter(scope, receive, send)
-        return reads
-
-    async def exercise():
-        held = asyncio.create_task(request(b"123", b"45"))
-        await started.wait()
-        await request(b"a", b"bcd")
-        assert await request(b"ab", b"cde", b"unread") == 2
-        gate.set()
-        await held
-        assert limiter.active == 0 and not limiter.per_account
+        assert forwarded == [prefix + b"yz!", prefix + b"?"]
+        assert chunked_limiter.upload_slots.active == 0 and not chunked_limiter.upload_slots.per_account
 
     asyncio.run(asyncio.wait_for(exercise(), timeout=2))
-    assert forwarded == [b"12345", b"abcd"] and statuses == [503]
+
+
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+def test_chunked_request_releases_slots_on_exception(chunked_limiter, error):
+    async def exercise():
+        with pytest.raises(error):
+            await chunked_request(chunked_limiter, AsyncMock(side_effect=error))
+        assert chunked_limiter.prefix_slots.active == 0 and not chunked_limiter.prefix_slots.per_account
+        chunked_limiter.app.assert_not_awaited()
+
+        chunked_limiter.app.side_effect = error
+        large = AsyncMock(return_value=body_message(b"x" * (LARGE_REQUEST_BYTES + 1)))
+        with pytest.raises(error):
+            await chunked_request(chunked_limiter, large)
+        assert chunked_limiter.prefix_slots.active == 0 and not chunked_limiter.prefix_slots.per_account
+        assert chunked_limiter.upload_slots.active == 0 and not chunked_limiter.upload_slots.per_account
+
+    asyncio.run(exercise())
 
 
 def test_capture_limit_distinguishes_exact_size_and_overflow(tmp_path, monkeypatch):

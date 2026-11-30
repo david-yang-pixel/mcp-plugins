@@ -68,6 +68,8 @@ class Settings:
     max_account_files: int = 1000
     max_total_storage_bytes: int = 2 * 1024 * 1024 * 1024
     max_account_runs: int = 4
+    max_concurrent_prefix_reads: int = 16
+    max_account_prefix_reads: int = 4
 
     @classmethod
     def from_env(cls, env=None) -> "Settings":
