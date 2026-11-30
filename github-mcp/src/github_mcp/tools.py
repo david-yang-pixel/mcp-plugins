@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import re
+from fnmatch import fnmatchcase
 from typing import Any, Awaitable, Callable
 from urllib.parse import quote
 
 import httpx
 
-from . import shaping
+from . import github_http, shaping
 from . import write as write_tools
 from .mcp import (
     failure,
@@ -19,7 +21,6 @@ from .mcp import (
 )
 from .settings import Settings
 
-GITHUB_API_BASE = "https://api.github.com"
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ORG_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _GIT_REF_RE = re.compile(r"^[A-Za-z0-9_./:@^~+-]+$")
@@ -44,6 +45,29 @@ _RAW_SCHEMA = {
     "description": "Return the unmodified GitHub API payload (large; escape hatch only).",
 }
 _REPO_SCHEMA = {"type": "string", "description": "Repository as owner/name."}
+_SEARCH_SORTS = (
+    "best-match", "comments", "reactions", "reactions-+1", "reactions--1", "reactions-smile",
+    "reactions-thinking_face", "reactions-heart", "reactions-tada", "interactions", "created", "updated",
+)
+_SEARCH_PROPS = {
+    "repo": _REPO_SCHEMA,
+    "scope": {"type": "string", "default": "", "description": "Search scope when repo is omitted, e.g. org:langgenius."},
+    "query": {"type": "string"},
+    "limit": {"type": "integer", "default": 5, "maximum": 30},
+    "page": {"type": "integer", "default": 1, "description": "1-based page number."},
+    "sort": {"type": "string", "enum": list(_SEARCH_SORTS), "default": "best-match"},
+}
+_PATCH_PROPS = {
+    "path_glob": {"type": "string", "default": "", "description": "Glob matched against each file's repository-relative path."},
+    "max_total_patch_chars": {
+        "type": "integer", "default": 30_000, "minimum": 0,
+        "description": "Total character budget for patches in the compact response; 0 omits patches.",
+    },
+}
+_LATEST_PROP = {
+    "type": "boolean", "default": False,
+    "description": "Return the latest requested number of comments in chronological order, overriding the page number.",
+}
 
 
 def _page_props(default: int) -> dict[str, Any]:
@@ -73,14 +97,13 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": _REPO_SCHEMA,
-                "query": {"type": "string"},
-                "limit": {"type": "integer", "default": 5},
+                **_SEARCH_PROPS,
                 "max_body_chars": _body_prop(300, "each item's body"),
                 "fields": _FIELDS_SCHEMA,
                 "raw": _RAW_SCHEMA,
             },
-            "required": ["repo", "query"],
+            "required": ["query"],
+            "anyOf": [{"required": ["repo"]}, {"required": ["scope"]}],
         },
     },
     {
@@ -97,6 +120,8 @@ TOOLS = [
                 "repo": _REPO_SCHEMA,
                 "pr_number": {"type": "integer"},
                 "max_body_chars": _body_prop(8000),
+                "include_files": {"type": "boolean", "default": False},
+                "include_reviews": {"type": "boolean", "default": False},
                 "fields": _FIELDS_SCHEMA,
                 "raw": _RAW_SCHEMA,
             },
@@ -116,12 +141,32 @@ TOOLS = [
                 "repo": _REPO_SCHEMA,
                 "pr_number": {"type": "integer"},
                 **_page_props(30),
+                **_PATCH_PROPS,
                 "include_patch": {"type": "boolean", "default": False},
                 "max_patch_chars": {
                     "type": "integer",
                     "default": 2000,
                     "description": "Truncate each file's patch to this many characters.",
                 },
+                "fields": _FIELDS_SCHEMA,
+                "raw": _RAW_SCHEMA,
+            },
+            "required": ["repo", "pr_number"],
+        },
+    },
+    {
+        "name": "github_list_pr_reviews",
+        "description": (
+            "List pull request reviews and inline diff comments, including reviewers, review states, "
+            "and file paths and line numbers. The same page and page size apply to each list."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo": _REPO_SCHEMA,
+                "pr_number": {"type": "integer"},
+                **_page_props(30),
+                "max_body_chars": _body_prop(2000, "each review or comment body"),
                 "fields": _FIELDS_SCHEMA,
                 "raw": _RAW_SCHEMA,
             },
@@ -164,6 +209,7 @@ TOOLS = [
                 },
                 "max_commits": {"type": "integer", "default": 50},
                 "max_files": {"type": "integer", "default": 100},
+                **_PATCH_PROPS,
                 "include_patch": {"type": "boolean", "default": False},
                 "max_patch_chars": {"type": "integer", "default": 1000},
                 "fields": _FIELDS_SCHEMA,
@@ -183,14 +229,13 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": _REPO_SCHEMA,
-                "query": {"type": "string"},
-                "limit": {"type": "integer", "default": 5},
+                **_SEARCH_PROPS,
                 "max_body_chars": _body_prop(300, "each item's body"),
                 "fields": _FIELDS_SCHEMA,
                 "raw": _RAW_SCHEMA,
             },
-            "required": ["repo", "query"],
+            "required": ["query"],
+            "anyOf": [{"required": ["repo"]}, {"required": ["scope"]}],
         },
     },
     {
@@ -205,6 +250,7 @@ TOOLS = [
             "properties": {
                 "repo": _REPO_SCHEMA,
                 "issue_number": {"type": "integer"},
+                "latest": _LATEST_PROP,
                 "include_comments": {"type": "boolean", "default": True},
                 "comments_page": {"type": "integer", "default": 1},
                 "comments_per_page": {"type": "integer", "default": 30},
@@ -228,6 +274,7 @@ TOOLS = [
                 "repo": _REPO_SCHEMA,
                 "issue_number": {"type": "integer"},
                 **_page_props(30),
+                "latest": _LATEST_PROP,
                 "max_body_chars": _body_prop(2000, "each comment body"),
                 "fields": _FIELDS_SCHEMA,
                 "raw": _RAW_SCHEMA,
@@ -319,6 +366,8 @@ TOOLS = [
                 "repo": _REPO_SCHEMA,
                 "path": {"type": "string", "description": "Repository-relative path; empty for the root."},
                 "ref": {"type": "string", "description": "Branch, tag or commit SHA."},
+                "start_line": {"type": "integer", "minimum": 1, "description": "First line to return (1-based)."},
+                "end_line": {"type": "integer", "minimum": 1, "description": "Last line to return (inclusive)."},
                 "max_chars": {
                     "type": "integer",
                     "default": 20000,
@@ -372,9 +421,8 @@ async def handle(name: str, arguments: dict[str, Any], settings: Settings) -> di
         return failure(e.code, str(e))
     except ValueError as e:
         return failure("BAD_ARGUMENT", str(e))
-    except httpx.HTTPStatusError as e:
-        body = e.response.text[:500]
-        return failure("GITHUB_API_ERROR", f"HTTP {e.response.status_code}: {body}")
+    except httpx.HTTPError as e:
+        return github_http.error_payload(e)
     except Exception as e:  # noqa: BLE001
         return failure("INTERNAL_ERROR", str(e))
 
@@ -390,21 +438,35 @@ async def _search_issues(arguments: dict[str, Any], settings: Settings) -> dict[
 async def _search_issue_like(
     arguments: dict[str, Any], settings: Settings, *, kind: str
 ) -> dict[str, Any]:
-    repo = _repo(required_str(arguments, "repo"))
+    repo = optional_str(arguments, "repo")
+    if repo:
+        repo = _repo(repo)
+        qualifier = f"repo:{repo}"
+    else:
+        qualifier, repo = _search_scope(optional_str(arguments, "scope"))
     query = required_str(arguments, "query")
-    limit = optional_int(arguments, "limit", 5, minimum=1, maximum=10)
+    limit = optional_int(arguments, "limit", 5, minimum=1, maximum=30)
+    page = optional_int(arguments, "page", 1, maximum=1000)
+    sort = optional_str(arguments, "sort", "best-match") or "best-match"
+    if sort not in _SEARCH_SORTS:
+        raise ValueError("sort must be a supported GitHub issue search sort")
     max_body = _body_limit(arguments, "max_body_chars", 300)
     out = _Output(arguments)
-    full_query = f"repo:{repo} is:{kind} {query}"
+    full_query = f"{qualifier} is:{kind} {query}"
+    params = {"q": full_query, "per_page": str(limit), "page": str(page)}
+    if sort != "best-match":
+        params["sort"] = sort
+    blocked = _cached_search_denial(settings, repo)
+    if blocked is not None:
+        return blocked
     try:
-        data = await _request(
-            settings, "/search/issues", params={"q": full_query, "per_page": str(limit)}
-        )
+        response = await _get(settings, "/search/issues", params=params)
     except httpx.HTTPStatusError as e:
         explained = await _search_error_repo_access(e, settings, repo, purpose=kind)
         if explained is None:
             raise
         return explained
+    data = _decode_object(response)
     if out.raw:
         return success(data)
     items = data.get("items") or []
@@ -412,13 +474,30 @@ async def _search_issue_like(
         "query": full_query,
         "total_count": data.get("total_count"),
         "incomplete_results": data.get("incomplete_results"),
+        "page": page,
+        "per_page": limit,
+        "has_next_page": "next" in response.links,
         "items": out.render_list(
             items, lambda item: shaping.shape_search_issue(item, max_body_chars=max_body)
         ),
     }
-    if not items:
+    if not items and repo:
         result["repo_access"] = await _repo_access(settings, repo, purpose=kind)
     return success(result)
+
+
+def _search_scope(scope: str) -> tuple[str, str]:
+    if not scope:
+        raise ValueError("repo is required when scope is omitted")
+    kind, separator, value = scope.partition(":")
+    if not separator:
+        value = scope
+        kind = "repo" if "/" in scope else "org"
+    if kind == "repo":
+        return f"repo:{_repo(value)}", value
+    if kind not in {"org", "user"} or not _ORG_RE.fullmatch(value):
+        raise ValueError("scope must be an org, user or repository qualifier")
+    return f"{kind}:{value}", ""
 
 
 async def _get_pr(arguments: dict[str, Any], settings: Settings) -> dict[str, Any]:
@@ -426,36 +505,89 @@ async def _get_pr(arguments: dict[str, Any], settings: Settings) -> dict[str, An
     pr_number = required_int(arguments, "pr_number")
     max_body = _body_limit(arguments, "max_body_chars", 8000)
     out = _Output(arguments)
-    data = await _request(settings, f"/repos/{repo}/pulls/{pr_number}")
-    return success(out.render(data, lambda raw: shaping.shape_pr(raw, max_body_chars=max_body)))
+    include_files = optional_bool(arguments, "include_files", False)
+    include_reviews = optional_bool(arguments, "include_reviews", False)
+    path = f"/repos/{repo}/pulls/{pr_number}"
+    if not include_files and not include_reviews:
+        data = await _request(settings, path)
+        return success(out.render(data, lambda raw: shaping.shape_pr(raw, max_body_chars=max_body)))
+
+    parts = {"pr": _request(settings, path)}
+    nested_args = {"repo": repo, "pr_number": pr_number}
+    if include_files:
+        parts["files"] = _pr_files(nested_args, settings)
+    if include_reviews:
+        parts["reviews"] = _pr_reviews(nested_args, settings)
+    resolved = await asyncio.gather(*parts.values(), return_exceptions=True)
+    result: dict[str, Any] = {}
+    for key, value in zip(parts, resolved, strict=True):
+        if isinstance(value, BaseException):
+            raise value
+        result[key] = value
+    result["pr"] = out.render(result["pr"], lambda raw: shaping.shape_pr(raw, max_body_chars=max_body))
+    return success(result)
 
 
 async def _get_pr_files(arguments: dict[str, Any], settings: Settings) -> dict[str, Any]:
+    return success(await _pr_files(arguments, settings))
+
+
+async def _pr_files(arguments: dict[str, Any], settings: Settings) -> dict[str, Any]:
     repo = _repo(required_str(arguments, "repo"))
     pr_number = required_int(arguments, "pr_number")
     page, per_page = _pagination(arguments, 30)
-    include_patch = optional_bool(arguments, "include_patch", False)
-    max_patch = optional_int(arguments, "max_patch_chars", 2000, minimum=1, maximum=50_000)
+    path_glob = optional_str(arguments, "path_glob")
     out = _Output(arguments)
+    patches = _FilePatches(arguments, default_per_file=2000)
     items, has_next = await _request_list(
         settings,
         f"/repos/{repo}/pulls/{pr_number}/files",
         params={"page": str(page), "per_page": str(per_page)},
     )
-    files = out.render_list(
-        items,
-        lambda raw: shaping.shape_file(raw, include_patch=include_patch, max_patch_chars=max_patch),
+    files = out.render_list(_filter_files(items, path_glob), patches.shape)
+    return {
+        "pr_number": pr_number,
+        "page": page,
+        "per_page": per_page,
+        "has_next_page": has_next,
+        "count": len(files),
+        "files": files,
+    }
+
+
+async def _list_pr_reviews(arguments: dict[str, Any], settings: Settings) -> dict[str, Any]:
+    return success(await _pr_reviews(arguments, settings))
+
+
+async def _pr_reviews(arguments: dict[str, Any], settings: Settings) -> dict[str, Any]:
+    repo = _repo(required_str(arguments, "repo"))
+    pr_number = required_int(arguments, "pr_number")
+    page, per_page = _pagination(arguments, 30)
+    max_body = _body_limit(arguments, "max_body_chars", 2000)
+    out = _Output(arguments)
+    path = f"/repos/{repo}/pulls/{pr_number}"
+    params = {"page": str(page), "per_page": str(per_page)}
+    results = await asyncio.gather(
+        _request_list(settings, f"{path}/reviews", params=params),
+        _request_list(settings, f"{path}/comments", params=params),
+        return_exceptions=True,
     )
-    return success(
-        {
-            "pr_number": pr_number,
-            "page": page,
-            "per_page": per_page,
-            "has_next_page": has_next,
-            "count": len(files),
-            "files": files,
-        }
-    )
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    (reviews, more_reviews), (comments, more_comments) = results
+    return {
+        "pr_number": pr_number,
+        "page": page,
+        "per_page": per_page,
+        "has_next_page": more_reviews or more_comments,
+        "reviews_has_next_page": more_reviews,
+        "diff_comments_has_next_page": more_comments,
+        "reviews": out.render_list(reviews, lambda raw: shaping.shape_review(raw, max_body_chars=max_body)),
+        "diff_comments": out.render_list(
+            comments, lambda raw: shaping.shape_diff_comment(raw, max_body_chars=max_body)
+        ),
+    }
 
 
 async def _list_pr_commits(arguments: dict[str, Any], settings: Settings) -> dict[str, Any]:
@@ -487,16 +619,20 @@ async def _compare(arguments: dict[str, Any], settings: Settings) -> dict[str, A
     head = _git_ref(required_str(arguments, "head"), "head")
     max_commits = optional_int(arguments, "max_commits", 50, minimum=0, maximum=250)
     max_files = optional_int(arguments, "max_files", 100, minimum=0, maximum=GITHUB_COMPARE_FILE_CAP)
-    include_patch = optional_bool(arguments, "include_patch", False)
-    max_patch = optional_int(arguments, "max_patch_chars", 1000, minimum=1, maximum=50_000)
+    path_glob = optional_str(arguments, "path_glob")
+    patches = _FilePatches(arguments, default_per_file=1000)
     out = _Output(arguments)
     basehead = quote(f"{base}...{head}", safe="/:@^~+")
-    data = await _request(settings, f"/repos/{repo}/compare/{basehead}")
+    params = {"per_page": "1"} if max_commits == 0 else None
+    data = await _request(settings, f"/repos/{repo}/compare/{basehead}", params=params)
+    files = data.get("files") if isinstance(data.get("files"), list) else []
+    matching_files = _filter_files(files, path_glob)
     if out.mode != "summary":
+        if path_glob and isinstance(data.get("files"), list):
+            data = {**data, "files": matching_files}
         return success(out.render(data, lambda raw: raw))
 
     commits = data.get("commits") if isinstance(data.get("commits"), list) else []
-    files = data.get("files") if isinstance(data.get("files"), list) else []
     result: dict[str, Any] = {
         "base": base,
         "head": head,
@@ -509,17 +645,15 @@ async def _compare(arguments: dict[str, Any], settings: Settings) -> dict[str, A
         "commits": [shaping.shape_commit(c) for c in commits[:max_commits] if isinstance(c, dict)],
         "commits_returned_by_github": len(commits),
         "commits_omitted": max(0, len(commits) - max_commits),
-        "files": [
-            shaping.shape_file(f, include_patch=include_patch, max_patch_chars=max_patch)
-            for f in files[:max_files]
-            if isinstance(f, dict)
-        ],
+        "files": [patches.shape(file) for file in matching_files[:max_files] if isinstance(file, dict)],
         "files_returned_by_github": len(files),
-        "files_omitted": max(0, len(files) - max_files),
+        "files_omitted": max(0, len(matching_files) - max_files),
     }
+    if path_glob:
+        result["files_filtered_out"] = len(files) - len(matching_files)
     notes = []
     total_commits = data.get("total_commits")
-    if isinstance(total_commits, int) and total_commits > len(commits):
+    if max_commits and isinstance(total_commits, int) and total_commits > len(commits):
         notes.append(
             f"GitHub listed {len(commits)} of {total_commits} commits (oldest first); "
             "use github_list_pr_commits or narrower refs for the rest."
@@ -531,37 +665,81 @@ async def _compare(arguments: dict[str, Any], settings: Settings) -> dict[str, A
     return success(result)
 
 
+_GENERATED_LOCKFILES = {
+    "bun.lock", "bun.lockb", "cargo.lock", "composer.lock", "deno.lock", "gemfile.lock",
+    "go.sum", "package-lock.json", "pipfile.lock", "pnpm-lock.yaml", "poetry.lock",
+    "pubspec.lock", "uv.lock", "yarn.lock",
+}
+_GENERATED_SUFFIXES = (".min.js", ".min.mjs", ".min.cjs", ".min.css", ".js.map", ".css.map")
+
+
+def _filter_files(files: list[Any], path_glob: str) -> list[Any]:
+    if not path_glob:
+        return files
+    return [
+        file for file in files
+        if isinstance(file, dict) and fnmatchcase(file.get("filename") or "", path_glob)
+    ]
+
+
+class _FilePatches:
+    def __init__(self, arguments: dict[str, Any], *, default_per_file: int) -> None:
+        self.include = optional_bool(arguments, "include_patch", False)
+        self.per_file = optional_int(arguments, "max_patch_chars", default_per_file, maximum=50_000)
+        self.remaining = optional_int(
+            arguments, "max_total_patch_chars", 30_000, minimum=0, maximum=15_000_000
+        )
+
+    def shape(self, raw: dict[str, Any]) -> dict[str, Any]:
+        if not self.include or raw.get("patch") is None:
+            return shaping.shape_file(raw, include_patch=self.include)
+        name = (raw.get("filename") or "").rsplit("/", 1)[-1].lower()
+        if name in _GENERATED_LOCKFILES or name.endswith(_GENERATED_SUFFIXES):
+            return {**shaping.shape_file(raw), "patch_omitted_reason": "generated_file"}
+        if self.remaining == 0:
+            return {**shaping.shape_file(raw), "patch_omitted_reason": "total_patch_budget"}
+        result = shaping.shape_file(raw, include_patch=True, max_patch_chars=min(self.per_file, self.remaining))
+        self.remaining -= len(result.get("patch", ""))
+        return result
+
+
 async def _get_issue(arguments: dict[str, Any], settings: Settings) -> dict[str, Any]:
     repo = _repo(required_str(arguments, "repo"))
     issue_number = required_int(arguments, "issue_number")
     include_comments = optional_bool(arguments, "include_comments", True)
-    comments_page = optional_int(arguments, "comments_page", 1, minimum=1, maximum=1000)
-    comments_per_page = optional_int(arguments, "comments_per_page", 30, minimum=1, maximum=100)
+    latest = optional_bool(arguments, "latest", False)
+    page = optional_int(arguments, "comments_page", 1, maximum=1000)
+    per_page = optional_int(arguments, "comments_per_page", 30)
     max_body = _body_limit(arguments, "max_body_chars", 8000)
     comment_max_body = _body_limit(arguments, "comment_max_body_chars", 2000)
     out = _Output(arguments)
-    data = await _request(settings, f"/repos/{repo}/issues/{issue_number}")
+    path = f"/repos/{repo}/issues/{issue_number}"
+    # The issue's count lets us skip a comments call entirely for empty issues.
+    data = await _request(settings, path)
     result: dict[str, Any] = {
         "issue": out.render(data, lambda raw: shaping.shape_issue(raw, max_body_chars=max_body)),
     }
     if include_comments:
-        total = data.get("comments") if isinstance(data.get("comments"), int) else 0
+        total = _comment_count(data)
+        if latest:
+            page = _last_page(total, per_page)
         comments: dict[str, Any] = {
             "total": total,
-            "page": comments_page,
-            "per_page": comments_per_page,
+            "page": page,
+            "per_page": per_page,
             "has_next_page": False,
             "items": [],
         }
         if total:
             try:
-                items, has_next = await _request_list(
-                    settings,
-                    f"/repos/{repo}/issues/{issue_number}/comments",
-                    params={"page": str(comments_page), "per_page": str(comments_per_page)},
+                items, has_next = await _issue_comment_page(
+                    settings, path, page, per_page, latest_total=total if latest else None
                 )
             except Exception as e:  # noqa: BLE001 - comments must not break the issue read
                 comments["error"] = _describe_error(e)
+                if isinstance(e, httpx.HTTPError):
+                    error = github_http.error_payload(e)
+                    comments.update({k: v for k, v in error.items() if k not in {"success", "error"}})
             else:
                 comments["has_next_page"] = has_next
                 comments["items"] = _render_comments(out, items, comment_max_body)
@@ -574,12 +752,13 @@ async def _list_issue_comments(arguments: dict[str, Any], settings: Settings) ->
     issue_number = required_int(arguments, "issue_number")
     page, per_page = _pagination(arguments, 30)
     max_body = _body_limit(arguments, "max_body_chars", 2000)
+    latest = optional_bool(arguments, "latest", False)
     out = _Output(arguments)
-    items, has_next = await _request_list(
-        settings,
-        f"/repos/{repo}/issues/{issue_number}/comments",
-        params={"page": str(page), "per_page": str(per_page)},
-    )
+    path = f"/repos/{repo}/issues/{issue_number}"
+    total = _comment_count(await _request(settings, path)) if latest else None
+    if total is not None:
+        page = _last_page(total, per_page)
+    items, has_next = await _issue_comment_page(settings, path, page, per_page, latest_total=total)
     rendered = _render_comments(out, items, max_body)
     return success(
         {
@@ -591,6 +770,36 @@ async def _list_issue_comments(arguments: dict[str, Any], settings: Settings) ->
             "comments": rendered,
         }
     )
+
+
+def _comment_count(issue: dict[str, Any]) -> int:
+    count = issue.get("comments")
+    return max(0, count) if isinstance(count, int) else 0
+
+
+def _last_page(total: int, per_page: int) -> int:
+    return max(1, (total + per_page - 1) // per_page)
+
+
+async def _issue_comment_page(
+    settings: Settings, path: str, page: int, per_page: int, *, latest_total: int | None
+) -> tuple[list[Any], bool]:
+    async def get_page(number: int) -> tuple[list[Any], bool]:
+        return await _request_list(
+            settings, f"{path}/comments", params={"page": str(number), "per_page": str(per_page)}
+        )
+
+    if latest_total == 0:
+        return [], False
+    if latest_total is None or page == 1 or latest_total % per_page == 0:
+        return await get_page(page)
+    # A partial last page needs the tail of the preceding page to fill the window.
+    previous, last = await asyncio.gather(get_page(page - 1), get_page(page), return_exceptions=True)
+    if isinstance(previous, BaseException):
+        raise previous
+    if isinstance(last, BaseException):
+        raise last
+    return (previous[0] + last[0])[-per_page:], last[1]
 
 
 def _render_comments(out: _Output, items: list[Any], max_body: int) -> list[Any]:
@@ -648,7 +857,12 @@ async def _code_search(arguments: dict[str, Any], settings: Settings) -> dict[st
     limit = optional_int(arguments, "limit", 10, minimum=1, maximum=30)
     out = _Output(arguments)
     full_query = _code_query(query, scope=scope, language=language, path=path, repo=repo)
+    if visibility != "all":
+        full_query += f" is:{visibility}"
     probe_repo = repo or (scope if "/" in scope else "")
+    blocked = _cached_search_denial(settings, probe_repo)
+    if blocked is not None:
+        return blocked
     try:
         data = await _request(
             settings,
@@ -705,29 +919,32 @@ def _visibility_matches(item: dict[str, Any], visibility: str) -> bool:
     return private if visibility == "private" else not private
 
 
+def _cached_search_denial(settings: Settings, repo: str) -> dict[str, Any] | None:
+    state = github_http.current.get()
+    access = state.get_repo_access(repo, settings.github_token) if state is not None and repo else None
+    if access is None or access["accessible"] is not False:
+        return None
+    return {**_search_denial(repo, access), "cached": True}
+
+
+def _search_denial(repo: str, access: dict[str, Any]) -> dict[str, Any]:
+    message = (
+        f"Repository {repo} cannot be searched: it does not exist or is not accessible to "
+        f"the configured token (repository probe returned HTTP {access['http_status']})."
+    )
+    return {**failure("REPO_NOT_ACCESSIBLE", message), "repo_access": access}
+
+
 async def _search_error_repo_access(
     error: httpx.HTTPStatusError, settings: Settings, repo: str, *, purpose: str
 ) -> dict[str, Any] | None:
-    """Turn a repo-scoped search HTTP 422 into REPO_NOT_ACCESSIBLE when the repo is invisible.
-
-    GitHub search answers 422 (not an empty result) when a ``repo:`` qualifier names a
-    repository that does not exist or the token cannot see. Returns None when the error
-    has another cause (e.g. invalid query syntax on an accessible repo, or an
-    inconclusive probe); the caller then keeps the original error.
-    """
+    """Distinguish an inaccessible repo from an invalid GitHub search query."""
     if not repo or error.response.status_code != 422:
         return None
     access = await _repo_access(settings, repo, purpose=purpose)
-    if access.get("accessible") is not False:
+    if access["accessible"] is not False:
         return None
-    payload = failure(
-        "REPO_NOT_ACCESSIBLE",
-        f"Repository {repo} cannot be searched: it does not exist or is not accessible to "
-        f"the configured token (search returned HTTP 422; repository probe returned HTTP "
-        f"{access.get('http_status')}). See repo_access.",
-    )
-    payload["repo_access"] = access
-    return payload
+    return _search_denial(repo, access)
 
 
 async def _get_file(arguments: dict[str, Any], settings: Settings) -> dict[str, Any]:
@@ -739,6 +956,10 @@ async def _get_file(arguments: dict[str, Any], settings: Settings) -> dict[str, 
     if ref:
         _git_ref(ref, "ref")
     max_chars = optional_int(arguments, "max_chars", 20000, minimum=1, maximum=200_000)
+    start_line = _line_number(arguments, "start_line")
+    end_line = _line_number(arguments, "end_line")
+    if start_line is not None and end_line is not None and end_line < start_line:
+        raise ValueError("end_line must be >= start_line")
     params = {"ref": ref} if ref else None
     resp = await _get(settings, f"/repos/{repo}/contents/{quote(path)}", params=params)
     data = resp.json()
@@ -768,6 +989,13 @@ async def _get_file(arguments: dict[str, Any], settings: Settings) -> dict[str, 
         except UnicodeDecodeError:
             result["binary"] = True
             return success(result)
+        lines = text.splitlines(keepends=True)
+        result["total_lines"] = len(lines)
+        if start_line is not None or end_line is not None:
+            first = start_line or 1
+            text = "".join(lines[first - 1:end_line])
+            result["start_line"] = first
+            result["end_line"] = first + len(text[:max_chars].splitlines()) - 1
         result["content"] = text[:max_chars]
         if len(text) > max_chars:
             result["content_truncated"] = True
@@ -777,16 +1005,20 @@ async def _get_file(arguments: dict[str, Any], settings: Settings) -> dict[str, 
     return success(result)
 
 
-def _rate_limited(response: httpx.Response) -> bool:
-    """GitHub signals primary and secondary rate limits on 403 with these headers."""
-    return response.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in response.headers
+def _line_number(arguments: dict[str, Any], name: str) -> int | None:
+    value = arguments.get(name)
+    if value is None:
+        return None
+    try:
+        line = int(value)
+    except (TypeError, ValueError, OverflowError) as e:
+        raise ValueError(f"{name} must be an integer") from e
+    if line < 1:
+        raise ValueError(f"{name} must be >= 1")
+    return line
 
 
-async def _repo_access(settings: Settings, repo: str, *, purpose: str) -> dict[str, Any]:
-    """Explain a zero-result search: missing/inaccessible repo vs. genuinely no match.
-
-    Never raises; a failed probe is reported inside the result.
-    """
+async def _probe_repo_access(settings: Settings, repo: str) -> dict[str, Any]:
     try:
         data = await _request(settings, f"/repos/{repo}")
     except httpx.HTTPStatusError as e:
@@ -796,10 +1028,9 @@ async def _repo_access(settings: Settings, repo: str, *, purpose: str) -> dict[s
                 "Repository not found or not visible to the configured token; zero results "
                 "may mean no access rather than no matches."
             )
-        elif status in (401, 403) and not _rate_limited(e.response):
+        elif status in (401, 403) and not github_http.rate_limited(e.response):
             note = "Token was rejected or lacks permission for this repository."
         else:
-            # 5xx, 429 or a rate-limited 403 says nothing about access.
             return {
                 "repo": repo,
                 "accessible": None,
@@ -807,7 +1038,7 @@ async def _repo_access(settings: Settings, repo: str, *, purpose: str) -> dict[s
                 "note": "Repository probe failed temporarily; results are inconclusive.",
             }
         return {"repo": repo, "accessible": False, "http_status": status, "note": note}
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 - optional diagnostics must not break search
         return {
             "repo": repo,
             "accessible": None,
@@ -815,19 +1046,29 @@ async def _repo_access(settings: Settings, repo: str, *, purpose: str) -> dict[s
             "error": _describe_error(e),
             "note": "Repository probe failed; zero results are inconclusive.",
         }
-
-    has_issues = data.get("has_issues")
-    archived = data.get("archived")
-    access: dict[str, Any] = {
+    return {
         "repo": data.get("full_name") or repo,
         "accessible": True,
         "http_status": 200,
-        "private": data.get("private"),
-        "visibility": data.get("visibility"),
-        "archived": archived,
-        "has_issues": has_issues,
-        "default_branch": data.get("default_branch"),
+        **{
+            key: data[key]
+            for key in ("private", "visibility", "archived", "has_issues", "default_branch")
+            if data.get(key) is not None
+        },
     }
+
+
+async def _repo_access(settings: Settings, repo: str, *, purpose: str) -> dict[str, Any]:
+    """Explain a zero-result search using probe data shared by all search tools."""
+    state = github_http.current.get()
+    access = state.get_repo_access(repo, settings.github_token) if state is not None else None
+    if access is None:
+        access = await _probe_repo_access(settings, repo)
+        if state is not None and access["http_status"] in (200, 403, 404) and access["accessible"] is not None:
+            state.store_repo_access(repo, settings.github_token, access)
+    if access["accessible"] is not True:
+        return access
+    has_issues = access.get("has_issues")
     if purpose == "issue":
         access["issues_enabled"] = has_issues
         if has_issues is False:
@@ -844,7 +1085,7 @@ async def _repo_access(settings: Settings, repo: str, *, purpose: str) -> dict[s
         )
     else:
         access["note"] = "Repository is accessible; no pull request matched."
-    if archived:
+    if access.get("archived"):
         access["note"] += " Repository is archived."
     return access
 
@@ -862,16 +1103,10 @@ async def _get(
     params: dict[str, str] | None = None,
     text_match: bool = False,
 ) -> httpx.Response:
-    accept = "application/vnd.github.text-match+json" if text_match else "application/vnd.github+json"
-    headers = {"Accept": accept, "X-GitHub-Api-Version": "2022-11-28"}
-    if settings.github_token:
-        headers["Authorization"] = f"Bearer {settings.github_token}"
-    async with httpx.AsyncClient(
-        timeout=settings.github_timeout_seconds, trust_env=False, transport=_TRANSPORT
-    ) as client:
-        resp = await client.get(f"{GITHUB_API_BASE}{path}", params=params, headers=headers)
-        resp.raise_for_status()
-        return resp
+    return await github_http.get(
+        path, token=settings.github_token, timeout=settings.github_timeout_seconds, transport=_TRANSPORT,
+        accept=github_http.TEXT_MATCH_ACCEPT if text_match else github_http.DEFAULT_ACCEPT, params=params,
+    )
 
 
 async def _request(
@@ -881,8 +1116,11 @@ async def _request(
     params: dict[str, str] | None = None,
     text_match: bool = False,
 ) -> dict[str, Any]:
-    resp = await _get(settings, path, params=params, text_match=text_match)
-    data = resp.json()
+    return _decode_object(await _get(settings, path, params=params, text_match=text_match))
+
+
+def _decode_object(response: httpx.Response) -> dict[str, Any]:
+    data = response.json()
     if not isinstance(data, dict):
         raise RuntimeError("GitHub returned non-object JSON")
     return data
@@ -950,6 +1188,7 @@ _HANDLERS: dict[str, Callable[[dict[str, Any], Settings], Awaitable[dict[str, An
     "github_search_prs": _search_prs,
     "github_get_pr": _get_pr,
     "github_get_pr_files": _get_pr_files,
+    "github_list_pr_reviews": _list_pr_reviews,
     "github_list_pr_commits": _list_pr_commits,
     "github_compare": _compare,
     "github_search_issues": _search_issues,

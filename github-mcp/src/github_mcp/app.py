@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import asynccontextmanager
+from http.cookiejar import DefaultCookiePolicy
 from typing import Any, Optional
 
+import httpx
 import uvicorn
 from fastapi import Depends, FastAPI, Header, Request, Response
 from fastapi.responses import PlainTextResponse, StreamingResponse
 
+from . import github_http
 from . import tools as github_tools
 from .mcp import (
     audit_tool_call,
@@ -34,9 +38,21 @@ SERVICE_DEFS = {
 }
 
 
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
+    async with httpx.AsyncClient(trust_env=False) as client:
+        # Authentication is set per request, and cookies must not cross token scopes.
+        client.cookies.jar.set_policy(DefaultCookiePolicy(allowed_domains=()))
+        app.state.github_http = github_http.GitHubHTTP(client)
+        try:
+            yield
+        finally:
+            del app.state.github_http
+
+
 def create_service_app(service_name: str) -> FastAPI:
     spec = _service(service_name)
-    app = FastAPI(title=spec["name"], version="0.1.0")
+    app = FastAPI(title=spec["name"], version="0.1.0", lifespan=_lifespan)
 
     @app.get("/health")
     async def health(settings: Settings = Depends(get_settings)) -> dict[str, Any]:
@@ -109,7 +125,8 @@ def create_service_app(service_name: str) -> FastAPI:
         tool = _find_tool(spec, params.get("name"))
         write = bool(tool and is_write_tool(tool))
         try:
-            response = await _call_tool(spec, request_id, params, settings, scope)
+            with github_http.use(getattr(request.app.state, "github_http", None)):
+                response = await _call_tool(spec, request_id, params, settings, scope)
             return response
         finally:
             audit_tool_call(

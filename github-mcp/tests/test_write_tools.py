@@ -346,6 +346,53 @@ def test_commit_files_order_and_no_force(github) -> None:
     assert fake.body("PATCH", f"{repo}/git/refs/heads/feat") == {"sha": NEW_COMMIT, "force": False}
 
 
+@pytest.mark.parametrize("fail_upload", [False, True])
+def test_commit_files_limits_parallel_blob_uploads_and_stops_before_tree_on_failure(monkeypatch, fail_upload):
+    async def exercise():
+        repo = "/repos/david-yang-pixel/x"
+        fake = FakeGitHub(_commit_routes())
+        first_batch = asyncio.Event()
+        active = 0
+        peak = 0
+        uploaded = []
+
+        async def upstream(request):
+            nonlocal active, peak
+            if request.url.path != f"{repo}/git/blobs":
+                return fake(request)
+            index = int(base64.b64decode(json.loads(request.content)["content"]))
+            active += 1
+            peak = max(peak, active)
+            if active == 5:
+                first_batch.set()
+            try:
+                await first_batch.wait()
+                if fail_upload and index == 0:
+                    return httpx.Response(500)
+                await asyncio.sleep((7 - index) / 1000)
+                uploaded.append(index)
+                return httpx.Response(201, json={"sha": f"blob{index}"})
+            finally:
+                active -= 1
+
+        monkeypatch.setattr(write, "_TRANSPORT", httpx.MockTransport(upstream))
+        result = await asyncio.wait_for(tools.handle("github_commit_files", {
+            "repo": "david-yang-pixel/x", "branch": "feat", "message": "m",
+            "files": [{"path": f"{i}.txt", "content": str(i)} for i in range(7)],
+        }, settings()), timeout=2)
+        assert peak == 5 and active == 0
+        if fail_upload:
+            assert result["code"] == "GITHUB_API_ERROR"
+            assert all(method == "GET" for method, _ in fake.calls())
+        else:
+            assert result["success"] is True and sorted(uploaded) == list(range(7))
+            assert [item["sha"] for item in fake.body("POST", f"{repo}/git/trees")["tree"]] == [
+                f"blob{i}" for i in range(7)
+            ]
+
+    asyncio.run(exercise())
+
+
 def test_commit_files_head_moved_on_non_fast_forward(github) -> None:
     github(_commit_routes(patch_status=422))
     result = run(

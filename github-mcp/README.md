@@ -6,18 +6,19 @@
 
 | 工具 | 用途 | 主要参数 |
 | --- | --- | --- |
-| `github_search_prs` | 在指定仓库搜索 PR | `repo`、`query`、`limit`（≤10）、`max_body_chars`（默认 300） |
-| `github_get_pr` | 读取单个 PR 的关键字段 | `repo`、`pr_number`、`max_body_chars`（默认 8000） |
-| `github_get_pr_files` | PR 变更文件列表 | `repo`、`pr_number`、`page`、`per_page`（≤100）、`include_patch`、`max_patch_chars`（默认 2000） |
-| `github_list_pr_commits` | PR 提交列表（sha、提交信息首行、作者、时间） | `repo`、`pr_number`、`page`、`per_page` |
-| `github_compare` | 比较 `base...head`（分支、tag、SHA；fork 用 `owner:branch`） | `repo`、`base`、`head`、`max_commits`（默认 50）、`max_files`（默认 100）、`include_patch`、`max_patch_chars` |
-| `github_search_issues` | 在指定仓库搜索 issue | `repo`、`query`、`limit`（≤10）、`max_body_chars` |
-| `github_get_issue` | 读取 issue（或 PR 会话），默认附带第一页评论 | `repo`、`issue_number`、`include_comments`（默认 true）、`comments_page`、`comments_per_page`、`max_body_chars`、`comment_max_body_chars` |
-| `github_list_issue_comments` | 分页读取 issue/PR 会话评论（不含 PR 行内 review 评论） | `repo`、`issue_number`、`page`、`per_page`、`max_body_chars`（默认 2000） |
+| `github_search_prs` | 搜索仓库或组织内的 PR | `repo` 或 `scope`、`query`、`limit`（≤30）、`page`、`sort`、`max_body_chars`（默认 300） |
+| `github_get_pr` | 读取 PR 详情，可附带文件和审查结果 | `repo`、`pr_number`、`include_files`、`include_reviews`、`max_body_chars`（默认 8000） |
+| `github_get_pr_files` | 分页读取 PR 变更文件及补丁 | `repo`、`pr_number`、`page`、`per_page`（≤100）、`path_glob`、`include_patch`、`max_patch_chars`（默认 2000）、`max_total_patch_chars` |
+| `github_list_pr_reviews` | 分页读取 PR 审查和行内差异评论 | `repo`、`pr_number`、`page`、`per_page`、`max_body_chars`（默认 2000） |
+| `github_list_pr_commits` | PR 提交列表（SHA、提交信息首行、作者、时间） | `repo`、`pr_number`、`page`、`per_page` |
+| `github_compare` | 比较 `base...head`（分支、tag、SHA，fork 用 `owner:branch`） | `repo`、`base`、`head`、`max_commits`（默认 50）、`max_files`（默认 100）、`path_glob`、`include_patch`、`max_patch_chars`、`max_total_patch_chars` |
+| `github_search_issues` | 搜索仓库或组织内的 issue | `repo` 或 `scope`、`query`、`limit`（≤30）、`page`、`sort`、`max_body_chars` |
+| `github_get_issue` | 读取 issue 或 PR 会话，默认附带第一页评论 | `repo`、`issue_number`、`include_comments`（默认 true）、`comments_page`、`comments_per_page`、`latest`、`max_body_chars`、`comment_max_body_chars` |
+| `github_list_issue_comments` | 分页读取 issue 或 PR 会话评论 | `repo`、`issue_number`、`page`、`per_page`、`latest`、`max_body_chars`（默认 2000） |
 | `github_list_releases` | Release 列表（新到旧） | `repo`、`page`、`per_page`（默认 10）、`max_body_chars`（默认 1000） |
 | `github_get_release` | 按 tag 读取 release；省略 `tag` 时读取最新正式版 | `repo`、`tag`、`max_body_chars` |
 | `github_code_search` | GitHub 代码搜索（仅默认分支） | `query`、`repo`、`scope`（默认 `langgenius`）、`path`、`language`、`visibility`、`limit`（≤30） |
-| `github_get_file` | 读取单个文件（解码文本）或列出目录 | `repo`、`path`、`ref`、`max_chars`（默认 20000） |
+| `github_get_file` | 按行读取文件或列出目录 | `repo`、`path`、`ref`、`start_line`、`end_line`、`max_chars`（默认 20000） |
 
 ### 写工具（默认关闭）
 
@@ -41,13 +42,17 @@
 - 所有工具支持 `fields`：字段路径列表（如 `["head.sha", "labels.name"]`），从原始对象中取值，结果以路径为键；路径遇到数组时逐项取值，不存在的路径返回 `null`。列表类工具对每一项生效。
 - 所有工具支持 `raw: true` 返回 GitHub 原始数据（体积大，仅作逃生口）；不能与 `fields` 同时使用。
 - 分页工具返回 `page`、`per_page`、`count`、`has_next_page`（依据 GitHub `Link` 头）。
-- `github_get_issue` 返回 `data.issue` 与 `data.comments`（`total`、`page`、`per_page`、`has_next_page`、`items`）；评论读取失败时只在 `comments.error` 中说明，不影响 issue 本身。
+- PR 和 issue 搜索接受 `scope`（例如 `org:langgenius`）。同时传入 `repo` 时使用仓库范围。`sort` 可指定 `updated`、`created`、`comments` 等 GitHub 排序，默认按相关性。
+- `github_get_pr` 开启 `include_files` 或 `include_reviews` 时，返回 `data.pr` 和所请求的 `data.files`、`data.reviews`。附件各自使用对应列表工具的默认分页和精简视图。审查结果中的 `reviews_has_next_page` 和 `diff_comments_has_next_page` 分别标记两个列表是否还有下一页。
+- `github_get_issue` 返回 `data.issue` 与 `data.comments`。评论读取失败时，`comments` 包含错误详情，issue 详情仍可返回。两个 issue 评论工具均可用 `latest: true`，按时间顺序返回最新 N 条，N 由对应的每页条数决定，返回的 `page` 指向末页。末页不足 N 条时会读取前一页的尾部。
+- `path_glob` 匹配文件的新路径，沿用 GitHub 的分页。精简视图中每次请求的补丁总预算默认为 30,000 字符，锁文件、压缩产物及超出总预算的补丁用 `patch_omitted_reason` 说明。GitHub 未提供补丁时返回 `patch_unavailable: true`。`raw` 和 `fields` 可直接访问原始补丁。
+- `github_get_file` 的文本结果包含 `total_lines`。行号从 1 开始，`end_line` 包含指定行，`max_chars` 在选取行范围后生效。
 
 ### 代码搜索范围与可见性
 
 - `repo`（`owner/name`）映射为 `repo:` qualifier，优先于 `scope`；`scope` 保持原行为（组织名映射为 `org:`，`owner/repo` 映射为 `repo:`）。
 - GitHub 代码搜索只索引默认分支；按版本或 tag 查 Dify 源码继续使用 dify-source。
-- 结果可能包含 token 可见的私有仓库。每条结果都带 `repository.full_name` 与 `repository.private`（未知时为 `null`）。`visibility` 取 `all`（默认）、`public`、`private`；过滤时返回 `filtered_out` 和 `filter_note` 说明本页被隐藏的条数。可见性未知的结果在 `public`/`private` 过滤下都会被隐藏。
+- 结果可能包含 token 可见的私有仓库。每条结果都带 `repository.full_name` 与 `repository.private`（未知时为 `null`）。`visibility` 取 `all`（默认）、`public`、`private`。`public` 和 `private` 会把 `is:public` 或 `is:private` 加入上游查询，服务再次校验返回项。`filtered_out` 和 `filter_note` 说明本页被隐藏的条数。可见性未知的结果在 `public`/`private` 过滤下都会被隐藏。
 
 ### 0 条结果说明
 
@@ -61,7 +66,13 @@
 
 ### 仓库不可访问
 
-限定仓库的搜索（PR/issue 搜索，或代码搜索带 `repo`/`owner/repo` 形式的 `scope`）在目标仓库不存在或 token 无权访问时，GitHub 返回 HTTP 422 而不是 0 条结果。此时服务同样探测 `GET /repos/{owner}/{repo}`：确认不可访问（`accessible: false`）时返回 `success: false`、`code: "REPO_NOT_ACCESSIBLE"`，并附带上述 `repo_access`；仓库可访问（如查询语法错误）或探测结果不确定时，保留原始 `GITHUB_API_ERROR` 错误。
+限定仓库的搜索（PR/issue 搜索，或代码搜索带 `repo`/`owner/repo` 形式的 `scope`）在目标仓库不存在或 token 无权访问时，GitHub 返回 HTTP 422 而不是 0 条结果。此时服务同样探测 `GET /repos/{owner}/{repo}`：确认不可访问（`accessible: false`）时返回 `success: false`、`code: "REPO_NOT_ACCESSIBLE"`，并附带上述 `repo_access`；仓库可访问（如查询语法错误）或探测结果不确定时，保留 `GITHUB_VALIDATION_ERROR`。仓库探测结果按 token 分开缓存，可访问结果保留 15 分钟，确认不可访问的结果保留 5 分钟。确认不可访问后，再次搜索会直接返回 `REPO_NOT_ACCESSIBLE`，并带有 `cached: true`。
+
+### GitHub 请求与错误
+
+只读请求的短期缓存按 token 和请求参数区分。缓存过期后，有 ETag 的请求会向 GitHub 发起条件验证。遇到临时网络错误或 HTTP 502、503、504 时，GET 最多重试两次。遇到 GitHub 限流时，等待时间不超过 10 秒会自动重试一次。限流错误 `GITHUB_RATE_LIMITED` 包含 `retry_after_seconds` 和 `reset_at`，有可用的时间信息时才填入值。
+
+常见错误码包括 `NOT_FOUND`（404）、`GITHUB_AUTH_ERROR`（401）、`GITHUB_FORBIDDEN`（权限型 403）、`GITHUB_VALIDATION_ERROR`（422）、`GITHUB_TIMEOUT` 和 `GITHUB_NETWORK_ERROR`。
 
 ## 写操作与安全
 

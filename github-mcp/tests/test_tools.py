@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -266,7 +267,8 @@ def test_get_pr_files_paginates_and_truncates_patch(github) -> None:
     assert len(first["patch"]) == 20 and first["patch_truncated"] is True
     assert "blob_url" not in first and "previous_filename" not in first
     assert second["previous_filename"] == "api/old.py"
-    assert second["patch"] is None  # GitHub omitted patch (binary / too large)
+    assert second["patch_unavailable"] is True
+    assert "patch" not in second
 
 
 def test_get_pr_files_without_patch_and_last_page(github) -> None:
@@ -543,7 +545,7 @@ def test_code_search_marks_and_filters_private_results(github) -> None:
         _code_item("langgenius/dify-docs-registry", True),
         _code_item("langgenius/unknown", None),
     ]
-    github({"/search/code": {"total_count": 3, "items": items}})
+    fake = github({"/search/code": {"total_count": 3, "items": items}})
 
     all_data = call("github_code_search", {"query": "rbac"})["data"]
     assert [i["repository"]["private"] for i in all_data["items"]] == [False, True, None]
@@ -557,6 +559,9 @@ def test_code_search_marks_and_filters_private_results(github) -> None:
     private = call("github_code_search", {"query": "rbac", "visibility": "private"})["data"]
     assert [i["repository"]["full_name"] for i in private["items"]] == ["langgenius/dify-docs-registry"]
     assert private["filtered_out"] == 2
+    assert [request.url.params["q"] for request in fake.requests] == [
+        "rbac org:langgenius", "rbac org:langgenius is:public", "rbac org:langgenius is:private",
+    ]
 
     bad = call("github_code_search", {"query": "rbac", "visibility": "internal"})
     assert bad["code"] == "BAD_ARGUMENT"
@@ -635,7 +640,7 @@ def test_search_api_error_is_reported(github) -> None:
     )
     result = call("github_search_issues", {"repo": "o/r", "query": "x"})
     assert result["success"] is False
-    assert result["code"] == "GITHUB_API_ERROR"
+    assert result["code"] == "GITHUB_VALIDATION_ERROR"
     assert "HTTP 422" in result["error"]
     assert "repo_access" not in result
     assert fake.paths() == ["/search/issues", "/repos/o/r"]
@@ -691,7 +696,7 @@ def test_code_search_on_inaccessible_repo_reports_repo_not_accessible(github) ->
 def test_code_search_422_without_repo_scope_keeps_original_error(github) -> None:
     fake = github({"/search/code": lambda r: httpx.Response(422, json={"message": "Validation Failed"})})
     result = call("github_code_search", {"query": "rbac", "scope": "langgenius"})
-    assert result["code"] == "GITHUB_API_ERROR" and "HTTP 422" in result["error"]
+    assert result["code"] == "GITHUB_VALIDATION_ERROR" and "HTTP 422" in result["error"]
     assert fake.paths() == ["/search/code"]
 
 
@@ -701,7 +706,7 @@ def test_search_422_with_inconclusive_probe_keeps_original_error(github) -> None
 
     github({"/search/issues": lambda r: httpx.Response(422, json=_SEARCH_422), "/repos/o/r": boom})
     result = call("github_search_issues", {"repo": "o/r", "query": "x"})
-    assert result["code"] == "GITHUB_API_ERROR" and "HTTP 422" in result["error"]
+    assert result["code"] == "GITHUB_VALIDATION_ERROR" and "HTTP 422" in result["error"]
 
 
 @pytest.mark.parametrize(
@@ -716,7 +721,7 @@ def test_search_422_with_temporary_probe_failure_keeps_original_error(github, st
         }
     )
     result = call("github_search_issues", {"repo": "o/r", "query": "x"})
-    assert result["code"] == "GITHUB_API_ERROR" and "HTTP 422" in result["error"]
+    assert result["code"] == "GITHUB_VALIDATION_ERROR" and "HTTP 422" in result["error"]
     assert "repo_access" not in result
 
 
@@ -736,6 +741,158 @@ def test_search_non_422_error_does_not_probe(github) -> None:
     result = call("github_search_issues", {"repo": "o/r", "query": "x"})
     assert result["code"] == "GITHUB_API_ERROR" and "HTTP 500" in result["error"]
     assert fake.paths() == ["/search/issues"]
+
+
+@pytest.mark.parametrize(("tool", "kind"), [("github_search_prs", "pr"), ("github_search_issues", "issue")])
+def test_search_accepts_scope_sort_and_page(github, tool, kind):
+    fake = github({"/search/issues": lambda r: httpx.Response(
+        200, json={"total_count": 100, "items": []}, headers=_link(True),
+    )})
+    result = call(tool, {"scope": "org:langgenius", "query": "timeout", "limit": 45, "page": 2, "sort": "updated"})
+    assert result["success"] is True and fake.paths() == ["/search/issues"]
+    assert dict(fake.requests[0].url.params) == {
+        "q": f"org:langgenius is:{kind} timeout", "per_page": "30", "page": "2", "sort": "updated",
+    }
+    assert result["data"]["page"] == 2 and result["data"]["has_next_page"] is True
+    assert "repo_access" not in result["data"]
+    assert call(tool, {"query": "timeout"})["code"] == "BAD_ARGUMENT"
+
+
+def test_get_pr_fetches_details_files_reviews_and_comments_in_parallel(monkeypatch):
+    path = "/repos/o/r/pulls/42"
+    objects = {
+        path: _pr_raw(),
+        f"{path}/files": [{"filename": "a.py", "patch": "+1"}],
+        f"{path}/reviews": [{"id": 10, "user": USER, "state": "APPROVED", "body": "review"}],
+        f"{path}/comments": [{
+            **_comment(3), "path": "a.py", "line": 18, "pull_request_review_id": 10, "diff_hunk": "x" * 700,
+        }],
+    }
+
+    async def exercise():
+        arrived = set()
+        started = asyncio.Event()
+
+        async def upstream(request):
+            arrived.add(request.url.path)
+            if arrived == objects.keys():
+                started.set()
+            await started.wait()
+            return httpx.Response(200, json=objects[request.url.path])
+
+        monkeypatch.setattr(tools, "_TRANSPORT", httpx.MockTransport(upstream))
+        return await asyncio.wait_for(tools.handle("github_get_pr", {
+            "repo": "o/r", "pr_number": 42, "include_files": True, "include_reviews": True,
+            "fields": ["head.sha"],
+        }, SETTINGS), timeout=2)
+
+    data = asyncio.run(exercise())["data"]
+    assert data["pr"] == {"head.sha": "bbb"}
+    assert data["files"]["files"] == [{"filename": "a.py"}]
+    assert data["reviews"]["reviews"] == [{"id": 10, "user": "octocat", "state": "APPROVED", "body": "review"}]
+    [comment] = data["reviews"]["diff_comments"]
+    assert comment["path"] == "a.py" and comment["line"] == 18 and comment["pull_request_review_id"] == 10
+    assert comment["diff_hunk_truncated"] is True and len(comment["diff_hunk"]) == 600
+
+
+def test_list_pr_reviews_paginates_both_lists(github):
+    path = "/repos/o/r/pulls/42"
+    fake = github({
+        f"{path}/reviews": [{"state": "APPROVED"}],
+        f"{path}/comments": lambda r: httpx.Response(200, json=[{"path": "a.py"}], headers=_link(True)),
+    })
+    result = call("github_list_pr_reviews", {
+        "repo": "o/r", "pr_number": 42, "page": 3, "per_page": 2, "fields": ["state"],
+    })["data"]
+    assert result["reviews"] == [{"state": "APPROVED"}]
+    assert result["diff_comments"] == [{"state": None}]
+    assert result["has_next_page"] is True
+    assert result["reviews_has_next_page"] is False and result["diff_comments_has_next_page"] is True
+    assert [dict(r.url.params) for r in fake.requests] == [{"page": "3", "per_page": "2"}] * 2
+
+
+@pytest.mark.parametrize("tool", ["github_get_issue", "github_list_issue_comments"])
+@pytest.mark.parametrize("total, expected_pages", [(0, []), (1, [1]), (10, [2, 3]), (12, [3])])
+def test_latest_issue_comments_fills_window_without_reading_early_pages(github, tool, total, expected_pages):
+    path = "/repos/o/r/issues/7"
+
+    def comments(request):
+        page = int(request.url.params["page"])
+        assert request.url.params["per_page"] == "4"
+        return httpx.Response(200, json=[_comment(i) for i in range((page - 1) * 4 + 1, min(page * 4, total) + 1)])
+
+    fake = github({path: _issue_raw(total), f"{path}/comments": comments})
+    data = call(tool, {
+        "repo": "o/r", "issue_number": 7, "latest": True, "page": 90, "per_page": 4,
+        "comments_page": 90, "comments_per_page": 4,
+    })["data"]
+    items = data["comments"]["items"] if tool == "github_get_issue" else data["comments"]
+    assert items == [tools.shaping.shape_comment(_comment(i)) for i in range(max(1, total - 3), total + 1)]
+    assert sorted(int(request.url.params["page"]) for request in fake.requests[1:]) == expected_pages
+
+
+@pytest.mark.parametrize("tool", ["github_get_pr_files", "github_compare"])
+def test_diff_filters_paths_and_budgets_patches(github, tool):
+    files = [
+        {"filename": "other/a.py", "patch": "do not include"},
+        {"filename": "src/package-lock.json", "patch": "generated"},
+        {"filename": "src/site.min.js", "patch": "generated"},
+        {"filename": "src/a.py", "patch": "12345"},
+        {"filename": "src/b.py", "patch": "67890"},
+        {"filename": "src/c.py", "patch": "left out"},
+        {"filename": "src/logo.png", "patch": None},
+    ]
+    pr_path = "/repos/o/r/pulls/42/files"
+    compare_path = "/repos/o/r/compare/main...head"
+    fake = github({
+        pr_path: lambda r: httpx.Response(200, json=files, headers=_link(True)),
+        compare_path: {"commits": [_commit("sha", "msg")], "files": files, "total_commits": 250},
+    })
+    data = call(tool, {
+        "repo": "o/r", "pr_number": 42, "base": "main", "head": "head", "max_commits": 0,
+        "path_glob": "src/*", "include_patch": True, "max_patch_chars": 4, "max_total_patch_chars": 6,
+    })["data"]
+    assert sum(len(file.get("patch", "")) for file in data["files"]) == 6
+    lock, minified, first, second, omitted, unavailable = data["files"]
+    assert lock["patch_omitted_reason"] == minified["patch_omitted_reason"] == "generated_file"
+    assert first["patch"] == "1234" and second["patch"] == "67" and second["patch_truncated"] is True
+    assert omitted["patch_omitted_reason"] == "total_patch_budget"
+    assert unavailable["patch_unavailable"] is True
+    if tool == "github_compare":
+        assert fake.requests[0].url.params["per_page"] == "1"
+        assert data["commits"] == [] and data["files_filtered_out"] == 1
+    else:
+        assert data["has_next_page"] is True and data["count"] == 6
+
+
+def test_default_shaping_omits_optional_metadata_and_caps_code_fragments(github):
+    pr = {"number": 42, "draft": False, "comments": 0, "body": None, "labels": [], "requested_reviewers": []}
+    github({
+        "/repos/o/r/pulls/42": pr,
+        "/search/code": {"items": [{**_code_item("o/r", False), "text_matches": [{"fragment": "x" * 900}]}]},
+    })
+    data = call("github_get_pr", {"repo": "o/r", "pr_number": 42})["data"]
+    assert data == {"number": 42, "draft": False, "comments": 0}
+    item = call("github_code_search", {"query": "x"})["data"]["items"][0]
+    assert item["fragments"] == ["x" * 600]
+
+
+def test_get_file_selects_inclusive_lines_before_applying_character_limit(github):
+    file_data = {
+        "type": "file", "encoding": "base64", "content": base64.b64encode("A\r\n二\r\nCCC\nD".encode()).decode(),
+    }
+    fake = github({"/repos/o/r/contents/a": file_data})
+    args = {"repo": "o/r", "path": "a"}
+    assert call("github_get_file", args)["data"]["total_lines"] == 4
+    data = call("github_get_file", {**args, "start_line": 2, "end_line": 3, "max_chars": 4})["data"]
+    assert (data["content"], data["start_line"], data["end_line"], data["total_lines"]) == ("二\r\nC", 2, 3, 4)
+    assert data["content_truncated"] is True and data["content_chars"] == 7
+    assert call("github_get_file", {**args, "start_line": 4})["data"]["content"] == "D"
+    assert call("github_get_file", {**args, "end_line": 1})["data"]["content"] == "A\r\n"
+    assert call("github_get_file", {**args, "start_line": 9})["data"]["content"] == ""
+    assert call("github_get_file", {**args, "start_line": 3, "end_line": 2})["code"] == "BAD_ARGUMENT"
+    assert call("github_get_file", {**args, "start_line": 0})["code"] == "BAD_ARGUMENT"
+    assert len(fake.requests) == 5
 
 
 def test_every_tool_schema_documents_its_arguments() -> None:
