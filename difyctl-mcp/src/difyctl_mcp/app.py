@@ -15,6 +15,7 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 import uvicorn
 from pydantic import Field
+from starlette.datastructures import Headers
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -46,6 +47,7 @@ from .store import Store
 log = logging.getLogger("difyctl_mcp")
 MCP_BODY_LIMIT = 36 * 1024 * 1024  # a 25 MB file as base64 plus JSON-RPC framing
 LARGE_REQUEST_BYTES = 1024 * 1024
+PREFIX_READ_TIMEOUT_SECONDS = 10
 FORM_BODY_LIMIT = 64 * 1024
 RATE_LIMITS = {"/register": (20, 3600), "/token": (60, 60), "/revoke": (60, 60), "/authorize": (30, 60), "/login": (120, 60)}
 INSTRUCTIONS = """difyctl for Dify, running as the Dify account that authorized this connection.
@@ -89,69 +91,119 @@ class RateLimit:
         await self.app(scope, receive, send)
 
 
-class LargeRequestLimit:
-    """Bound concurrent large /mcp requests (uploads) before their body is read or decoded.
-
-    Requests with a known large body take a slot before reading. For chunked bodies, take a slot
-    only when the bytes read cross LARGE_REQUEST_BYTES.
-    """
-
-    def __init__(self, app: ASGIApp, provider, settings: Settings):
-        self.app, self.provider, self.settings = app, provider, settings
-        self.state = app.state
+class _RequestSlots:
+    def __init__(self, limit: int, account_limit: int):
+        self.limit = limit
+        self.account_limit = account_limit
         self.active = 0
         self.per_account: dict[str, int] = defaultdict(int)
+
+    def try_acquire(self, key: str) -> bool:
+        if self.active >= self.limit or self.per_account.get(key, 0) >= self.account_limit:
+            return False
+        self.active += 1
+        self.per_account[key] += 1
+        return True
+
+    def release(self, key: str) -> None:
+        self.active -= 1
+        self.per_account[key] -= 1
+        if not self.per_account[key]:
+            del self.per_account[key]
+
+
+class LargeRequestLimit:
+    """Limit prefix reads and large uploads independently for authenticated MCP requests."""
+
+    def __init__(self, app: ASGIApp, provider, settings: Settings):
+        self.app, self.provider = app, provider
+        self.state = app.state
+        self.prefix_slots = _RequestSlots(settings.max_concurrent_prefix_reads, settings.max_account_prefix_reads)
+        self.upload_slots = _RequestSlots(settings.max_concurrent_uploads, settings.max_account_uploads)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
         if scope["type"] != "http" or scope.get("path") != "/mcp" or scope.get("method") != "POST":
             await self.app(scope, receive, send)
             return
-        headers = dict(scope.get("headers") or [])
+        headers = Headers(scope=scope)
         try:
-            length = int(headers.get(b"content-length", b""))
+            length = int(headers.get("content-length", ""))
         except ValueError:
             length = None
         if length is not None and 0 <= length <= LARGE_REQUEST_BYTES:
             await self.app(scope, receive, send)
             return
-        authorization = headers.get(b"authorization", b"").decode("latin-1")
+        # Use the same Authorization header selection as the MCP auth middleware.
+        authorization = headers.get("authorization", "")
         token = await self.provider.load_access_token(authorization[7:]) if authorization.lower().startswith("bearer ") else None
         if token is None:
             await self.app(scope, receive, send)  # rejected with 401 by the auth middleware before the body is read
             return
+        key = token.subject or token.client_id
         if length is None or length < 0:
-            receive, large = await self._read_prefix(receive)
+            admission = await self._admit_chunked(receive, key)
+            if isinstance(admission, Response):
+                await admission(scope, receive, send)
+                return
+            receive, large = admission
             if not large:
                 await self.app(scope, receive, send)
                 return
-        key = token.subject or token.client_id
-        if self.active >= self.settings.max_concurrent_uploads or self.per_account.get(key, 0) >= self.settings.max_account_uploads:
-            await JSONResponse({"error": "busy", "error_description": "Too many large requests in progress; retry shortly"},
-                               status_code=503, headers={"Retry-After": "5"})(scope, receive, send)
+        elif not self.upload_slots.try_acquire(key):
+            await self._upload_busy()(scope, receive, send)
             return
-        self.active += 1
-        self.per_account[key] += 1
         try:
             await self.app(scope, receive, send)
         finally:
-            self.active -= 1
-            self.per_account[key] -= 1
-            if not self.per_account[key]:
-                del self.per_account[key]
+            self.upload_slots.release(key)
+
+    async def _admit_chunked(self, receive: Receive, key: str) -> tuple[Receive, bool] | Response:
+        if not self.prefix_slots.try_acquire(key):
+            return JSONResponse({"error": "busy", "error_description": "Too many request prefixes in progress; retry shortly"},
+                                status_code=503, headers={"Retry-After": "5"})
+        try:
+            prefix = await self._read_prefix(receive)
+            if prefix is None:
+                return JSONResponse({"error": "request_timeout", "error_description": "Timed out reading request body prefix"},
+                                    status_code=408)
+            _, large = prefix
+            # Acquire the upload slot before releasing the prefix slot, with no intervening await.
+            if large and not self.upload_slots.try_acquire(key):
+                return self._upload_busy()
+            return prefix
+        finally:
+            self.prefix_slots.release(key)
 
     @staticmethod
-    async def _read_prefix(receive: Receive) -> tuple[Receive, bool]:
+    def _upload_busy() -> JSONResponse:
+        return JSONResponse({"error": "busy", "error_description": "Too many large requests in progress; retry shortly"},
+                            status_code=503, headers={"Retry-After": "5"})
+
+    @staticmethod
+    async def _read_prefix(receive: Receive) -> tuple[Receive, bool] | None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + PREFIX_READ_TIMEOUT_SECONDS
+        timeout = asyncio.timeout_at(deadline)
         prefix = bytearray()
         large = False
-        while True:
-            message = await receive()
-            if message["type"] != "http.request":
-                break
-            body = message.get("body", b"")
-            large = len(prefix) + len(body) > LARGE_REQUEST_BYTES
-            if large or not message.get("more_body", False):
-                break
-            prefix.extend(body)
+        try:
+            async with timeout:
+                while True:
+                    message = await receive()
+                    # An already-buffered receive can return without yielding to the timeout callback.
+                    if loop.time() >= deadline:
+                        return None
+                    if message["type"] != "http.request":
+                        break
+                    body = message.get("body", b"")
+                    large = len(prefix) + len(body) > LARGE_REQUEST_BYTES
+                    if large or not message.get("more_body", False):
+                        break
+                    prefix.extend(body)
+        except TimeoutError:
+            if not timeout.expired():
+                raise
+            return None
 
         buffered = deque()
         if prefix:

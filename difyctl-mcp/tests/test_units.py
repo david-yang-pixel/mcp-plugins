@@ -507,7 +507,8 @@ def test_large_mcp_requests_are_bounded_before_the_body_is_read(tmp_path):
         gate.set()
         await asyncio.gather(first, second, small)
     asyncio.run(scenario())
-    assert responses == [503, 503] and len(read) == 3 and limiter.active == 0 and not limiter.per_account
+    assert responses == [503, 503] and len(read) == 3
+    assert limiter.upload_slots.active == 0 and not limiter.upload_slots.per_account
 
 
 def test_directories_count_against_the_quota_and_depth_is_capped(tmp_path):
