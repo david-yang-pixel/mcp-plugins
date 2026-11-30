@@ -5,7 +5,7 @@ import base64
 import binascii
 import json
 import logging
-import subprocess
+from contextlib import ExitStack, asynccontextmanager, suppress
 import threading
 import time
 from collections import defaultdict, deque
@@ -35,12 +35,12 @@ from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, Re
 from mcp.server.transport_security import RequestBodyLimitMiddleware, TransportSecuritySettings
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
-from . import files
+from . import files, updates
 from .login import Login
 from .oauth import HashedClientAuthenticator, Provider, authorize_cookie
 from .policy import PolicyError
 from .runner import Runner
-from .service import Failure, Service
+from .service import Failure, RWLock, Service
 from .settings import LEVELS, Settings
 from .store import Store
 
@@ -263,13 +263,20 @@ def tool_result(payload: dict) -> CallToolResult:
                           isError=payload.get("outcome") == "failed")
 
 
-def difyctl_version(binary: str, home: Path) -> str | None:
-    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(home), "DIFY_CONFIG_DIR": str(home / "probe"), "DIFY_OUTPUT": "json"}
-    try:
-        output = subprocess.run([binary, "version", "--json"], capture_output=True, timeout=30, env=env, check=False).stdout
-        return json.loads(output)["client"]["version"]
-    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
-        return None
+class ReleaseGate:
+    """Let requests finish with the same CLI, skills and operation descriptors."""
+
+    def __init__(self, app: ASGIApp, lock: RWLock):
+        self.app, self.lock = app, lock
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        path = scope.get("path", "")
+        runs_cli = (path == "/mcp" and scope.get("method") == "POST") or path.startswith("/login")
+        if scope["type"] == "http" and runs_cli:
+            async with self.lock.read():
+                await self.app(scope, receive, send)
+        else:
+            await self.app(scope, receive, send)
 
 
 def create_app(settings: Settings | None = None, *, runner: Runner | None = None) -> ASGIApp:
@@ -310,7 +317,8 @@ def create_app(settings: Settings | None = None, *, runner: Runner | None = None
         return JSONResponse({"ok": ok, "service": "difyctl-mcp", "configured": settings.configured, "difyctl": version},
                             status_code=200 if ok else 503)
 
-    version = difyctl_version(settings.difyctl_bin, settings.home_dir)
+    bundled = updates.cli_version(settings.difyctl_bin, settings.home_dir)
+    version = bundled
     routes = [
         Route("/.well-known/oauth-authorization-server" + issuer_path,
               endpoint=cors(request_response(MetadataHandler(metadata).handle), ["GET", "OPTIONS"]), methods=["GET", "OPTIONS"]),
@@ -336,6 +344,61 @@ def create_app(settings: Settings | None = None, *, runner: Runner | None = None
     app = server.streamable_http_app(json_response=True, stateless_http=True, max_request_body_size=MCP_BODY_LIMIT,
                                      transport_security=security)
     app.router.routes.extend(routes)
+    if settings.auto_update and bundled and updates.STABLE.fullmatch(bundled):
+        root = settings.data_dir / "cli-releases"
+        gate = RWLock()
+        held = ExitStack()
+        app.add_middleware(ReleaseGate, lock=gate)
+
+        def use_package(package: Path):
+            nonlocal version, held
+            with ExitStack() as new:
+                new.enter_context(updates.pin(package))
+                held.close()
+                held = new.pop_all()
+            runner.binary = str(package / "difyctl")
+            settings.skills_dir = package / "skills"
+            service.descriptors.clear()
+            version = package.name
+            log.info("Using difyctl %s", version)
+
+        async def activate(package: Path):
+            if package.name != version and await asyncio.to_thread(usable, package):
+                async with gate.write():
+                    use_package(package)
+
+        def usable(package: Path) -> bool:
+            binary = package / "difyctl"
+            if not updates.matches_pin(binary, package.name):
+                log.warning("Ignoring installed difyctl %s with an untrusted digest", package.name)
+                return False
+            if updates.cli_version(str(binary), settings.home_dir) == package.name:
+                return True
+            log.warning("Ignoring unusable installed difyctl %s", package.name)
+            return False
+
+        original_lifespan = app.router.lifespan_context
+
+        @asynccontextmanager
+        async def lifespan(application):
+            async with original_lifespan(application) as state:
+                try:
+                    for package in updates.installed(root, bundled):
+                        if usable(package):
+                            use_package(package)
+                            break
+                except OSError as exc:
+                    log.warning("Could not restore installed difyctl: %s", exc)
+                task = asyncio.create_task(updates.monitor(root, bundled, activate))
+                try:
+                    yield state
+                finally:
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+                    held.close()
+
+        app.router.lifespan_context = lifespan
     app.state.login = login
     return RateLimit(LargeRequestLimit(app, provider, settings))
 
