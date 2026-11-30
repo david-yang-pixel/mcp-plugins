@@ -27,6 +27,8 @@ HTTP `POST /query` 与 MCP `tools/call`（`/mcp`，以及 `scripts/db_gateway_mc
 | `offset` | 否 | 跳过的行数，默认 `0`。翻页时传上一页的 `next_offset`。 |
 | `limit` | 否 | 每页行数，默认且最大为 `postgres.max_rows`（默认 1000），超过时按上限返回并给出 warning。 |
 | `format` | 否 | `csv`（默认）或 `json`。 |
+| `max_cell_chars` | 否 | 单个单元格返回的最大字符数，默认 4096。SQL NULL 保持原样。 |
+| `max_response_bytes` | 否 | 工具结果的 UTF-8 字节预算，默认 512 KiB，范围 4 KiB 至 1 MiB。 |
 | `explain` | 否 | 布尔值，默认 `false`。为 `true` 时返回执行计划而不是数据，见下文。 |
 | `count_total` | 否 | 布尔值，默认 `false`。为 `true` 且本页取满时，额外统计总行数填入 `total_rows`（多一个往返，受 `count_timeout_seconds` 限制）。翻页只需 `has_more` / `next_offset`，不需要总数时不要开。 |
 
@@ -36,13 +38,14 @@ HTTP `POST /query` 与 MCP `tools/call`（`/mcp`，以及 `scripts/db_gateway_mc
 
 ### 返回字段
 
-- `success`、`code`、`error`：失败时 `code` 为 `UNKNOWN_DATABASE`、`INVALID_ARGUMENT`、`SQL_SAFETY_ERROR`、`TELEPORT_EXPIRED`、`QUERY_TIMEOUT` 或 `QUERY_ERROR`。
+- `success`、`code`、`error`：失败时 `code` 为 `UNKNOWN_DATABASE`、`INVALID_ARGUMENT`、`SQL_SAFETY_ERROR`、`TELEPORT_EXPIRED`、`QUERY_TIMEOUT`、`QUERY_ERROR` 或 `RESPONSE_TOO_LARGE`（列名或元数据超过预算）。
   - `QUERY_ERROR`（pool 模式）的 `error` 与 psql 输出一致，包含 PostgreSQL 的 `ERROR`、`DETAIL`、`HINT`，以及出错位置：`POSITION`（相对调用方提交的 SQL，换算掉网关包装的前缀）、`LINE n:` 原文和 `^` 标记。例如列名写错时会带 `HINT:  Perhaps you meant to reference the column "workflow_runs.status".`，`uuid = text` 时会提示显式类型转换。psql 模式直接返回 psql 的错误输出（同样含 `HINT`，但 `LINE` 行号按包装后的语句计算，比原 SQL 多 1）。
-  - `QUERY_TIMEOUT` 的 `error` 末尾附上查询涉及表（从 SQL 的 `FROM`/`JOIN` 中提取，排除 CTE 名）在 `pg_indexes` 中的现有索引定义，方便判断条件是否命中索引。索引列表在进程内按库缓存，最多每小时刷新一次；获取索引用单独的短超时（语句 2 秒，总预算 5 秒），失败时只记日志、60 秒内不重试，原超时错误保持不变。
+  - `QUERY_TIMEOUT` 的 `error` 末尾附上查询涉及表（从 SQL 的 `FROM`/`JOIN` 中提取，排除 CTE 名）在 `pg_indexes` 中的现有索引定义，方便判断条件是否命中索引。索引列表在进程内按库缓存，最多每小时刷新一次；获取索引用单独的短超时（语句 2 秒，总预算最多 5 秒），剩余请求时间不足 2 秒时只读缓存。失败时只记日志、60 秒内不重试，原超时错误保持不变。
 - `row_count`：本页真实数据行数，按 CSV 解析计数（多行字段算一行，没有 psql 的 `(N rows)` 页脚）。
-- `total_rows`：结果总行数。结果在本页内取完时为精确值；本页取满（`has_more=true`）时为 `null`，除非传了 `count_total=true` 且计数在预算内完成。为 `null` 时原因写在 `warnings` 里（未请求计数、计数超时等）。
+- `total_rows`：结果总行数。游标已取完时为精确值，包括之后按字节截断返回行的情况；游标还有数据时为 `null`，除非传了 `count_total=true` 且计数在预算内完成。为 `null` 时原因写在 `warnings` 里（未请求计数、计数超时等）。
 - `has_more` / `truncated`：后面是否还有数据；`truncated` 是旧字段，值与 `has_more` 相同。
-- `next_offset`：有下一页时为下一页的 `offset`，没有时为 `null`。`offset`、`limit` 返回实际生效的值。
+- `truncated_by_bytes`：字节预算触发整行截断时为 `true`。
+- `next_offset`：有下一页时为 `offset + row_count`，没有时为 `null`。首行放不下时会给出缩小查询列或调整预算的提示。
 - `columns`：列名数组。
 - `format=csv`：`csv` 为表头加数据。psql CSV 中 **NULL 与空字符串都输出为空字段**，无法区分；需要区分时请用 `json`。
 - `format=json`：`csv` 为空字符串，另返回 `rows`（**数组的数组**，与 `columns` 顺序一致，保留重名列）和 `column_types`（PostgreSQL 类型名，例如 `integer`、`timestamp with time zone`，由 psql `\gdesc` 获取，只解析不执行，额外一次往返）。值都是 PostgreSQL 文本表示的字符串（数字、`t`/`f`、JSON 文本等不做类型转换），SQL NULL 为 `null`，空字符串为 `""`。
@@ -77,17 +80,17 @@ SQL 先按原规则通过只读校验（调用方自己写 `EXPLAIN ...` 仍会�
 ### 连接方式 `postgres.driver`
 
 - `psql`（默认）：每次查询启动一个 psql 进程并新建连接。经 `tsh proxy db --tunnel` 建连（TLS 到 Teleport、DB agent、Postgres 认证）约需 2 秒，`timing_ms.connect_and_overhead_ms` 主要就是这部分。
-- `pool`：进程内用 psycopg 连接池为每个库（prod、billing、plugin）保持连接，平时一次查询只需自身的往返。执行方式与 psql 路径一致。默认（不计数）每页只有一个往返：`BEGIN READ ONLY; SET LOCAL statement_timeout; DECLARE; [MOVE offset;] FETCH; SELECT pg_advisory_unlock_all(); ROLLBACK` 作为一个批次发出，任一语句出错时后面的语句不会执行，由网关补发回滚和解锁。传 `count_total=true` 时为两个往返：第一个到 `FETCH` 为止；第二个是 `[SET LOCAL statement_timeout; MOVE ALL;] SELECT pg_advisory_unlock_all(); ROLLBACK`，只有页面取满时才执行计数。每个批次是一条简单查询消息，结束后一律回滚。值按 PostgreSQL 文本输出返回，csv/json 结果与 psql 路径逐字一致。`column_types` 用 `format_type()` 解析并缓存；不计数时这条网关内置的类型查询在回滚之后执行（只在类型首次出现时多一次往返）。连接池的连接不使用服务端预备语句（`prepare_threshold=None`），出错后不会残留失效的预备语句缓存。
+- `pool`：进程内用 psycopg 连接池为每个库（prod、billing、plugin、knowledgefs）保持连接，平时一次查询只需自身的往返。执行方式与 psql 路径一致。默认（不计数）每页只有一个往返：`BEGIN READ ONLY; SET LOCAL statement_timeout; DECLARE; [MOVE offset;] FETCH; SELECT pg_advisory_unlock_all(); ROLLBACK` 作为一个批次发出，任一语句出错时后面的语句不会执行，由网关补发回滚和解锁。传 `count_total=true` 时为两个往返：第一个到 `FETCH` 为止；第二个是 `[SET LOCAL statement_timeout; MOVE ALL;] SELECT pg_advisory_unlock_all(); ROLLBACK`，只有页面取满时才执行计数。每个批次是一条简单查询消息，结束后一律回滚。值按 PostgreSQL 文本输出返回，csv/json 结果与 psql 路径逐字一致。`column_types` 用 `format_type()` 解析并缓存；不计数时这条网关内置的类型查询在回滚之后执行（只在类型首次出现时多一次往返）。连接池的连接不使用服务端预备语句（`prepare_threshold=None`），出错后不会残留失效的预备语句缓存。
 
 pool 模式与 Teleport 续期的配合：
 - 连接池不接触证书，只连接本机隧道端口。已建立的连接不受证书续期或过期影响（实测空闲 75 分钟、跨多次续期仍可用）；隧道本身断开时由下面的重试规则处理。
 - db-gateway 自己的会话续期（见“Teleport 会话”）不需要连接池做任何事：自管隧道跟随 `current` 软链使用新证书，不重启。
 - 后台保活：每 `pool_keepalive_seconds`（30）秒逐条探测一段时间没用过的空闲连接（空查询，超时 `pool_probe_timeout_seconds` 即 5 秒，超时直接关闭连接而不是等服务端取消）。探测成功即记为已验证，查询取连接时不再探测。保活每次只取一条、只在有空闲连接时取，取连接时不触发取连接探测，一般不会让连接池变大（查询恰好在探测期间到来时，连接池可能多建一条，空闲 240 秒后回收）。`pool_min_size=0` 的连接池不做保活，以免妨碍它缩到 0。要让“保活正常运行时取连接不探测”成立，`pool_check_idle_seconds` 需大于 2 × `pool_keepalive_seconds` − `pool_maintenance_interval_seconds`，并留些余量（默认 60 > 2 × 30 − 10 = 50）：保活只探测超过 keepalive − interval 秒没用过的连接，一条连接最长约 2 × keepalive − interval 秒不被验证。
 - 从池里复用的连接在取出后 2 秒内出现连接级错误（连接在空闲时已被断开）：立即换新连接重试一次，不清空连接池；`timing_ms.pool_reconnects` 为 1。新建的连接出错不做立即重试（多半是语句或服务端把连接弄断了）。立即重试取连接时一律先探测（池里其他同时断开的连接会被丢弃，必要时新建），最多等 5 秒；在这条已验证或新建的连接上仍因连接断开失败时，核心的重试循环不再执行第三次，一条会弄断自身连接的语句每个请求最多执行两次。
-- 其他连接级错误（隧道拒绝连接、`pool_acquire_timeout_seconds` 内拿不到连接、重试仍失败等）：清空该库的连接池并返回 `TELEPORT_EXPIRED`。核心的重试循环会间隔 `pool_retry_delay_seconds`（默认 1.5 秒，覆盖隧道重启时间）用新连接重试 `teleport_retry_attempts` 次。
+- 其他连接级错误（隧道拒绝连接、`pool_acquire_timeout_seconds` 内拿不到连接、重试仍失败等）：清空该库的连接池并返回 `TELEPORT_EXPIRED`。核心在重试前先确保自管隧道已运行，并在请求剩余时间内按 `pool_retry_delay_seconds`（默认 1.5 秒）间隔重试。
 - 空闲超过 `pool_max_idle_seconds`（240）的多余连接会被回收，常驻 `pool_min_size`（1）条；连接最长存活 `pool_max_lifetime_seconds`（1800）。超过 `pool_check_idle_seconds`（60）秒既没用过也没验证过的连接，在交给查询前先探测一次（保活正常运行时不会触发）。
 - 连接数上限沿用 `max_concurrent_queries`；单飞（singleflight）和每库并发限制不变。
-- 会话隔离：每次查询都在事务内执行并强制回滚，事务内做的会话级 `SET` / `set_config(..., false)` / `SET ROLE` 会随回滚撤销，不会被下一条查询继承。会话级 advisory lock 回滚后仍会保留，而且只读校验看不到所有取锁方式（例如 Unicode 转义标识符、`query_to_xml('...')`），所以每次查询的最后一个批次都会执行 `pg_advisory_unlock_all()`。查询中途出错时，先补发 `ROLLBACK` 和解锁再归还连接；如果清理也失败，就直接关闭这条连接。校验器拒绝 `pg_advisory_*` 只是第一道防线。
+- 会话隔离：每次查询都在事务内执行并强制回滚，事务内做的会话级 `SET` / `set_config(..., false)` / `SET ROLE` 会随回滚撤销，不会被下一条查询继承。会话级 advisory lock 回滚后仍会保留，应用自定义函数也可以持有它们，所以每次查询的最后一个批次都会执行 `pg_advisory_unlock_all()`。查询中途出错时，先补发 `ROLLBACK` 和解锁再归还连接；如果清理也失败，就直接关闭这条连接。校验器拒绝 `pg_advisory_*` 只是第一道防线。
 
 `timing_ms` 在 pool 模式下的字段：`pool_acquire_ms`（取得连接，含新建连接耗时）、`pool_new_connections`（本次新建的连接数，0 表示复用）、`query_ms`（第一个往返；不计数时就是整页唯一的往返）、`count_ms` 或 `finish_ms`（仅 `count_total=true` 时的第二个往返，执行了计数时为前者）、`describe_ms`（列类型首次出现时多一次往返，之后走缓存）、`parse_ms`、`pool_reconnects`（取到的连接已失效、换新连接重试的次数，0 或 1）。`pool_new_connections` 统计自该库上一次查询以来连接池新建的连接数，包括后台保活补建的连接。
 
@@ -101,7 +104,7 @@ pool 模式与 Teleport 续期的配合：
 - 只能有一条语句，分号只能出现在末尾。
 - 查询（去掉前置括号后）必须以 `SELECT` 或 `WITH` 开头。
 - 拒绝调用 `pg_advisory_*` / `pg_try_advisory_*` 函数（包括写成 `"pg_advisory_lock"` 的引号形式）：会话级 advisory lock 在回滚后仍留在连接上，pool 模式下会影响后续复用该连接的查询。
-- 关键字黑名单：`INSERT`、`UPDATE`、`DELETE`、`DROP`、`SET`、`SHOW`、`COPY` 等。字符串常量里出现这些词也会保守拦截，错误信息会说明命中位置。
+- 关键字黑名单适用于 SQL 代码和引号标识符。字符串值可以包含 `lock timeout`、`create` 等单词。网关拒绝 `query_to_xml*`、`dblink*`、`pg_read_file` 等可执行嵌套 SQL 或操作文件和会话的函数调用。
 
 被拒绝的 SQL 返回具体原因，例如 `仅允许以 SELECT 或 WITH 开头的只读查询（可带前置括号），检测到: EXPLAIN`，并在审计日志中记为 `REJECTED_SQL_SAFETY`。
 
@@ -110,12 +113,13 @@ pool 模式与 Teleport 续期的配合：
 | 配置 | 默认 | 说明 |
 | --- | --- | --- |
 | `postgres.max_rows` | 1000 | 单页上限。 |
-| `postgres.query_timeout_seconds` | 30 | 主查询 `statement_timeout`。客户端总超时为该值，`count_total=true` 时再加 `count_timeout_seconds`（pool 模式另加 15 秒余量）。 |
+| `postgres.query_timeout_seconds` | 30 | 主查询 `statement_timeout`。 |
 | `postgres.pool_keepalive_seconds` | 30 | 后台保活间隔，`0` 关闭（关闭后取连接时按 `pool_check_idle_seconds` 探测）。 |
 | `postgres.pool_probe_timeout_seconds` | 5 | 存活探测超时（最小 1 秒），超时的连接直接关闭。 |
 | `postgres.pool_maintenance_interval_seconds` | 10 | 保活任务的检查间隔（最小 1 秒）。 |
 | `postgres.count_timeout_seconds` | 5 | `count_total=true` 时的计数预算；设为 `0` 时关闭计数，`count_total` 不生效并给出 warning（仍会通过 `has_more` 判断是否有下一页）。 |
-| `db_gateway.audit_log_dir` | 空 | 审计日志目录，文件名固定为 `db_gateway_audit.log`，目录不存在时自动创建；相对路径相对 `config.yaml` 所在目录。为空时使用 `<resources.base_dir>/<resources.state_dir>/logs`。生产配置为 `/var/lib/mcp/logs`（挂载 `@data/logs`，持久化）。 |
+| `db_gateway.request_timeout_seconds` | 35 | 单次数据库请求总预算，含隧道准备、排队、执行、计数和重试，最大 55 秒。 |
+| `db_gateway.audit_log_dir` | 空 | 审计日志目录，文件名固定为 `db_gateway_audit.log`，目录不存在时自动创建；相对路径相对 `config.yaml` 所在目录。为空时使用 `<resources.base_dir>/<resources.state_dir>/logs`。生产配置为 `/var/lib/mcp/logs`（挂载 `@data/logs`，持久化）。每个文件约 10 MiB，保留 3 个轮转副本。 |
 
 已移除的 `db_gateway.require_ticket_id`、`db_gateway.missing_ticket_alert_interval_seconds` 和环境变量 `DB_GATEWAY_REQUIRE_TICKET_ID` 不再生效；旧 `config.yaml` 中仍有这些键时照常加载并忽略。
 
@@ -128,11 +132,12 @@ MCP `tools/call`（`/mcp` 与 stdio 版本）和 HTTP `POST /schema` 使用同�
 | 参数 | 必填 | 说明 |
 | --- | --- | --- |
 | `database` | 是 | `prod` / `billing` / `plugin` / `knowledgefs`（与 `db_gateway_query` 相同） |
-| `tables` | 是 | 表名数组，最多 20 个，例如 `["workflow_runs"]`。可写 `schema.table`；未写 schema 时匹配所有非系统 schema（`public` 排在前面）；区分大小写的表名用双引号，例如 `"\"MyTable\""`。 |
+| `tables` | 二选一 | 表名数组，最多 20 个，例如 `["workflow_runs"]`。可写 `schema.table`；未写 schema 时匹配所有非系统 schema（`public` 排在前面）；区分大小写的表名用双引号，例如 `"\"MyTable\""`。 |
+| `table_pattern` | 二选一 | 按 SQL `LIKE` 匹配表名，例如 `workflow%` 或 `%`，最多返回 20 张表。 |
 
-返回 `tables`：每张表一项，含 `schema`、`table`、`columns`（`name`、`type`、`nullable`，有默认值时带 `default`）和 `indexes`（`name`、`definition`，即 `pg_indexes.indexdef`，主键索引名通常以 `_pkey` 结尾）。找不到的表放在 `not_found`，并在 `warnings` 中说明。失败时 `success=false`，`code` 为 `UNKNOWN_DATABASE`、`INVALID_ARGUMENT`、`TELEPORT_EXPIRED`、`QUERY_TIMEOUT` 或 `QUERY_ERROR`。
+返回 `tables`：每张表一项，含 `schema`、`table`、`approx_rows`（`pg_class.reltuples` 的估计值，未知时为 `null`）、`columns`（`name`、`type`、`nullable`，有默认值时带 `default`）和 `indexes`（`name`、`definition`，即 `pg_indexes.indexdef`，主键索引名通常以 `_pkey` 结尾）。找不到的表放在 `not_found`，并在 `warnings` 中说明。失败时 `success=false`，`code` 为 `UNKNOWN_DATABASE`、`INVALID_ARGUMENT`、`TELEPORT_EXPIRED`、`QUERY_TIMEOUT` 或 `QUERY_ERROR`。
 
-列来自 `information_schema.columns`，索引来自 `pg_indexes`。两条查询都是网关内置的只读 SQL，表名只作为绑定参数传入（`table_name = ANY(%s)`），在同一个 `READ ONLY` 事务中以 `statement_timeout`（`query_timeout_seconds` 与 15 秒取小）执行后回滚；`BEGIN`、两条查询和 `ROLLBACK` 用 psycopg pipeline 一次发出，只有一个往返（超时时附带索引的目录查询同样如此）。pool 模式复用连接池；psql 模式用 psycopg 临时建一条连接，用完关闭。类型名缩写（`varchar`、`timestamptz` 等）与 `scripts/dump_db_schema.py` 共用 `db_gateway.schema_info`。
+列来自 `information_schema.columns`，索引来自 `pg_indexes`。按表名查询的目录结果按库与表缓存 10 分钟。两条查询都是网关内置的只读 SQL，表名只作为绑定参数传入（`table_name = ANY(%s)`），在同一个 `READ ONLY` 事务中以 `statement_timeout`（`query_timeout_seconds` 与 15 秒取小）执行后回滚；`BEGIN`、两条查询和 `ROLLBACK` 用 psycopg pipeline 一次发出，只有一个往返（超时时附带索引的目录查询同样如此）。pool 模式复用连接池；psql 模式用 psycopg 临时建一条连接，用完关闭。类型名缩写（`varchar`、`timestamptz` 等）与 `scripts/dump_db_schema.py` 共用 `db_gateway.schema_info`。
 
 所有工具都在 `tools/list` 中声明 `annotations.readOnlyHint: true`、`destructiveHint: false`。OpenConnector 等客户端据此判断读写，未声明时新工具会被当作 write 并要求确认。
 
@@ -237,38 +242,46 @@ db-gateway 用镜像自带的 tsh 18.11.0（`teleport.tsh_path`，`/opt/teleport
 | --- | --- |
 | `function_name` | 函数名（含 `--2` 等后缀），`^[A-Za-z0-9_-]{1,64}$`。与下面两项二选一。 |
 | `tenant_id` + `plugin_id` | 工作空间 UUID 和 `publisher/name`。网关查 `plugin_installations` LEFT JOIN `serverless_runtimes` 得到函数名；安装表反映当前状态，故障后升级或重装过要按故障时的版本查。 |
-| `start_time` + `end_time` | ISO 8601 或毫秒时间戳；不带时区按 `default_timezone`（北京时间）；`end_time` 不含端点；小于 1e11 的数字视为秒级时间戳并拒绝。与 `since_minutes` 二选一。 |
+| `start_time` + `end_time` | ISO 8601 或毫秒时间戳，结束不含端点。PostgreSQL、SigNoz 和 Lambda 的 UTC 时间用 `Z`，北京时间用 `+08:00`。与 `since_minutes` 二选一。 |
+| `timezone` | IANA 时区名，如 `UTC` 或 `Asia/Shanghai`，用于解析没有偏移的输入。省略时沿用默认北京时间。无偏移时间会触发包含 UTC 和北京时间实际窗口的告警。 |
 | `since_minutes` | 最近 N 分钟，无上限。 |
 | `filter_pattern` | CloudWatch 过滤语法，原样透传，例如 `"ERROR"`、`"Traceback"`、`"<RequestId>"`。 |
 | `log_stream_names` | 只查这些日志流。 |
+| `request_id` | 仅保留包含此 Lambda RequestId 的事件。 |
+| `exclude_report_lines` | 为 `true` 时过滤 `REPORT RequestId:` 统计行。 |
 | `limit` | 本次最多返回的事件数，默认 1000，最大 10000。 |
 | `next_token` | 上次返回的翻页令牌。续页时用上次返回的 `window.start_ms`、`window.end_ms` 作为 `start_time`、`end_time`；不能与 `since_minutes` 同时使用（相对时间每次都会变，令牌会对上不同的窗口）。 |
 
-返回 `function_name`、`log_group`、`region`、`window`（`start_ms`、`end_ms`、`start_utc`、`end_utc`、`start_local`、`end_local`、`timezone`）、`events`（`timestamp`、`log_stream`、`event_id`、`message`，内容不截断）、`event_count`、`next_token`、`complete`、`warnings`；按工作空间定位时另带 `plugin_unique_identifier`。
+返回 `function_name`、`log_group`、`region`、`window`（`start_ms`、`end_ms`、`start_utc`、`end_utc`、`start_local`、`end_local`、`timezone`）、`events`（`timestamp`、`log_stream`、`event_id`、`message`，内容不截断）、`event_count`、`pages_scanned`、`next_token`、`complete`、`warnings`；按工作空间定位时另带 `plugin_unique_identifier`。
 
 翻页规则：
 - 取完返回 `complete=true`。
-- 达到 `limit` 或用掉 60% 时间预算时返回已取到的事件和 `next_token`，用相同参数加 `next_token` 继续。
+- 达到 `limit`、512 KiB 事件软预算或用掉 60% 时间预算时，使用 `next_token` 续页。单条大事件完整返回。
 - CloudWatch 可能连续返回空页但带令牌，网关会继续翻。
 - 后续页失败时返回已取到的部分并说明原因。
 
 ### `kube_read`
 
-执行 `tsh kubectl <子命令> --context <集群 context> <其余参数>`。context 从本次锁定的 `gen-<N>/kubeconfig` 里按 `<proxy 主机>-<集群名>` 匹配，找不到时先 `tsh kube login --all` 生成。
+执行 `tsh kubectl <子命令> --context <集群 context> <其余参数>`。context 从本次锁定的 `gen-<N>/kubeconfig` 里按 `<proxy 主机>-<集群名>` 匹配，并按会话代数和集群缓存。找不到时先 `tsh kube login --all` 生成。
 
 | 参数 | 说明 |
 | --- | --- |
 | `cluster` | `kube.clusters` 里的别名，默认 `prod`（`lg-eks-01`）、`staging`（`dify-plugin-1`）。 |
 | `args` | kubectl 参数数组（不含 `kubectl`），例如 `["get","deploy","-n","dify-plugin","-o","wide"]`。 |
+| `grep` | 在服务端以区分大小写的字面子串匹配 stdout 的行。 |
+| `context_lines` | 保留每处匹配前后各多少行，范围 0–10。 |
+| `max_output_bytes` | stdout 字节上限，默认 256 KiB，最大 1 MiB。 |
 
-拒绝规则（防误操作和换身份，不是安全边界；能读哪些资源由 Teleport 角色决定）：
+`logs` 省略 `--tail`、`--since`、`--since-time`、`--limit-bytes` 时自动添加 `--tail=500`。读取 Deployment 日志时用 `--all-pods` 可包括全部 Pod。
+
+参数校验用于防止误操作和换身份。资源权限由 Teleport 角色决定。
 - 第一个参数必须是 `get`、`describe`、`logs`、`top`、`explain`、`api-resources`、`api-versions`、`version` 或 `auth can-i`。
 - 拒绝 `-f`/`--filename`、`-k`/`--kustomize`、`--kubeconfig`、`--context`、`--cluster`、`--user`、`--as*`、`--token`、`--server`/`-s`、证书和 TLS 参数、`--follow`、`-w`/`--watch`/`--watch-only`、`--cache-dir`、`--profile*`。
 - 短参数连写也会检查（`-Aw` 被拒，`-nfoo`、`-owide` 放行）；第一个 `--` 之后不检查。
 
-返回 `cluster`、`context`、`output`（stdout 原文）、`stderr`、`exit_code`、`truncated`、`timed_out`、`warnings`。到时间预算时：有部分输出就返回成功并标 `timed_out`；一点输出都没有则返回 `TSH_TIMEOUT`。
+返回 `cluster`、`context`、`output`（stdout，按参数过滤）、`stderr`、`exit_code`、`truncated`、`timed_out`、`warnings`。到时间预算时：有部分输出就返回成功并标 `timed_out`；一点输出都没有则返回 `TSH_TIMEOUT`。
 
-`tsh kubectl` 即使 kubectl 出错退出码也是 0，所以 stderr 里有以 `error:`、`Error from server`、`Error in configuration`、`Unable to connect to the server` 开头的行时，返回 `success=false`、`KUBECTL_ERROR`，`output` 照常返回；`No resources found …` 不算错误。输出超过 `kube.max_output_bytes` 时只保留开头并标 `truncated`。
+`tsh kubectl` 即使 kubectl 出错退出码也是 0，所以 stderr 里有以 `error:`、`Error from server`、`Error in configuration`、`Unable to connect to the server` 开头的行时，返回 `success=false`、`KUBECTL_ERROR`，`output` 照常返回；`No resources found …` 不算错误。超过字节上限时标记 `truncated`。`logs` 保留末尾，其他子命令提前停止并保留开头。
 
 ### 错误码
 
@@ -296,7 +309,7 @@ db-gateway 用镜像自带的 tsh 18.11.0（`teleport.tsh_path`，`/opt/teleport
 | `lambda_logs.default_limit` / `max_limit` | `1000` / `10000` |
 | `kube.enabled` | `true` |
 | `kube.clusters` | `{"prod": "lg-eks-01", "staging": "dify-plugin-1"}` |
-| `kube.max_output_bytes` | `1048576` |
+| `kube.max_output_bytes` | `262144` |
 | `knowledgefs.enabled` | `true`；`false` 时 `knowledgefs` 库返回 `UNKNOWN_DATABASE` |
 | `knowledgefs.teleport_db` | `knowledge-fs-production-readonly` |
 

@@ -27,8 +27,11 @@ _SYSTEM_SCHEMAS = ("pg_catalog", "information_schema")
 COLUMNS_SQL = """
 SELECT c.table_schema::text, c.table_name::text, c.column_name::text,
        c.data_type::text, c.udt_name::text,
-       c.character_maximum_length::text, c.is_nullable::text, c.column_default::text
+       c.character_maximum_length::text, c.is_nullable::text, c.column_default::text,
+       NULLIF(rel.reltuples::bigint, -1) AS approx_rows
 FROM information_schema.columns c
+JOIN pg_namespace ns ON ns.nspname = c.table_schema
+JOIN pg_class rel ON rel.relnamespace = ns.oid AND rel.relname = c.table_name
 WHERE c.table_schema NOT IN ('pg_catalog', 'information_schema')
   AND c.table_name = ANY(%s::text[])
 ORDER BY c.table_schema, c.table_name, c.ordinal_position
@@ -42,6 +45,24 @@ WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
   AND tablename = ANY(%s::text[])
 ORDER BY schemaname, tablename, indexname
 """.strip()
+
+# Both queries use the same bounded candidate list. The extra match lets the
+# caller distinguish exactly MAX_SCHEMA_TABLES tables from a broader pattern.
+_PATTERN_TABLES = f"""
+WITH matched AS (
+    SELECT table_schema, table_name
+    FROM information_schema.tables
+    WHERE table_schema NOT IN ('pg_catalog', 'information_schema') AND table_name LIKE %s
+    ORDER BY table_name, table_schema
+    LIMIT {MAX_SCHEMA_TABLES + 1}
+)
+"""
+PATTERN_COLUMNS_SQL = _PATTERN_TABLES + COLUMNS_SQL.replace(
+    "c.table_name = ANY(%s::text[])", "(c.table_schema, c.table_name) IN (SELECT * FROM matched)",
+)
+PATTERN_INDEXES_SQL = _PATTERN_TABLES + INDEXES_SQL.replace(
+    "tablename = ANY(%s::text[])", "(schemaname, tablename) IN (SELECT * FROM matched)",
+)
 
 # Every user index of the database (cached for timeout hints).
 ALL_INDEXES_SQL = """
@@ -163,11 +184,12 @@ def build_schema_tables(
     """Group catalog rows per table. Returns (tables, names not found)."""
     tables: dict[tuple[str, str], dict[str, Any]] = {}
     for row in column_rows:
-        schema, table, column, data_type, udt_name, max_len, nullable, default = (
-            list(row) + [None] * 8
-        )[:8]
+        schema, table, column, data_type, udt_name, max_len, nullable, default, approx = (
+            list(row) + [None] * 9
+        )[:9]
         entry = tables.setdefault(
-            (schema, table), {"schema": schema, "table": table, "columns": [], "indexes": []},
+            (schema, table), {"schema": schema, "table": table, "columns": [], "indexes": [],
+                              "approx_rows": int(approx) if approx is not None else None},
         )
         col: dict[str, Any] = {
             "name": column,
@@ -180,7 +202,8 @@ def build_schema_tables(
     for row in index_rows:
         schema, table, index_name, index_def = (list(row) + [None] * 4)[:4]
         entry = tables.setdefault(
-            (schema, table), {"schema": schema, "table": table, "columns": [], "indexes": []},
+            (schema, table), {"schema": schema, "table": table, "columns": [], "indexes": [],
+                              "approx_rows": None},
         )
         entry["indexes"].append({"name": index_name, "definition": index_def})
 

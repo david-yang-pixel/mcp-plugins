@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import time
 from typing import Any
 
@@ -124,6 +125,10 @@ async def handle_session_renew(request: web.Request) -> web.Response:
     })
 
 
+def _json_dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
 async def handle_query(request: web.Request) -> web.Response:
     cfg = request.app[APP_CONFIG_KEY]
     if not _authorized(request, cfg):
@@ -146,11 +151,13 @@ async def handle_query(request: web.Request) -> web.Response:
         output_format=body.get("format") or "csv",
         explain=body.get("explain"),
         count_total=body.get("count_total"),
+        max_cell_chars=body.get("max_cell_chars"),
+        max_response_bytes=body.get("max_response_bytes"),
     )
     status = 200 if result.success else 400
     if result.code == "TELEPORT_EXPIRED":
         status = 503
-    return web.json_response(result.to_json(), status=status)
+    return web.json_response(result.to_json(), status=status, dumps=_json_dumps)
 
 
 async def handle_schema(request: web.Request) -> web.Response:
@@ -169,6 +176,7 @@ async def handle_schema(request: web.Request) -> web.Response:
         cfg=cfg,
         database=str(body.get("database") or ""),
         tables=body.get("tables"),
+        table_pattern=body.get("table_pattern"),
     )
     status = 200 if result.get("success") else 400
     if result.get("code") == "TELEPORT_EXPIRED":
@@ -200,7 +208,7 @@ async def handle_mcp_post(request: web.Request) -> web.Response:
     response = await handle_mcp_message(body, cfg=cfg)
     if response is None:
         return web.Response(status=202)
-    return web.json_response(response)
+    return web.json_response(response, dumps=_json_dumps)
 
 
 async def handle_mcp_get(request: web.Request) -> web.StreamResponse:

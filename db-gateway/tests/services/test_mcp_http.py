@@ -250,7 +250,8 @@ async def test_mcp_tools_list_includes_schema_tool_read_only(mcp_client):
     props = schema_tool["inputSchema"]["properties"]
     assert props["database"]["enum"] == ["prod", "billing", "plugin", "knowledgefs"]
     assert props["tables"]["type"] == "array"
-    assert schema_tool["inputSchema"]["required"] == ["database", "tables"]
+    assert schema_tool["inputSchema"]["required"] == ["database"]
+    assert schema_tool["inputSchema"]["oneOf"] == [{"required": ["tables"]}, {"required": ["table_pattern"]}]
 
 
 @pytest.mark.asyncio
@@ -441,7 +442,10 @@ async def test_call_kube_read_error_sets_is_error(teleport_mcp_client):
     with patch("db_gateway.mcp.execute_kube_read", AsyncMock(return_value=payload)) as fn:
         resp = await _post_mcp(teleport_mcp_client, call("kube_read", {"cluster": "prod", "args": ["delete"]}))
     assert (await resp.json())["result"]["isError"] is True
-    assert fn.call_args.kwargs == {"cfg": ANY, "cluster": "prod", "args": ["delete"]}
+    assert fn.call_args.kwargs == {
+        "cfg": ANY, "cluster": "prod", "args": ["delete"],
+        "grep": None, "context_lines": None, "max_output_bytes": None,
+    }
 
 
 async def test_query_tool_lists_knowledgefs(mcp_client):
@@ -592,3 +596,14 @@ async def test_renew_now_refuses_a_second_request_while_one_runs(renew_client, m
     finally:
         release.set()
     assert (await first).status == 503
+
+
+async def test_mcp_ping_and_notification_prefix(mcp_client):
+    headers = {"X-API-Key": "secret"}
+    ping = await mcp_client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 42, "method": "ping"})
+    assert await ping.json() == {"jsonrpc": "2.0", "id": 42, "result": {}}
+    notification = await mcp_client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+    assert notification.status == 202 and not await notification.read()
+    for request in ({"method": "ping"}, {"method": "notifications/initialized", "id": 42}):
+        invalid = await mcp_client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", **request})
+        assert (await invalid.json())["error"]["code"] == -32600

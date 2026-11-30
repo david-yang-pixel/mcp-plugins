@@ -134,3 +134,47 @@ async def test_drain_port_closes_only_the_pools_on_that_port():
 
     assert manager.open_pools() == [prod]
     await manager.close_all()
+
+
+async def test_open_failure_is_reaped_after_all_waiters_cancel(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    from db_gateway.pg_pool import PoolKey, PoolManager, PoolSettings
+
+    mgr = PoolManager()
+    key = PoolKey("127.0.0.1", 1, "u", "db")
+    pending = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def fail_open(**kwargs):
+        await pending.wait()
+        raise RuntimeError("mock connection failure")
+
+    async def close(**kwargs):
+        closed.set()
+
+    pool = Mock(open=AsyncMock(side_effect=fail_open), close=AsyncMock(side_effect=close))
+    monkeypatch.setattr(mgr, "_new_pool", Mock(return_value=pool))
+    waiting = asyncio.create_task(mgr.pool_for(key, password="", settings=PoolSettings()))
+    await asyncio.sleep(0)
+    waiting.cancel()
+    await asyncio.gather(waiting, return_exceptions=True)
+    pending.set()
+    await asyncio.wait_for(closed.wait(), timeout=1)
+    assert not mgr._opening and not mgr.open_pools()
+
+
+async def test_column_type_oids_are_isolated_per_pool():
+    from unittest.mock import AsyncMock, Mock
+
+    from db_gateway.pg_pool import PoolKey, PoolManager, _column_types
+
+    mgr = PoolManager()
+    pgresult = Mock(nfields=1, ftype=Mock(return_value=12345), fmod=Mock(return_value=-1))
+    for name in ("type_a", "type_b"):
+        conn = Mock(execute=AsyncMock(return_value=Mock(fetchall=AsyncMock(return_value=[(12345, -1, name)]))))
+        key = PoolKey("127.0.0.1", 1, "u", name)
+        assert await _column_types(mgr, key, conn, pgresult) == [name]
+        assert await _column_types(mgr, key, conn, pgresult) == [name]
+        conn.execute.assert_awaited_once()

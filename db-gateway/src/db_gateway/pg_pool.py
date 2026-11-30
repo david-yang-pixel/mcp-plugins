@@ -144,7 +144,7 @@ class PoolManager:
         self._lock = asyncio.Lock()
         self._last_used: "weakref.WeakKeyDictionary[Any, float]" = weakref.WeakKeyDictionary()
         self._created: "weakref.WeakKeyDictionary[Any, float]" = weakref.WeakKeyDictionary()
-        self._type_names: dict[tuple[int, int], str] = {}
+        self._type_names: dict[tuple[PoolKey, int, int], str] = {}
         self._connections_seen: dict[PoolKey, int] = {}
 
     async def pool_for(
@@ -162,9 +162,11 @@ class PoolManager:
                 self._connections_seen[key] = 0
                 # Wait for the min_size connections: opening without waiting lets
                 # the first query trigger a second, parallel handshake.
-                self._opening[key] = asyncio.create_task(
+                opening = asyncio.create_task(
                     pool.open(wait=settings.min_size > 0, timeout=settings.acquire_timeout_seconds)
                 )
+                self._opening[key] = opening
+                opening.add_done_callback(lambda task: self._finish_open(key, pool, task))
                 logger.info(
                     "pg_pool_opened",
                     host=key.host, port=key.port, database=key.database,
@@ -172,15 +174,17 @@ class PoolManager:
                 )
             opening = self._opening.get(key)
         if opening is not None:
-            try:
-                await asyncio.shield(opening)
-            except Exception:
-                await self.drain(key, "initial connections failed", pool=pool)
-                raise
-            finally:
-                if opening.done() and self._opening.get(key) is opening:
-                    self._opening.pop(key, None)
+            await asyncio.shield(opening)
         return pool
+
+    def _finish_open(self, key: PoolKey, pool: AsyncConnectionPool, task: asyncio.Task) -> None:
+        failed = task.cancelled() or task.exception() is not None
+        if self._opening.get(key) is not task:
+            return
+        self._opening.pop(key)
+        if failed:
+            self._pools.pop(key)
+            asyncio.create_task(_close_pools([(key, pool)], "initial connections failed"))
 
     async def drain(self, key: PoolKey, reason: str, *, pool: AsyncConnectionPool) -> None:
         """Close ``pool`` if it is still the current pool for key.
@@ -346,11 +350,11 @@ class PoolManager:
     def touch(self, conn: psycopg.AsyncConnection) -> None:
         self._last_used[conn] = time.monotonic()
 
-    def cached_type_name(self, oid: int, typmod: int) -> Optional[str]:
-        return self._type_names.get((oid, typmod))
+    def cached_type_name(self, key: PoolKey, oid: int, typmod: int) -> Optional[str]:
+        return self._type_names.get((key, oid, typmod))
 
-    def cache_type_name(self, oid: int, typmod: int, name: str) -> None:
-        self._type_names[(oid, typmod)] = name
+    def cache_type_name(self, key: PoolKey, oid: int, typmod: int, name: str) -> None:
+        self._type_names[(key, oid, typmod)] = name
 
 
 async def _close_pools(pools: list[tuple[PoolKey, AsyncConnectionPool]], reason: str) -> None:
@@ -486,18 +490,18 @@ def _error_text(error: psycopg.Error) -> str:
 
 
 async def _column_types(
-    manager: PoolManager, conn: psycopg.AsyncConnection, pgresult: Any,
+    manager: PoolManager, key: PoolKey, conn: psycopg.AsyncConnection, pgresult: Any,
 ) -> list[str]:
     fields = [(pgresult.ftype(i), pgresult.fmod(i)) for i in range(pgresult.nfields)]
-    missing = sorted({f for f in fields if manager.cached_type_name(*f) is None})
+    missing = sorted({f for f in fields if manager.cached_type_name(key, *f) is None})
     if missing:
         cur = await conn.execute(
             "SELECT o, m, format_type(o, m) FROM unnest(%s::oid[], %s::int4[]) AS t(o, m)",
             ([o for o, _ in missing], [m for _, m in missing]),
         )
         for oid, typmod, name in await cur.fetchall():
-            manager.cache_type_name(int(oid), int(typmod), name or "")
-    return [manager.cached_type_name(*f) or "" for f in fields]
+            manager.cache_type_name(key, int(oid), int(typmod), name or "")
+    return [manager.cached_type_name(key, *f) or "" for f in fields]
 
 
 async def run_pool_query(
@@ -515,6 +519,9 @@ async def run_pool_query(
     count_timeout: float = 0,
     describe: bool = False,
     explain: bool = False,
+    format: str = "csv",
+    defer_csv: bool = False,
+    deadline: float | None = None,
     settings: PoolSettings | None = None,
     manager: PoolManager | None = None,
 ) -> PsqlResult:
@@ -546,7 +553,9 @@ async def run_pool_query(
     offset = max(0, int(offset or 0))
     count_timeout = max(0.0, float(count_timeout or 0))
     key = PoolKey(host=host, port=int(port), user=user, database=database)
-    deadline = float(timeout) + count_timeout + _CLIENT_TIMEOUT_MARGIN_SECONDS
+    client_timeout = float(timeout) + count_timeout + _CLIENT_TIMEOUT_MARGIN_SECONDS
+    if deadline is not None:
+        client_timeout = min(client_timeout, deadline - time.monotonic())
 
     started = time.perf_counter()
     # No drain on the client deadline either: the cancelled connection comes
@@ -556,9 +565,9 @@ async def run_pool_query(
             manager, key, password=password, settings=settings,
             body=body, wrapped=wrapped, timeout=float(timeout), page_limit=page_limit,
             offset=offset, count_timeout=count_timeout, describe=describe,
-            explain=explain, started=started,
+            explain=explain, started=started, format=format, defer_csv=defer_csv,
         ),
-        timeout=deadline,
+        timeout=client_timeout,
     )
 
 
@@ -577,6 +586,8 @@ async def _run(
     describe: bool,
     explain: bool,
     started: float,
+    format: str,
+    defer_csv: bool,
 ) -> PsqlResult:
     reconnects = 0
     for attempt in range(2):
@@ -586,7 +597,7 @@ async def _run(
                 body=body, wrapped=wrapped, timeout=timeout, page_limit=page_limit,
                 offset=offset, count_timeout=count_timeout, describe=describe,
                 explain=explain, started=started, allow_stale_retry=attempt == 0,
-                after_stale_retry=reconnects > 0,
+                after_stale_retry=reconnects > 0, format=format, defer_csv=defer_csv,
             )
             result.timing_ms["pool_reconnects"] = float(reconnects)
             return result
@@ -618,6 +629,8 @@ async def _run_once(
     describe: bool,
     explain: bool,
     started: float,
+    format: str,
+    defer_csv: bool,
     allow_stale_retry: bool = False,
     after_stale_retry: bool = False,
 ) -> PsqlResult:
@@ -640,25 +653,29 @@ async def _run_once(
             acquired = time.perf_counter()
             timing["pool_acquire_ms"] = _ms(acquired - started)
             timing["pool_new_connections"] = float(manager.new_connections(key, pool))
-            finished = False
+            if explain:
+                work = _explain_page(
+                    conn, body=body, timeout=timeout, page_limit=page_limit,
+                    offset=offset, timing=timing, started=started,
+                    format=format, defer_csv=defer_csv,
+                )
+            else:
+                work = _query_page(
+                    manager, key, conn, body=body, wrapped=wrapped, timeout=timeout,
+                    page_limit=page_limit, offset=offset,
+                    count_timeout=count_timeout, describe=describe,
+                    timing=timing, started=started, format=format, defer_csv=defer_csv,
+                )
+            task = asyncio.create_task(work)
             try:
-                if explain:
-                    result = await _explain_page(
-                        conn, body=body, timeout=timeout, page_limit=page_limit,
-                        offset=offset, timing=timing, started=started,
-                    )
-                else:
-                    result = await _query_page(
-                        manager, conn, body=body, wrapped=wrapped, timeout=timeout,
-                        page_limit=page_limit, offset=offset,
-                        count_timeout=count_timeout, describe=describe,
-                        timing=timing, started=started,
-                    )
-                finished = True
-                return result
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await _abandon(conn, task)
+                raise
+            except Exception:
+                await _cleanup_after_error(conn)
+                raise
             finally:
-                if not finished:
-                    await _cleanup_after_error(conn)
                 manager.touch(conn)
     except PoolClosed:
         raise  # subclass of OperationalError; the caller retries with the new pool
@@ -700,7 +717,7 @@ async def _run_once(
 
 # Releases session-level advisory locks. ROLLBACK undoes session GUCs and SET
 # ROLE but not these locks, and the SQL validator cannot see every way to take
-# one (Unicode-escaped identifiers, query_to_xml('...'), application functions),
+# one (e.g. application functions),
 # so every pooled query ends with this before the connection is reused.
 _UNLOCK_ALL = "SELECT pg_advisory_unlock_all()"
 
@@ -734,6 +751,7 @@ async def _cleanup_after_error(conn: psycopg.AsyncConnection) -> None:
 
 async def _query_page(
     manager: PoolManager,
+    key: PoolKey,
     conn: psycopg.AsyncConnection,
     *,
     body: str,
@@ -745,6 +763,8 @@ async def _query_page(
     describe: bool,
     timing: dict[str, float],
     started: float,
+    format: str,
+    defer_csv: bool,
 ) -> PsqlResult:
     """One page in one round trip, or two when a count was requested.
 
@@ -793,7 +813,7 @@ async def _query_page(
         # Gateway-owned catalog lookup (format_type); after the single batch it
         # runs outside the transaction, which is fine for a fixed read-only SELECT.
         describe_started = time.perf_counter()
-        column_types = await _column_types(manager, conn, pgresult)
+        column_types = await _column_types(manager, key, conn, pgresult)
         timing["describe_ms"] = _ms(time.perf_counter() - describe_started)
 
     fetched = len(data_rows)
@@ -808,7 +828,7 @@ async def _query_page(
         total_note = NOT_COUNTED_NOTE
     if single_batch:
         return _page_result(columns, rows, column_types, has_more, total_rows, total_note,
-                            skipped, timing, started)
+                            skipped, timing, started, format=format, defer_csv=defer_csv)
 
     if not has_more:
         finish = [_UNLOCK_ALL, "ROLLBACK"]
@@ -839,7 +859,7 @@ async def _query_page(
         await _cleanup_after_error(conn)
     timing["count_ms" if counting else "finish_ms"] = _ms(time.perf_counter() - finish_started)
     return _page_result(columns, rows, column_types, has_more, total_rows, total_note,
-                        skipped, timing, started)
+                        skipped, timing, started, format=format, defer_csv=defer_csv)
 
 
 def _page_result(
@@ -852,9 +872,12 @@ def _page_result(
     skipped: int,
     timing: dict[str, float],
     started: float,
+    *,
+    format: str,
+    defer_csv: bool,
 ) -> PsqlResult:
     parse_started = time.perf_counter()
-    csv_text = rows_to_csv(columns, rows) if columns else ""
+    csv_text = rows_to_csv(columns, rows) if columns and format == "csv" and not defer_csv else ""
     timing["parse_ms"] = _ms(time.perf_counter() - parse_started)
     elapsed = time.perf_counter() - started
     return PsqlResult(
@@ -882,6 +905,8 @@ async def _explain_page(
     offset: int,
     timing: dict[str, float],
     started: float,
+    format: str,
+    defer_csv: bool,
 ) -> PsqlResult:
     """``EXPLAIN`` (no ANALYZE: plans only, never executes) in one round trip."""
     head = [
@@ -906,6 +931,7 @@ async def _explain_page(
     return explain_result(
         columns, rows, offset=offset, page_limit=page_limit,
         elapsed_ms=int((time.perf_counter() - started) * 1000), timing=timing,
+        format=format, defer_csv=defer_csv,
     )
 
 

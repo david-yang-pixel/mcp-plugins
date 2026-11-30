@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from db_gateway.log import get_logger
-from db_gateway.teleport_cli import TshTimeout, _tsh_env, strip_ansi
+from db_gateway.teleport_cli import TshTimeout, _tsh_env, acquire_before, strip_ansi
 from db_gateway.teleport_session import SESSION, SessionSnapshot
 
 logger = get_logger(module="tsh_daemons")
@@ -121,7 +121,10 @@ class TshDaemon:
 
     async def ensure(self, cfg: Any, deadline: float) -> dict[str, str]:
         """Return the parsed ready output of a running daemon, starting it if needed."""
-        async with self._get_lock():
+        lock = self._get_lock()
+        if not await acquire_before(lock, deadline):
+            raise TshDaemonTimeout(f"等待 {self.name} 启动超过时间预算")
+        try:
             if self._alive() and not self._stale and self._running is not None:
                 return dict(self._running.info)
             await SESSION.ensure_session(cfg, deadline)   # TeleportAuthExpired without a login
@@ -134,6 +137,8 @@ class TshDaemon:
             self._stale = False
             logger.info("tsh_daemon_started", daemon=self.name, pid=self.pid)
             return dict(self._running.info)
+        finally:
+            lock.release()
 
     async def rotate(self, cfg: Any, deadline: float) -> None:
         """Replace a running process with a fresh one; the old one is killed later.
@@ -163,7 +168,9 @@ class TshDaemon:
         self.starts += 1
 
     async def _spawn(self, cfg: Any, deadline: float) -> _Running:
-        timeout = max(0.1, min(self._start_timeout, deadline - time.monotonic()))
+        deadline = min(deadline, time.monotonic() + self._start_timeout)
+        if deadline <= time.monotonic():
+            raise TshDaemonTimeout(f"{self.name} 启动前时间预算已用完")
         proc = await asyncio.create_subprocess_exec(
             cfg.teleport.tsh_path, *self._args(cfg),
             stdin=asyncio.subprocess.DEVNULL,
@@ -190,6 +197,7 @@ class TshDaemon:
                     return info
 
         timed_out = False
+        timeout = max(0, deadline - time.monotonic())
         try:
             info = await asyncio.wait_for(wait_ready(), timeout=timeout)
         except asyncio.TimeoutError:

@@ -174,7 +174,7 @@ async def test_kube_read_truncates_and_flags(cfg, fake_tsh, kubeconfig):
 
 
 async def test_kube_read_timeout_returns_partial(cfg, fake_tsh, kubeconfig):
-    cfg.teleport_tools.time_budget_seconds = 1
+    cfg.teleport_tools.time_budget_seconds = 2
     fake_tsh.push(stdout="line1\n", sleep=30)
     out = await execute_kube_read(cfg=cfg, cluster="prod", args=["logs", "p"])
     assert out["success"] and out["timed_out"] is True and out["output"] == "line1\n"
@@ -199,7 +199,7 @@ async def test_kube_timeout_without_output_is_tsh_timeout(cfg, fake_tsh, kubecon
 
 async def test_kube_queued_call_past_deadline_never_runs(cfg, fake_tsh, kubeconfig):
     cfg.teleport_tools.max_concurrent = 1
-    cfg.teleport_tools.time_budget_seconds = 1
+    cfg.teleport_tools.time_budget_seconds = 2
     fake_tsh.push(stdout="line1\n", sleep=30)
     first, second = await asyncio.gather(
         execute_kube_read(cfg=cfg, cluster="prod", args=["logs", "a"]),
@@ -207,3 +207,49 @@ async def test_kube_queued_call_past_deadline_never_runs(cfg, fake_tsh, kubeconf
     )
     assert first["success"] and first["timed_out"]
     assert (second["success"], second["code"]) == (False, "TSH_TIMEOUT") and len(fake_tsh.calls) == 1
+
+
+async def test_logs_default_to_tail_with_deployment_warning_and_keep_newest_output(cfg, fake_tsh, kubeconfig):
+    fake_tsh.push(stdout="old\n" * 1000 + "latest failure\n")
+    out = await execute_kube_read(cfg=cfg, cluster="prod", args=["logs", "deploy/worker", "--"],
+                                  max_output_bytes=40)
+    assert out["success"] and out["truncated"] and out["output"].endswith("latest failure\n")
+    assert len(out["output"]) == 40
+    assert fake_tsh.calls[0]["argv"][-2:] == ["--tail=500", "--"]
+    assert any("一个 Pod" in w for w in out["warnings"])
+
+
+async def test_logs_grep_preserves_context_without_duplicate_lines(cfg, fake_tsh, kubeconfig):
+    fake_tsh.push(stdout="skip\nbefore\nERROR one\nERROR two\nafter\nskip\n")
+    out = await execute_kube_read(
+        cfg=cfg, cluster="prod", args=["logs", "deployment/worker", "--since", "2m", "--all-pods"],
+        grep="ERROR", context_lines=1,
+    )
+    assert out["output"] == "before\nERROR one\nERROR two\nafter\n" and not out["warnings"]
+    assert "--tail=500" not in fake_tsh.calls[0]["argv"]
+
+
+async def test_non_log_command_is_terminated_on_output_limit(cfg, fake_tsh, kubeconfig):
+    fake_tsh.push(stdout="x" * 4000, sleep=15)
+    out = await asyncio.wait_for(execute_kube_read(
+        cfg=cfg, cluster="prod", args=["get", "pods"], max_output_bytes=100,
+    ), timeout=3)
+    assert out["success"] and out["truncated"] and not out["timed_out"]
+    assert len(out["output"]) == 100 and any("已中止" in w for w in out["warnings"])
+
+
+async def test_context_is_cached_per_generation_and_cluster(cfg, fake_tsh, kubeconfig, monkeypatch):
+    from unittest.mock import Mock
+
+    cached_resolver = Mock(wraps=resolve_context)
+    monkeypatch.setattr("db_gateway.kube_read.resolve_context", cached_resolver)
+    for _ in range(4):
+        fake_tsh.push(stdout="ok")
+    for alias in ("prod", "prod", "staging"):
+        assert (await execute_kube_read(cfg=cfg, cluster=alias, args=["get", "pods"]))["success"]
+    assert cached_resolver.call_count == 2
+    new = install_session(cfg, generation=2)
+    new_context = PROD + "-renewed"
+    write_kubeconfig(new.kubeconfig_path, [new_context])
+    out = await execute_kube_read(cfg=cfg, cluster="prod", args=["get", "pods"])
+    assert out["context"] == new_context and cached_resolver.call_count == 3

@@ -15,6 +15,7 @@ def _isolate_index_hints():
     core._INDEX_CACHE.clear()
     core._INDEX_CACHE_FAILED_AT.clear()
     core._INDEX_CACHE_LOCKS.clear()
+    core._SCHEMA_CACHE.clear()
     with patch(
         "db_gateway.core.run_metadata_query",
         AsyncMock(side_effect=RuntimeError("catalog lookups are not mocked in this test")),
@@ -1026,7 +1027,7 @@ async def test_timeout_index_lookup_uses_the_pool_driver(tmp_path):
 # ---------------------------------------------------------------------------
 
 _COLUMN_ROWS = [
-    ["public", "workflow_runs", "id", "uuid", "uuid", None, "NO", "uuid_generate_v4()"],
+    ["public", "workflow_runs", "id", "uuid", "uuid", None, "NO", "uuid_generate_v4()", "42"],
     ["public", "workflow_runs", "tenant_id", "uuid", "uuid", None, "NO", None],
     ["public", "workflow_runs", "status", "character varying", "varchar", "255", "YES", None],
     ["public", "workflow_runs", "created_at", "timestamp without time zone", "timestamp", None, "NO", None],
@@ -1039,11 +1040,11 @@ def _fake_catalog(columns=_COLUMN_ROWS, indexes=_INDEX_ROWS[:2]):
 
     async def fake(**kwargs):
         out = []
-        for sql, _params in kwargs["queries"]:
+        for sql, (names,) in kwargs["queries"]:
             if sql == schema_info.COLUMNS_SQL:
-                out.append(columns)
+                out.append([row for row in columns if row[1] in names])
             elif sql == schema_info.INDEXES_SQL:
-                out.append(indexes)
+                out.append([row for row in indexes if row[1] in names])
             else:
                 raise AssertionError(sql)
         return out
@@ -1063,7 +1064,7 @@ async def test_schema_lookup_returns_columns_and_indexes(tmp_path):
 
     assert data["success"] is True and data["not_found"] == [] and data["warnings"] == []
     (table,) = data["tables"]
-    assert (table["schema"], table["table"]) == ("public", "workflow_runs")
+    assert (table["schema"], table["table"], table["approx_rows"]) == ("public", "workflow_runs", 42)
     assert table["columns"][0] == {
         "name": "id", "type": "uuid", "nullable": False, "default": "uuid_generate_v4()",
     }
@@ -1324,3 +1325,152 @@ async def test_pool_error_marked_not_retryable_is_not_retried(tmp_path):
 
     assert result.code == "TELEPORT_EXPIRED"
     assert pool_run.await_count == 1
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_query_byte_budget_preserves_rows_and_pagination(tmp_path, fmt):
+    import csv
+    import io
+    import json
+
+    from db_gateway.core import execute_gateway_query
+
+    text = '新"\n' * 1000
+    run = AsyncMock(return_value=PsqlResult(
+        csv="", row_count=3, elapsed_ms=5, truncated=False, total_rows=13,
+        columns=["label", "nullable"], rows=[[text, None], [text, ""], [text, None]],
+    ))
+    with patch("db_gateway.core.run_psql", run):
+        result = await execute_gateway_query(
+            cfg=_cfg(tmp_path), database="prod", sql="SELECT 1 ORDER BY 1", offset=10,
+            output_format=fmt, max_cell_chars=750, max_response_bytes=5000,
+        )
+    payload = result.to_json()
+    assert result.success and result.truncated_by_bytes and result.has_more
+    assert result.next_offset == 10 + result.row_count and result.total_rows == 13
+    assert 0 < result.row_count < 3
+    assert len(json.dumps(payload, ensure_ascii=False).encode()) <= 5000
+    assert any("max_cell_chars=750" in w for w in result.warnings)
+    if fmt == "json":
+        assert result.rows[0] == [text[:750], None]
+        assert not result.csv
+    else:
+        assert list(csv.reader(io.StringIO(result.csv)))[:2] == [["label", "nullable"], [text[:750], ""]]
+    assert run.await_args.kwargs["format"] == fmt
+    assert run.await_args.kwargs["defer_csv"] is (fmt == "csv")
+
+
+@pytest.mark.parametrize("driver", ["psql", "pool"])
+async def test_query_reprepares_self_managed_tunnel_before_retry(tmp_path, driver):
+    from db_gateway.core import execute_gateway_query
+
+    cfg = _kfs_cfg(tmp_path)
+    cfg.postgres.driver = driver
+    cfg.postgres.pool_retry_delay_seconds = 0
+    steps = []
+
+    async def ensure(_cfg, key, deadline):
+        assert key == "knowledgefs" and deadline > 0
+        steps.append("ensure")
+        return 56064
+
+    async def run(**kwargs):
+        assert kwargs["port"] == 56064
+        steps.append("query")
+        if steps == ["ensure", "query"]:
+            raise TeleportAuthExpired("tunnel exited")
+        return PsqlResult("x\n1\n", 1, 0, False)
+
+    target = "run_pool_query" if driver == "pool" else "run_psql"
+    with patch("db_gateway.core.ensure_tunnel", ensure), patch(f"db_gateway.core.{target}", run):
+        result = await execute_gateway_query(cfg=cfg, database="knowledgefs", sql="SELECT 1")
+    assert result.success and steps == ["ensure", "query", "ensure", "query"]
+
+
+async def test_query_request_budget_includes_prepare_and_queue(tmp_path):
+    from db_gateway import core
+
+    cfg = _kfs_cfg(tmp_path)
+    cfg.db_gateway.request_timeout_seconds = 0.05
+    cfg.postgres.max_concurrent_queries = 1
+    cfg.postgres.singleflight_enabled = False
+    limiter = asyncio.Semaphore(0)
+    run = AsyncMock()
+    with patch.object(core, "ensure_tunnel", AsyncMock(return_value=56064)) as ensure, \
+            patch.object(core, "_query_limiter", AsyncMock(return_value=limiter)), \
+            patch.object(core, "run_psql", run):
+        result = await asyncio.wait_for(core.execute_gateway_query(
+            cfg=cfg, database="knowledgefs", sql="SELECT * FROM documents",
+        ), timeout=0.3)
+    assert result.code == "QUERY_TIMEOUT" and "请求总预算" in result.error
+    assert ensure.await_count == 1 and run.await_count == 0
+    core.run_metadata_query.assert_not_awaited()
+    assert limiter.locked()
+
+
+async def test_timeout_hint_uses_cached_indexes_when_budget_is_short(tmp_path):
+    import time
+
+    from db_gateway import core
+
+    cfg = _cfg(tmp_path)
+    kwargs = dict(database_key="prod", db_name="langgenius", db_port=56061)
+    core._INDEX_CACHE[core._index_cache_key(cfg, **kwargs)] = (time.monotonic(), _INDEX_ROWS)
+    hint = await core._timeout_index_hint(
+        cfg=cfg, body="SELECT * FROM workflow_runs", deadline=time.monotonic() + 0.01, **kwargs,
+    )
+    assert "workflow_runs_pkey" in hint
+    core.run_metadata_query.assert_not_awaited()
+
+
+async def test_schema_cache_reuses_tables_expires_and_isolates_databases(tmp_path, monkeypatch):
+    from db_gateway import core
+
+    cfg = _cfg(tmp_path)
+    meta = _fake_catalog()
+    monkeypatch.setattr(core, "run_metadata_queries", meta)
+    first = await core.execute_schema_lookup(cfg=cfg, database="prod", tables=["workflow_runs"])
+    second = await core.execute_schema_lookup(cfg=cfg, database="prod", tables=["public.workflow_runs", "nope"])
+    assert second["tables"] == first["tables"] and second["not_found"] == ["nope"]
+    assert meta.await_args.kwargs["queries"][0][1] == (["nope"],)
+    await core.execute_schema_lookup(cfg=cfg, database="billing", tables=["workflow_runs"])
+    assert meta.await_count == 3
+    for key, (_expires, cols, indexes) in list(core._SCHEMA_CACHE.items()):
+        core._SCHEMA_CACHE[key] = (0, cols, indexes)
+    await core.execute_schema_lookup(cfg=cfg, database="prod", tables=["workflow_runs"])
+    assert meta.await_count == 4
+
+
+async def test_schema_discovers_matching_tables_in_one_pipeline(tmp_path):
+    from db_gateway import core, schema_info
+
+    catalog = AsyncMock(return_value=[_COLUMN_ROWS, _INDEX_ROWS[:2]])
+    with patch.object(core, "run_metadata_queries", catalog):
+        data = await core.execute_schema_lookup(cfg=_cfg(tmp_path), database="prod", table_pattern="workflow%")
+    assert data["success"] and data["tables"][0]["approx_rows"] == 42
+    assert catalog.await_args.kwargs["queries"] == [
+        (schema_info.PATTERN_COLUMNS_SQL, ("workflow%",)),
+        (schema_info.PATTERN_INDEXES_SQL, ("workflow%",)),
+    ]
+
+
+async def test_audit_rotates_jsonl_off_the_event_loop(tmp_path, monkeypatch):
+    import json
+    import threading
+
+    from db_gateway import postgres
+
+    loop_thread = threading.get_ident()
+    handler = postgres.RotatingFileHandler
+
+    def check_thread(*args, **kwargs):
+        assert threading.get_ident() != loop_thread
+        return handler(*args, **kwargs)
+
+    monkeypatch.setattr(postgres, "RotatingFileHandler", check_thread)
+    monkeypatch.setattr(postgres, "_AUDIT_MAX_BYTES", 400)
+    path = tmp_path / "audit.log"
+    for seq in range(4):
+        await postgres.audit_log(log_path=path, database="prod", sql="SELECT 1", status="OK", seq=seq)
+    assert json.loads(path.read_text().splitlines()[-1])["seq"] == 3
+    assert json.loads(path.with_suffix(".log.1").read_text().splitlines()[0])["seq"] < 3

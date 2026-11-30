@@ -19,7 +19,7 @@ import psycopg
 import pytest
 
 from db_gateway.pg_pool import PoolManager, PoolSettings, run_pool_query
-from db_gateway.postgres import TeleportAuthExpired, run_psql
+from db_gateway.postgres import PsqlSafetyError, TeleportAuthExpired, run_psql
 
 
 def _initdb() -> str | None:
@@ -80,6 +80,14 @@ def database(pg_server):
         dbname=name, autocommit=True,
     ) as conn:
         conn.execute("CREATE SEQUENCE seq")
+        conn.execute("""
+            CREATE FUNCTION test_hold_lock() RETURNS boolean LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_advisory_lock(11);
+                RETURN true;
+            END;
+            $$
+        """)
         conn.execute("CREATE TABLE t AS SELECT g AS id, 'row ' || g AS label FROM generate_series(1, 25) g")
     yield {**pg_server, "database": name}
     admin.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
@@ -389,8 +397,6 @@ async def test_session_settings_do_not_leak_to_the_next_query(database, manager,
     assert after.timing_ms["pool_new_connections"] == 0
     assert after.rows == [['"$user", public', "t"]]
 
-    from db_gateway.postgres import PsqlSafetyError
-
     with pytest.raises(PsqlSafetyError):
         await run_pool_query(manager=manager, settings=settings, **_kwargs(database, sql="SELECT pg_advisory_lock(42)"))
 
@@ -402,7 +408,7 @@ async def test_advisory_lock_taken_by_a_full_page_is_released(database, manager,
         manager=manager, settings=settings,
         **_kwargs(
             database, limit=3, count_timeout=count_timeout,
-            sql="SELECT g, query_to_xml('select pg_advisory_lock(11)', false, false, '') IS NOT NULL FROM generate_series(1, 50) g",
+            sql="SELECT g, test_hold_lock() FROM generate_series(1, 50) g",
         ),
     )
     assert page.has_more is True
@@ -419,20 +425,14 @@ def _advisory_locks_sql() -> str:
 @pytest.mark.parametrize(
     "sql",
     [
-        # Security review: Unicode-escaped identifiers slip past the denylist ...
         'SELECT U&"\\0070g_advisory_lock"(7)',
-        # ... and query_to_xml runs SQL from a string the validator cannot see.
         "SELECT query_to_xml('select pg_advisory_lock(8)', false, false, '')",
     ],
 )
-async def test_advisory_locks_never_survive_a_pooled_query(database, manager, sql, count_timeout):
-    settings = PoolSettings(min_size=1, max_size=1)  # same backend for both queries
-    await run_pool_query(manager=manager, settings=settings, **_kwargs(database, sql=sql, count_timeout=count_timeout))
-
-    after = await run_pool_query(manager=manager, settings=settings, **_kwargs(database, sql=_advisory_locks_sql()))
-
-    assert after.timing_ms["pool_new_connections"] == 0
-    assert after.rows == [["0"]]
+async def test_pool_rejects_indirect_advisory_lock_calls(database, manager, sql, count_timeout):
+    with pytest.raises(PsqlSafetyError):
+        await run_pool_query(manager=manager, **_kwargs(database, sql=sql, count_timeout=count_timeout))
+    assert not manager.open_pools()
 
 
 @pytest.mark.parametrize("count_timeout", [0, 5])
@@ -441,10 +441,10 @@ async def test_advisory_lock_is_released_after_a_failed_query(database, manager,
     with pytest.raises(RuntimeError):
         await run_pool_query(
             manager=manager, settings=settings,
-            # The division by zero only happens after query_to_xml took the lock.
+            # The division by zero only happens after the fixture function took the lock.
             **_kwargs(
                 database, count_timeout=count_timeout,
-                sql="SELECT 1 / (CASE WHEN query_to_xml('select pg_advisory_lock(9)', false, false, '') IS NOT NULL THEN 0 END)",
+                sql="SELECT 1 / (CASE WHEN test_hold_lock() THEN 0 END)",
             ),
         )
 
@@ -992,3 +992,37 @@ async def test_several_dead_connections_recover_for_catalog_queries(slow_link, l
         database=slow_link["database"], manager=manager, settings=settings, sql="SELECT 12", params=None,
     )
     assert rows == [["12"]]
+
+
+@pytest.mark.parametrize("driver", ["psql", "pool"])
+async def test_large_json_cells_skip_csv_build(database, manager, monkeypatch, driver):
+    from unittest.mock import Mock
+
+    csv_builder = Mock(side_effect=AssertionError("JSON should not create CSV"))
+    monkeypatch.setattr("db_gateway.postgres.rows_to_csv", csv_builder)
+    monkeypatch.setattr("db_gateway.pg_pool.rows_to_csv", csv_builder)
+    kwargs = _kwargs(database, sql="SELECT repeat('雪', 150000) AS body, NULL::text", format="json")
+    if driver == "pool":
+        page = await run_pool_query(manager=manager, **kwargs)
+    else:
+        page = await run_psql(**kwargs)
+    assert page.csv == "" and page.rows == [["雪" * 150_000, None]]
+    csv_builder.assert_not_called()
+
+
+async def test_schema_table_pattern_and_planner_estimates(database, tmp_path):
+    from db_gateway.config import AppConfig
+    from db_gateway.core import execute_schema_lookup
+
+    cfg = AppConfig(
+        postgres={"host": database["host"], "port_prod": database["port"], "user": database["user"],
+                  "db_prod": database["database"]},
+        db_gateway={"audit_log_dir": str(tmp_path)},
+    )
+    with psycopg.connect(host=database["host"], port=database["port"], user=database["user"],
+                         dbname=database["database"], autocommit=True) as conn:
+        conn.execute("ANALYZE t")
+    schema = await execute_schema_lookup(cfg=cfg, database="prod", table_pattern="t%")
+    assert schema["success"], schema
+    (table,) = schema["tables"]
+    assert table["table"] == "t" and table["approx_rows"] == 25

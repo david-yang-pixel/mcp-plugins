@@ -38,6 +38,7 @@ postgres:
 db_gateway:
   listen_host: 127.0.0.1
   listen_port: 18081
+  request_timeout_seconds: 35
   # Audit log directory (file: db_gateway_audit.log). Empty/omitted:
   # <resources.base_dir>/<resources.state_dir>/logs
   audit_log_dir: ""
@@ -71,7 +72,7 @@ teleport_tools:
     clusters:
       prod: lg-eks-01
       staging: dify-plugin-1
-    max_output_bytes: 1048576
+    max_output_bytes: 262144
   knowledgefs:
     enabled: true
     teleport_db: knowledge-fs-production-readonly

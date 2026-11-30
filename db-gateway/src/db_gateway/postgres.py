@@ -1,8 +1,12 @@
 """PostgreSQL integration: read-only SQL validator + psql subprocess executor."""
 from __future__ import annotations
 
+import logging
 import re
+import sys
 from contextlib import suppress
+from logging.handlers import RotatingFileHandler
+from threading import Lock
 
 from db_gateway.sql_text import (
     SqlLexError,
@@ -45,6 +49,13 @@ _ALLOWED_FIRST_WORDS = ("SELECT", "WITH")
 # The transaction-level variants are rejected too: a read-only support query has
 # no use for them and they can still block other sessions.
 _ADVISORY_LOCK_FUNCTION_RE = re.compile(r"^PG_(TRY_)?ADVISORY_", re.IGNORECASE)
+_DANGEROUS_FUNCTION_RE = re.compile(
+    r"(?:query_to_xml\w*|dblink\w*|pg_read_(?:binary_)?file|pg_ls_dir|"
+    r"lo_import|lo_export|pg_terminate_backend|pg_cancel_backend)", re.IGNORECASE,
+)
+# Reject Unicode-escaped function names conservatively, including custom UESCAPE
+# clauses. Plain double-quoted identifiers remain usable.
+_UNICODE_IDENTIFIER = re.compile(r'^U&"', re.IGNORECASE)
 
 
 def validate_read_only_sql(sql: str) -> str:
@@ -57,8 +68,8 @@ def validate_read_only_sql(sql: str) -> str:
     a real lexer, so ``'a;b'`` or ``'--'`` no longer confuse the checks):
     1. Unterminated string / identifier / comment / dollar quote is rejected.
     2. Only one statement: ';' may only appear at the very end.
-    3. Keyword blacklist (word-boundary, case-insensitive) over everything except
-       comments. String literals are still scanned on purpose (conservative).
+    3. Forbidden keywords apply to SQL code and quoted identifiers. Dangerous
+       function calls are also rejected.
     4. First significant word, after optional leading '(' , must be SELECT or WITH.
     """
     try:
@@ -79,34 +90,31 @@ def validate_read_only_sql(sql: str) -> str:
     code_text = " ".join(
         t.text.upper() for t in body_tokens if t.kind in ("word", "punct")
     )
-    literal_text = " ".join(
-        t.text.upper() for t in body_tokens if t.kind in ("string", "qident")
-    )
+    quoted_text = " ".join(t.text.upper() for t in body_tokens if t.kind == "qident")
     for kw in _FORBIDDEN_KEYWORDS:
-        if _FORBIDDEN_RE[kw].search(code_text):
+        if _FORBIDDEN_RE[kw].search(code_text) or _FORBIDDEN_RE[kw].search(quoted_text):
             raise PsqlSafetyError(
                 f"检测到禁止的关键字 {kw}：只允许 SELECT/WITH 只读查询"
             )
-        if _FORBIDDEN_RE[kw].search(literal_text):
-            raise PsqlSafetyError(
-                f"字符串常量或双引号标识符中包含禁止的关键字 {kw}"
-                "（网关对常量也做保守拦截），请改写该常量"
-            )
 
-    for tok in body_tokens:
-        if tok.kind == "word":
-            name = tok.text
-        elif tok.kind == "qident":
-            name = re.sub(r'^(?:[Uu]&)?"|"$', "", tok.text).replace('""', '"')
-        else:
-            name = ""
-        if name and _ADVISORY_LOCK_FUNCTION_RE.match(name):
+    sig = [t for t in body_tokens if not t.is_trivia]
+    for i, tok in enumerate(sig):
+        if tok.kind not in ("word", "qident"):
+            continue
+        name = tok.text if tok.kind == "word" else re.sub(r'^(?:[Uu]&)?"|"$', "", tok.text).replace('""', '"')
+        if _ADVISORY_LOCK_FUNCTION_RE.match(name):
             raise PsqlSafetyError(
                 f"不允许调用 advisory lock 函数 {name}：会话级锁在回滚后仍会保留，"
                 "会影响复用同一连接的其他查询"
             )
-
-    sig = [t for t in body_tokens if not t.is_trivia]
+        next_token = sig[i + 1] if i + 1 < len(sig) else None
+        if _UNICODE_IDENTIFIER.match(tok.text) and next_token is not None:
+            if next_token.kind == "word" and next_token.text.upper() == "UESCAPE":
+                next_token = sig[i + 3] if i + 3 < len(sig) else None
+            if next_token is not None and next_token.text == "(":
+                raise PsqlSafetyError("函数名不能使用 Unicode 转义标识符")
+        if next_token is not None and next_token.text == "(" and _DANGEROUS_FUNCTION_RE.fullmatch(name):
+            raise PsqlSafetyError(f"不允许调用 PostgreSQL 函数 {name}")
     idx = 0
     while idx < len(sig) and sig[idx].kind == "punct" and sig[idx].text == "(":
         idx += 1
@@ -142,6 +150,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+
+# A PostgreSQL text cell can exceed the csv module's default 128 KiB limit.
+# The gateway applies its output budget after parsing complete cells.
+csv.field_size_limit(sys.maxsize)
 
 _CURSOR_NAME = "_db_gateway_cursor"
 _WRAP_ALIAS = "_db_gateway_q"
@@ -208,6 +220,8 @@ def explain_result(
     page_limit: int,
     elapsed_ms: int,
     timing: dict[str, float],
+    format: str = "csv",
+    defer_csv: bool = False,
 ) -> PsqlResult:
     """Page EXPLAIN output (already complete in memory) into the usual result."""
     total = len(plan_rows)
@@ -215,7 +229,7 @@ def explain_result(
     rows = plan_rows[skipped:skipped + page_limit]
     has_more = skipped + len(rows) < total
     return PsqlResult(
-        csv=rows_to_csv(columns, rows) if columns else "",
+        csv=rows_to_csv(columns, rows) if columns and format == "csv" and not defer_csv else "",
         row_count=len(rows),
         elapsed_ms=elapsed_ms,
         truncated=has_more,
@@ -421,6 +435,8 @@ async def run_psql(
     count_timeout: float = 0,
     describe: bool = False,
     explain: bool = False,
+    format: str = "csv",
+    defer_csv: bool = False,
 ) -> PsqlResult:
     """Execute one read-only query page via a single psql process.
 
@@ -479,6 +495,7 @@ async def run_psql(
 
     started = time.perf_counter()
     spawned = started
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -491,11 +508,12 @@ async def run_psql(
         stdout, stderr = await asyncio.wait_for(
             proc.communicate(), timeout=float(timeout) + count_timeout + PSQL_CONNECT_MARGIN_SECONDS,
         )
-    except asyncio.TimeoutError:
-        with suppress(ProcessLookupError):
-            proc.kill()
-        with suppress(Exception):
-            await asyncio.wait_for(proc.communicate(), timeout=5)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        if proc is not None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            with suppress(Exception):
+                await asyncio.wait_for(proc.communicate(), timeout=1)
         raise
     finished = time.perf_counter()
     elapsed_ms = int((finished - started) * 1000)
@@ -527,6 +545,7 @@ async def run_psql(
         result = explain_result(
             plan_columns or ["QUERY PLAN"], plan_rows, offset=offset,
             page_limit=page_limit, elapsed_ms=elapsed_ms, timing=timing,
+            format=format, defer_csv=defer_csv,
         )
         timing["parse_ms"] = _ms(time.perf_counter() - parse_started)
         return result
@@ -588,7 +607,7 @@ async def run_psql(
     if timing_complete:
         timing["connect_and_overhead_ms"] = round(max(0.0, timing["psql_process_ms"] - server_ms), 1)
 
-    csv_text = rows_to_csv(columns, rows) if columns else ""
+    csv_text = rows_to_csv(columns, rows) if columns and format == "csv" and not defer_csv else ""
     timing["parse_ms"] = _ms(time.perf_counter() - parse_started)
 
     return PsqlResult(
@@ -607,7 +626,31 @@ async def run_psql(
     )
 
 
-def audit_log(
+_AUDIT_MAX_BYTES = 10 * 1024 * 1024
+_AUDIT_BACKUPS = 3
+_AUDIT_LOCK = Lock()
+
+
+def _write_audit(log_path: Path, entry: dict[str, Any]) -> None:
+    try:
+        with _AUDIT_LOCK:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            handler = RotatingFileHandler(
+                log_path, maxBytes=_AUDIT_MAX_BYTES, backupCount=_AUDIT_BACKUPS,
+                encoding="utf-8",
+            )
+            try:
+                handler.emit(logging.LogRecord(
+                    "db_gateway.audit", logging.INFO, __file__, 0,
+                    json.dumps(entry, ensure_ascii=False), (), None,
+                ))
+            finally:
+                handler.close()
+    except OSError:
+        logger.warning("db_gateway_audit_write_failed")
+
+
+async def audit_log(
     *,
     log_path: Path,
     database: str,
@@ -616,6 +659,7 @@ def audit_log(
     row_count: int = 0,
     elapsed_ms: int = 0,
     error: Optional[str] = None,
+    deadline: float | None = None,
     **extra: Any,
 ) -> None:
     """Append one JSONL audit entry for a SQL execution.
@@ -623,8 +667,6 @@ def audit_log(
     ``extra`` fields (e.g. offset, limit, format, explain, timing_ms) are
     added when not None.
     """
-    log_path = Path(log_path)
-    log_path.parent.mkdir(parents=True, exist_ok=True)
     entry: dict[str, Any] = {
         "ts": datetime.now(timezone.utc).isoformat(),
         "database": database,
@@ -638,5 +680,9 @@ def audit_log(
             entry[key] = value
     if error:
         entry["error"] = error
-    with log_path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    write = asyncio.get_running_loop().run_in_executor(None, _write_audit, Path(log_path), entry)
+    if deadline is None:
+        await write
+    else:
+        with suppress(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(write), timeout=deadline - time.monotonic())

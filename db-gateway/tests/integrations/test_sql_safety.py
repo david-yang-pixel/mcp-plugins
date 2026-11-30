@@ -62,13 +62,32 @@ def test_accepts_read_only_queries(sql, body):
         ("VALUES (1)", "VALUES"),
         ("TABLE tenants", "TABLE"),
         ("* FROM t", "*"),
-        ("SELECT * FROM t WHERE action = 'UPDATE'", "字符串常量"),
     ],
 )
 def test_rejects_with_accurate_reason(sql, fragment):
     with pytest.raises(PsqlSafetyError) as exc:
         validate_read_only_sql(sql)
     assert fragment in str(exc.value)
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT * FROM t WHERE error ILIKE '%lock timeout%'",
+    "SELECT * FROM t WHERE action = 'create'",
+    "SELECT $$update status$$, 'query_to_xml(...)'",
+    "SELECT pg_read_file_result FROM t",
+])
+def test_keywords_in_string_literals_are_allowed(sql):
+    assert validate_read_only_sql(sql) == sql
+
+
+@pytest.mark.parametrize("name", [
+    "query_to_xml", "query_to_xmlschema", "dblink_exec", "pg_read_file", "pg_read_binary_file",
+    "pg_ls_dir", "lo_import", "lo_export", "pg_terminate_backend", "pg_cancel_backend",
+])
+def test_dangerous_functions_are_rejected_as_calls(name):
+    with pytest.raises(PsqlSafetyError, match=name):
+        validate_read_only_sql(f'SELECT pg_catalog."{name}" /* note */ (NULL)')
+    assert validate_read_only_sql(f"SELECT '{name}()'")
 
 
 def test_paren_union_is_not_reported_as_empty():

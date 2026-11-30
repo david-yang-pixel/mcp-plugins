@@ -218,7 +218,8 @@ async def test_a_rejected_code_is_never_submitted_again_in_the_same_totp_window(
     assert all(isinstance(r, LoginFailed) and not isinstance(r, LoginRejected) for r in results)
 
 
-async def test_automatic_login_waits_for_a_new_window_after_a_manual_login(cfg, fake_tsh, no_wait, otps):
+async def test_automatic_login_waits_for_a_new_window_after_a_manual_login(cfg, fake_tsh, no_wait, otps, monkeypatch):
+    monkeypatch.setattr(SESSION, "_wall", lambda: 31.0)
     push_login_ok(fake_tsh)
     push_login_ok(fake_tsh)
     await SESSION.renew(cfg, reason="manual_web", password="typed-pw", otp="555555")

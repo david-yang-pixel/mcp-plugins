@@ -88,7 +88,7 @@ def test_teleport_tools_defaults():
         "default_limit": 1000, "max_limit": 10000,
     }
     assert t.kube.clusters == {"prod": "lg-eks-01", "staging": "dify-plugin-1"}
-    assert t.kube.max_output_bytes == 1048576
+    assert t.kube.max_output_bytes == 262144
 
 
 def test_runtime_settings_enable_both_teleport_tools():

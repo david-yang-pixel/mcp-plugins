@@ -13,9 +13,11 @@ import os
 import re
 import signal
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from weakref import WeakValueDictionary
 
 from db_gateway.log import get_logger
 from db_gateway.postgres import TeleportAuthExpired
@@ -31,7 +33,7 @@ KILL_GRACE_SECONDS = 2.0
 _PROXY_VARS = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
-_login_locks: dict[tuple[str, ...], asyncio.Lock] = {}
+_login_locks: WeakValueDictionary[tuple[str, ...], asyncio.Lock] = WeakValueDictionary()
 _last_login_ok: dict[tuple[str, ...], float] = {}
 
 
@@ -49,6 +51,7 @@ class TshResult:
     timed_out: bool
     truncated: bool            # stdout exceeded max_output_bytes
     elapsed_ms: int
+    stopped_by_output_limit: bool = False
 
 
 class TeleportNotAuthorized(Exception):
@@ -67,26 +70,83 @@ def strip_ansi(text: str) -> str:
 
 
 class _Sink:
-    """Keeps the first ``limit`` bytes of a stream but drains all of it."""
+    """Keep a bounded prefix or suffix while draining a subprocess stream."""
 
-    def __init__(self, limit: int | None) -> None:
+    def __init__(
+        self, limit: int | None, *, tail: bool = False, on_overflow: Callable[[], None] | None = None,
+    ) -> None:
         self.limit = limit
+        self.tail = tail
+        self.on_overflow = on_overflow
         self.data = bytearray()
         self.truncated = False
 
+    def add(self, chunk: bytes) -> None:
+        if self.limit is None:
+            self.data.extend(chunk)
+            return
+        room = self.limit - len(self.data)
+        if len(chunk) > room:
+            if not self.truncated and self.on_overflow is not None:
+                self.on_overflow()
+            self.truncated = True
+        if self.tail:
+            self.data.extend(chunk)
+            del self.data[:max(0, len(self.data) - self.limit)]
+        elif room > 0:
+            self.data.extend(chunk[:room])
+
     async def drain(self, stream: asyncio.StreamReader) -> None:
-        while True:
-            chunk = await stream.read(65536)
-            if not chunk:
-                return
-            if self.limit is None:
-                self.data += chunk
-                continue
-            room = self.limit - len(self.data)
-            if room > 0:
-                self.data += chunk[:room]
-            if len(chunk) > max(room, 0):
-                self.truncated = True
+        while chunk := await stream.read(65536):
+            self.add(chunk)
+
+
+async def _drain_matching_lines(
+    stream: asyncio.StreamReader, out: _Sink, needle: bytes, context_lines: int,
+) -> None:
+    previous: deque[_Sink] = deque(maxlen=context_lines)
+    after = 0
+    line = _Sink(out.limit, tail=out.tail)
+    overlap = b""
+    matched = False
+
+    def emit(selected: _Sink) -> None:
+        out.add(selected.data)
+        if selected.truncated:
+            if not out.truncated and out.on_overflow is not None:
+                out.on_overflow()
+            out.truncated = True
+
+    def end_line() -> None:
+        nonlocal after, line, overlap, matched
+        if matched:
+            for prior in previous:
+                emit(prior)
+            previous.clear()
+            emit(line)
+            after = context_lines
+        elif after:
+            emit(line)
+            after -= 1
+        else:
+            previous.append(line)
+        line = _Sink(out.limit, tail=out.tail)
+        overlap = b""
+        matched = False
+
+    while chunk := await stream.read(65536):
+        parts = chunk.split(b"\n")
+        for i, part in enumerate(parts):
+            if not matched:
+                view = overlap + part
+                matched = needle in view
+                overlap = view[-(len(needle) - 1):] if len(needle) > 1 else b""
+            line.add(part)
+            if i < len(parts) - 1:
+                line.add(b"\n")
+                end_line()
+    if line.data:
+        end_line()
 
 
 def _tsh_env(cfg: Any, home: Path | None = None, kubeconfig: Path | None = None) -> dict[str, str]:
@@ -106,13 +166,14 @@ def _killpg(pid: int) -> None:
         pass
 
 
-async def acquire_before(semaphore: asyncio.Semaphore, deadline: float) -> bool:
+async def acquire_before(semaphore: asyncio.Semaphore | asyncio.Lock, deadline: float) -> bool:
     """Acquire ``semaphore`` unless ``deadline`` (monotonic) passes first."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return False
     try:
-        await asyncio.wait_for(semaphore.acquire(), timeout=remaining)
+        async with asyncio.timeout(remaining):
+            await semaphore.acquire()
     except asyncio.TimeoutError:
         return False
     return True
@@ -121,6 +182,8 @@ async def acquire_before(semaphore: asyncio.Semaphore, deadline: float) -> bool:
 async def run_tsh(
     args: list[str], *, cfg: Any, deadline: float, max_output_bytes: int | None = None,
     home: Path | None = None, kubeconfig: Path | None = None,
+    keep_tail: bool = False, stop_on_limit: bool = False,
+    grep: bytes | None = None, context_lines: int = 0,
 ) -> TshResult:
     """Run ``tsh <args>`` (no shell) until it exits or ``deadline`` (monotonic) passes.
 
@@ -142,15 +205,27 @@ async def run_tsh(
         env=_tsh_env(cfg, home, kubeconfig),
         start_new_session=True,
     )
-    out, err = _Sink(max_output_bytes), _Sink(STDERR_KEEP_BYTES)
+    limited = False
+
+    def stop_for_output_limit() -> None:
+        nonlocal limited
+        limited = True
+        _killpg(proc.pid)
+
+    out = _Sink(max_output_bytes, tail=keep_tail,
+                on_overflow=stop_for_output_limit if stop_on_limit else None)
+    err = _Sink(STDERR_KEEP_BYTES)
     assert proc.stdout is not None and proc.stderr is not None
+    stdout_reader = (
+        _drain_matching_lines(proc.stdout, out, grep, context_lines) if grep else out.drain(proc.stdout)
+    )
     readers = [
-        asyncio.create_task(out.drain(proc.stdout)),
+        asyncio.create_task(stdout_reader),
         asyncio.create_task(err.drain(proc.stderr)),
     ]
     timed_out = False
     try:
-        await asyncio.wait_for(proc.wait(), timeout=remaining)
+        await asyncio.wait_for(proc.wait(), timeout=deadline - time.monotonic())
     except asyncio.TimeoutError:
         timed_out = True
         _killpg(proc.pid)
@@ -165,12 +240,13 @@ async def run_tsh(
     for task in pending:
         task.cancel()
     return TshResult(
-        exit_code=None if timed_out else proc.returncode,
+        exit_code=None if timed_out or (limited and proc.returncode == -signal.SIGKILL) else proc.returncode,
         stdout=bytes(out.data).decode("utf-8", errors="replace"),
         stderr=strip_ansi(bytes(err.data).decode("utf-8", errors="replace")),
         timed_out=timed_out,
         truncated=out.truncated,
         elapsed_ms=int((time.monotonic() - started) * 1000),
+        stopped_by_output_limit=limited,
     )
 
 
@@ -197,9 +273,18 @@ async def tsh_login(
 
     Skipped when the same login (same home) already succeeded at or after ``not_before``.
     """
+    from db_gateway.teleport_session import SESSION
+
+    current = SESSION.current()
+    if current is not None:
+        for previous_key in list(_last_login_ok):
+            if previous_key[-1] not in (str(current.home_dir), str(home)) and previous_key not in _login_locks:
+                _last_login_ok.pop(previous_key)
     key = (*login_args, str(home))
     lock = _login_locks.setdefault(key, asyncio.Lock())
-    async with lock:
+    if not await acquire_before(lock, deadline):
+        raise TshTimeout("等待并发 tsh 登录超过时间预算，稍后重试")
+    try:
         last = _last_login_ok.get(key)
         if not_before is not None and last is not None and last >= not_before:
             return
@@ -211,6 +296,8 @@ async def tsh_login(
             _last_login_ok[key] = time.monotonic()
             logger.info("tsh_login_ok", args=login_args)
             return
+    finally:
+        lock.release()
     logger.warning("tsh_login_failed", args=login_args, exit_code=result.exit_code,
                    timed_out=result.timed_out)
     if result.timed_out:
@@ -223,12 +310,16 @@ async def run_tsh_with_login(
     args: list[str], *, cfg: Any, deadline: float, login_args: list[str],
     needs_login: Callable[[TshResult], bool], max_output_bytes: int | None = None,
     home: Path | None = None, kubeconfig: Path | None = None,
+    keep_tail: bool = False, stop_on_limit: bool = False,
+    grep: bytes | None = None, context_lines: int = 0,
 ) -> TshResult:
     """``run_tsh``; on a credentials failure log in once and retry within ``deadline``."""
     started = time.monotonic()
     paths = {"home": home, "kubeconfig": kubeconfig}
-    result = await run_tsh(args, cfg=cfg, deadline=deadline, max_output_bytes=max_output_bytes, **paths)
+    output = dict(max_output_bytes=max_output_bytes, keep_tail=keep_tail, stop_on_limit=stop_on_limit,
+                  grep=grep, context_lines=context_lines)
+    result = await run_tsh(args, cfg=cfg, deadline=deadline, **output, **paths)
     if not needs_login(result):
         return result
     await tsh_login(login_args, cfg=cfg, deadline=deadline, not_before=started, **paths)
-    return await run_tsh(args, cfg=cfg, deadline=deadline, max_output_bytes=max_output_bytes, **paths)
+    return await run_tsh(args, cfg=cfg, deadline=deadline, **output, **paths)
