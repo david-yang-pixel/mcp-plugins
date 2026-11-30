@@ -397,6 +397,135 @@ def test_single_branch_clone_gets_origin_main_updated(env, monkeypatch, tmp_path
     assert anyio.run(git_ops.rev_parse, "other", "main", settings) == tip
 
 
+def test_default_branch_compares_sha_and_coalesces_fetch(env, monkeypatch):
+    monkeypatch.setenv("SOURCE_MCP_REPOS", "dify")
+    settings = Settings(_env_file=None)
+    origin = env["origin"]
+    calls = []
+    original = git_ops.run_git
+
+    async def record(path, *args, **kwargs):
+        if args[0] in ("ls-remote", "fetch"):
+            assert git_ops._repo_lock("dify").locked()
+            calls.append(args)
+        return await original(path, *args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "run_git", record)
+    first = anyio.run(git_ops.rev_parse, "dify", "main", settings)
+    assert calls == [("ls-remote", "--exit-code", "origin", "refs/heads/main")]
+    tip = _advance_branch(origin, "main", "main moved\n")
+    assert first != tip
+    assert anyio.run(git_ops.rev_parse, "dify", "origin/main", settings) == first
+    assert len(calls) == 1
+
+    key = (str(env["base"] / "dify"), "main")
+    monkeypatch.setitem(git_ops._BRANCH_CHECKED_AT, key, time.monotonic() - 181)
+
+    async def read_new_tip():
+        return await asyncio.gather(*(
+            git_ops.rev_parse("dify", "origin/main", settings) for _ in range(5)
+        ))
+
+    assert anyio.run(read_new_tip) == [tip] * 5
+    assert [args[0] for args in calls] == ["ls-remote", "ls-remote", "fetch"]
+    assert calls[-1][-1] == "+refs/heads/main:refs/remotes/origin/main"
+    assert "--no-tags" in calls[-1]
+
+
+def test_failed_branch_fetch_keeps_local_commit_and_uses_short_backoff(env, monkeypatch):
+    settings = Settings(_env_file=None)
+    path = env["base"] / "dify"
+    previous = _git("rev-parse", "HEAD", cwd=path)
+    tip = _advance_branch(env["origin"], "main", "updated\n")
+    original = git_ops.run_git
+    attempts = []
+
+    async def fail_once(cwd, *args, **kwargs):
+        if args[0] == "fetch":
+            attempts.append(args)
+            if len(attempts) == 1:
+                return 128, "", "synthetic fetch failure"
+        return await original(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "run_git", fail_once)
+    key = (str(path), "main")
+    assert anyio.run(git_ops.rev_parse, "dify", "main", settings) == previous
+    assert anyio.run(git_ops.rev_parse, "dify", "main", settings) == previous
+    assert len(attempts) == 1
+    assert key not in git_ops._BRANCH_FETCHED_AT
+    monkeypatch.setitem(git_ops._BRANCH_RETRY_AT, key, time.monotonic() - 1)
+    assert anyio.run(git_ops.rev_parse, "dify", "main", settings) == tip
+    assert len(attempts) == 2
+    assert key in git_ops._BRANCH_FETCHED_AT
+
+
+def test_runtime_git_candidates_try_all_local_before_batching_remote_refs(env, monkeypatch):
+    settings = Settings(_env_file=None)
+    path = env["base"] / "dify"
+    _git("tag", "local-release", cwd=path)
+    _git("tag", "remote-release", cwd=env["origin"])
+    calls = []
+    original = git_ops.run_git
+
+    async def record(path, *args, **kwargs):
+        if args[0] in ("ls-remote", "fetch"):
+            assert git_ops._repo_lock("dify").locked()
+            calls.append(args)
+        return await original(path, *args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "run_git", record)
+    local, _, _ = anyio.run(
+        git_ops.resolve_ref_candidates, "dify", ["remote-release", "local-release"], settings
+    )
+    assert local == "local-release"
+    assert not calls
+
+    remote, _, _ = anyio.run(
+        git_ops.resolve_ref_candidates, "dify", ["not-found", "remote-release"], settings
+    )
+    assert remote == "remote-release"
+    assert [args[0] for args in calls] == ["ls-remote", "fetch"]
+    assert set(calls[0][3:]) == {
+        "refs/heads/not-found", "refs/tags/not-found", "refs/heads/remote-release", "refs/tags/remote-release"
+    }
+
+
+def test_repo_status_summary_skips_details(env, monkeypatch):
+    settings = Settings(_env_file=None)
+    original = git_ops.run_git
+
+    async def record(path, *args, **kwargs):
+        assert args[0] in ("symbolic-ref", "log")
+        return await original(path, *args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "run_git", record)
+    data = anyio.run(lambda: git_ops.status_for_repo("dify", settings, detail=False))
+    assert data["commit"] == _git("rev-parse", "HEAD", cwd=env["origin"])
+    assert data["shallow"] is True
+    assert "tag_count" not in data
+
+
+@pytest.mark.parametrize("operation", ["background_refresh_all", "refresh_repos", "status_for_repos"])
+def test_multi_repo_maintenance_uses_bounded_concurrency(monkeypatch, operation):
+    settings = Settings(SOURCE_MCP_REPOS="a,b,c,d,e")
+    running = 0
+    peak = 0
+
+    async def repo_operation(repo, _settings, **_kwargs):
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0)
+        running -= 1
+        return {"repo": repo}
+
+    for name in ("background_refresh_repo", "refresh_repo", "status_for_repo"):
+        monkeypatch.setattr(git_ops, name, repo_operation)
+    result = anyio.run(getattr(git_ops, operation), settings)
+    assert [entry["repo"] for entry in result] == settings.repo_names
+    assert peak == 3
+
+
 def test_single_ref_fetch_does_not_make_background_refresh_skip(env, monkeypatch):
     monkeypatch.setenv("SOURCE_MCP_REPOS", "dify")
     monkeypatch.setenv("SOURCE_MCP_FULL_HISTORY_REPOS", "other")

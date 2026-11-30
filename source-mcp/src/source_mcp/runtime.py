@@ -3,11 +3,17 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
+from collections import OrderedDict, defaultdict
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
-from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any, Optional
-from urllib import error as urlerror
-from urllib import request as urlrequest
+
+import httpx
+import yaml
 
 from .errors import SourceError
 from .settings import Settings
@@ -52,6 +58,96 @@ _ENVIRONMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 _NAME_FILTER_RE = re.compile(r"^[a-z0-9.-]{1,63}$")
 _MAX_RUNTIME_HOURS = 168
 _MAX_DEPLOYMENT_ROWS = 500
+_STALE_SECONDS = 3600
+_CACHE_ENTRIES = 256
+
+
+class RuntimeCache:
+    def __init__(self, client: httpx.AsyncClient | None = None) -> None:
+        self.client = client
+        self.entries: OrderedDict[tuple, tuple[float, Any]] = OrderedDict()
+        self.pending: dict[tuple, asyncio.Task[dict[tuple, Any]]] = {}
+
+    def read(self, key: tuple, ttl: float) -> tuple[float, Any] | None:
+        entry = self.entries.get(key)
+        if entry is None or time.monotonic() - entry[0] >= ttl:
+            return None
+        self.entries.move_to_end(key)
+        return entry
+
+    async def get_many(
+        self,
+        keys: list[tuple],
+        ttl: float,
+        load: Callable[[list[tuple]], Awaitable[dict[tuple, Any]]],
+    ) -> dict[tuple, Any]:
+        values = {}
+        flights = {}
+        loop = asyncio.get_running_loop()
+        missing = []
+        for key in keys:
+            entry = self.read(key, ttl)
+            if entry is not None:
+                values[key] = entry[1]
+            elif (loop, key) in self.pending:
+                flights[key] = self.pending[loop, key]
+            else:
+                missing.append(key)
+        if missing:
+            async def populate() -> dict[tuple, Any]:
+                loaded = await load(missing)
+                now = time.monotonic()
+                for key, value in loaded.items():
+                    self.entries[key] = (now, value)
+                    self.entries.move_to_end(key)
+                while len(self.entries) > _CACHE_ENTRIES:
+                    self.entries.popitem(last=False)
+                return loaded
+
+            def done(task: asyncio.Task[dict[tuple, Any]]) -> None:
+                for key in missing:
+                    self.pending.pop((loop, key), None)
+                if not task.cancelled():
+                    task.exception()  # retrieve failures even when all callers have cancelled
+
+            flight = asyncio.create_task(populate())
+            for key in missing:
+                self.pending[loop, key] = flights[key] = flight
+            flight.add_done_callback(done)
+        if flights:
+            await asyncio.gather(*(asyncio.shield(task) for task in set(flights.values())))
+            values.update((key, flight.result()[key]) for key, flight in flights.items())
+        return values
+
+    async def close(self) -> None:
+        tasks = set(self.pending.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+_RUNTIME_CACHE: ContextVar[RuntimeCache] = ContextVar("runtime_cache")
+_STANDALONE_CACHE = RuntimeCache()
+
+
+@contextmanager
+def use_runtime_cache(cache: RuntimeCache | None) -> Iterator[None]:
+    if cache is None:
+        yield
+        return
+    token = _RUNTIME_CACHE.set(cache)
+    try:
+        yield
+    finally:
+        _RUNTIME_CACHE.reset(token)
+
+
+def _cache() -> RuntimeCache:
+    return _RUNTIME_CACHE.get(_STANDALONE_CACHE)
+
+
+def _telemetry_scope(settings: Settings, hours: int) -> tuple:
+    return _mcp_endpoint(settings.signoz_mcp_url), hash(settings.signoz_mcp_api_key), hours
 
 
 async def resolve_runtime_ref(
@@ -59,13 +155,15 @@ async def resolve_runtime_ref(
     repo: str,
     deployment: Optional[str],
     settings: Settings,
-    rev_parse_func: RevParseFunc,
+    rev_parse_func: RevParseFunc | None = None,
     environment: Optional[str] = None,
 ) -> dict[str, Any]:
+    from .git_ops import rev_parse
+
     overrides = settings.runtime_ref_overrides
     if repo in overrides:
         ref = str(overrides[repo])
-        commit = await rev_parse_func(repo, ref, settings)
+        commit = await (rev_parse_func or rev_parse)(repo, ref, settings)
         return {
             "repo": repo,
             "ref": ref,
@@ -86,12 +184,30 @@ async def resolve_runtime_ref(
 
     requested_environment = environment or settings.runtime_environment
     _validate_environment(requested_environment)
-    deployment_name, image = await _first_runtime_image(deployment_names, requested_environment, settings)
+    telemetry_error = None
+    stale = False
     environment_fallback = False
-    if image is None and deployment and not environment and not _is_any_environment(requested_environment):
-        # An explicitly requested deployment may live in another environment (e.g. gray).
-        deployment_name, image = await _first_runtime_image(deployment_names, ANY_ENVIRONMENT, settings)
-        environment_fallback = image is not None
+    can_widen = bool(deployment and not environment and not _is_any_environment(requested_environment))
+    try:
+        deployment_name, image, stale = await _first_runtime_image(
+            deployment_names, requested_environment, settings
+        )
+        if image is None and can_widen:
+            # An explicitly requested deployment may live in another environment (e.g. gray).
+            deployment_name, image, stale = await _first_runtime_image(
+                deployment_names, ANY_ENVIRONMENT, settings
+            )
+            environment_fallback = image is not None
+    except SourceError as exc:
+        if exc.code != "RUNTIME_TELEMETRY_FAILED":
+            raise
+        telemetry_error = exc
+        deployment_name, image = "", None
+        if can_widen:
+            deployment_name, image = _stale_runtime_image(
+                _image_cache_keys(deployment_names, ANY_ENVIRONMENT, settings)
+            )
+            environment_fallback = stale = image is not None
     gitops_image: Optional[dict[str, Any]] = None
     if image is None:
         gitops_environment = (
@@ -110,6 +226,8 @@ async def resolve_runtime_ref(
                 + _runtime_notes(settings, deployment_names)
             )
         image = gitops_image
+    if image is None and telemetry_error is not None:
+        raise telemetry_error
     if image is None:
         scope = (
             "any environment"
@@ -123,46 +241,66 @@ async def resolve_runtime_ref(
             + _runtime_notes(settings, deployment_names)
         )
     tag = image["image_tag"]
-    candidates = _prefixed_candidates(settings, repo, deployment_name, runtime_ref_candidates(tag))
-    ref, commit, last_error = await _first_resolvable(repo, candidates, settings, rev_parse_func)
-    if ref is None:
-        component_refs = [
-            name for name in await _component_tag_candidates(repo, tag, settings)
-            if name not in candidates
-        ]
-        ref, commit, component_error = await _first_resolvable(
-            repo, component_refs, settings, rev_parse_func
+    ref, commit = await _resolve_image_ref(repo, deployment_name, tag, stale, settings, rev_parse_func)
+    result: dict[str, Any] = {
+        "repo": repo,
+        "ref": ref,
+        "commit": commit,
+        "image_tag": tag,
+        "deployment": deployment_name,
+        "environment": image.get("environment") or requested_environment,
+        "base_version": extract_base_version(tag),
+        "source": "gitops" if gitops_image else "signoz",
+    }
+    if gitops_image:
+        result["gitops"] = gitops_image["gitops"]
+        reason = "SigNoz query failed" if telemetry_error else f"no image tag for {deployment_name} in telemetry"
+        result["source_warning"] = (
+            f"{reason}; used the tag declared in "
+            f"{gitops_image['gitops']['repo']}:{gitops_image['gitops']['path']} "
+            "(GitOps desired state, not observed running)"
         )
-        last_error = last_error or component_error
-    if ref is not None:
-        result: dict[str, Any] = {
-            "repo": repo,
-            "ref": ref,
-            "commit": commit,
-            "image_tag": tag,
-            "deployment": deployment_name,
-            "environment": image.get("environment") or requested_environment,
-            "base_version": extract_base_version(tag),
-            "source": "gitops" if gitops_image else "signoz",
-        }
-        if gitops_image:
-            result["gitops"] = gitops_image["gitops"]
-            result["source_warning"] = (
-                f"no image tag for {deployment_name} in telemetry; used the tag declared in "
-                f"{gitops_image['gitops']['repo']}:{gitops_image['gitops']['path']} "
-                "(GitOps desired state, not observed running)"
+    if stale:
+        result["source_warning"] = "SigNoz query failed; used cached telemetry up to 1 hour old"
+    if environment_fallback:
+        result["environment_fallback"] = True
+        result["environment_warning"] = (
+            f"deployment {deployment_name} has no logs in environment "
+            f"{requested_environment}; used environment {result['environment']} instead"
+        )
+    return result
+
+
+async def _resolve_image_ref(
+    repo: str,
+    deployment: str,
+    tag: str,
+    stale: bool,
+    settings: Settings,
+    rev_parse_func: RevParseFunc | None,
+) -> tuple[str, str]:
+    candidates = _prefixed_candidates(settings, repo, deployment, runtime_ref_candidates(tag))
+    key = ("ref", settings.repos_base_dir, settings.repos, repo, tuple(candidates), rev_parse_func)
+
+    async def load(_keys: list[tuple]) -> dict[tuple, Any]:
+        ref, commit, last_error = await _first_resolvable(repo, candidates, settings, rev_parse_func)
+        if ref is None:
+            component_refs = [
+                name for name in await _component_tag_candidates(repo, tag, settings)
+                if name not in candidates
+            ]
+            ref, commit, error = await _first_resolvable(repo, component_refs, settings, rev_parse_func)
+            last_error = last_error or error
+        if ref is None:
+            raise SourceError(
+                "GIT_REF_UNPUBLISHED",
+                f"runtime image tag {tag!r} for {deployment} did not resolve in {repo}: {last_error}",
             )
-        if environment_fallback:
-            result["environment_fallback"] = True
-            result["environment_warning"] = (
-                f"deployment {deployment_name} has no logs in environment "
-                f"{requested_environment}; used environment {result['environment']} instead"
-            )
-        return result
-    raise SourceError(
-        "GIT_REF_UNPUBLISHED",
-        f"runtime image tag {tag!r} for {deployment_name} did not resolve in {repo}: {last_error}",
-    )
+        return {key: (ref, commit)}
+
+    cache = _cache()
+    ttl = _STALE_SECONDS if stale else settings.runtime_cache_ttl_seconds
+    return (await cache.get_many([key], ttl, load))[key]
 
 
 def _runtime_notes(settings: Settings, deployment_names: list[str]) -> str:
@@ -174,8 +312,12 @@ async def _first_resolvable(
     repo: str,
     candidates: list[str],
     settings: Settings,
-    rev_parse_func: RevParseFunc,
+    rev_parse_func: RevParseFunc | None,
 ) -> tuple[Optional[str], str, str]:
+    if rev_parse_func is None:
+        from .git_ops import resolve_ref_candidates
+
+        return await resolve_ref_candidates(repo, list(dict.fromkeys(candidates)), settings)
     last_error = ""
     for ref in dict.fromkeys(candidates):
         try:
@@ -229,68 +371,57 @@ async def _first_gitops_image(
     return "", None
 
 
-_KUSTOMIZE_IMAGE_NAME_RE = re.compile(r"^(\s*)-?\s*name:\s*['\"]?([^'\"\s#]+)['\"]?\s*(?:#.*)?$")
-_KUSTOMIZE_NEW_TAG_RE = re.compile(r"^\s*newTag:\s*['\"]?([^'\"\s#]+)['\"]?\s*(?:#.*)?$")
-
-
 async def gitops_image_tag(
     deployment: str,
     environment: str,
     settings: Settings,
 ) -> Optional[dict[str, Any]]:
-    """Image tag declared for a deployment in the GitOps repo, or None.
-
-    Looks in <gitops_repo>:environments/<environment>/**/kustomization.yaml for the
-    image mapped to the deployment (SOURCE_MCP_GITOPS_IMAGES). When several overlays
-    declare the image, the one whose directory matches the deployment name wins.
-    """
+    """Find the declared image tag, preferring an overlay named for the deployment."""
     image_name = settings.gitops_images.get(deployment)
-    gitops_repo = settings.gitops_repo
-    if not image_name or not gitops_repo or gitops_repo not in settings.repo_names:
+    repo = settings.gitops_repo
+    if not image_name or repo not in settings.repo_names:
         return None
     if not _ENVIRONMENT_RE.fullmatch(environment or ""):
         return None
-    from .git_ops import default_branch_ref, is_git_repo, repo_path, run_git
+    from .git_ops import default_branch_ref, is_git_repo, repo_path, rev_parse
 
     try:
-        path = repo_path(settings, gitops_repo)
+        path = repo_path(settings, repo)
         if not is_git_repo(path):
-            return None  # never clone from the request path; the background refresh clones it
+            return None  # background refresh clones the repo
         ref = await default_branch_ref(path, settings)
-        code, out, _ = await run_git(
-            path, "grep", "-l", "-F", "-e", image_name, ref, "--",
-            f"environments/{environment}/*kustomization.yaml",
-            settings=settings,
-            max_output=200_000,
-        )
+        try:
+            commit = await rev_parse(repo, ref, settings)
+        except SourceError as exc:
+            if exc.code != "REF_NOT_FOUND":
+                raise
+            commit = await rev_parse(repo, "HEAD", settings)
+        key = ("gitops", commit, environment)
+
+        async def load(_keys: list[tuple]) -> dict[tuple, Any]:
+            return {key: await _gitops_overlays(path, commit, environment, settings)}
+
+        values = await _cache().get_many([key], float("inf"), load)
     except SourceError:
         return None
-    if code != 0:
-        return None
-    files = [line.split(":", 1)[1] for line in out.splitlines() if ":" in line]
-    declared: list[tuple[str, str]] = []
-    for file in files:
-        code, text, _ = await run_git(path, "show", f"{ref}:{file}", settings=settings, max_output=200_000)
-        if code != 0:
-            continue
-        tag = _kustomize_image_tag(text, image_name)
-        if tag:
-            declared.append((file, tag, _kustomize_replicas(text)))
+    declared: list[tuple[str, str, dict[str, int]]] = []
+    for file, images, replicas in values[key]:
+        if tag := images.get(image_name):
+            declared.append((file, tag, replicas))
     if not declared:
         return None
     short = deployment.removeprefix("dify-")
     declared.sort(key=lambda item: (item[0].split("/")[-2] not in (deployment, short), item[0]))
     file, tag, replicas = declared[0]
-    code, commit, _ = await run_git(path, "rev-parse", ref, settings=settings, max_output=200)
     replica_count = _declared_replicas(replicas, deployment, file)
     return {
         "image_tag": tag,
         "environment": environment,
         "scaled_to_zero": replica_count == 0,
         "gitops": {
-            "repo": gitops_repo,
+            "repo": repo,
             "ref": ref,
-            "commit": commit.strip() if code == 0 else None,
+            "commit": commit,
             "path": file,
             "image": image_name,
             "replicas": replica_count,
@@ -299,30 +430,62 @@ async def gitops_image_tag(
     }
 
 
-def _kustomize_replicas(text: str) -> dict[str, int]:
-    """name -> count from the top-level `replicas:` list of a kustomization.yaml."""
-    result: dict[str, int] = {}
-    in_block = False
-    name: Optional[str] = None
-    for line in text.splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
+async def _gitops_overlays(
+    path: Path, commit: str, environment: str, settings: Settings
+) -> list[tuple[str, dict[str, str], dict[str, int]]]:
+    from .git_ops import _TRUNCATION_MARKER, run_git
+
+    code, out, err = await run_git(
+        path, "ls-tree", "-rz", "--name-only", commit, "--", f"environments/{environment}/",
+        settings=settings, max_output=2_000_000,
+    )
+    if code or out.endswith(_TRUNCATION_MARKER):
+        raise SourceError("GIT_LS_TREE_FAILED", err.strip() or "GitOps overlay listing truncated")
+    overlays = []
+    for file in out.split("\0"):
+        if file.rsplit("/", 1)[-1] not in ("kustomization.yaml", "kustomization.yml", "Kustomization"):
             continue
-        if not line.startswith((" ", "-")):
-            in_block = line.split("#", 1)[0].strip() == "replicas:"
-            name = None
-            continue
-        if not in_block:
-            continue
-        item = line.strip().removeprefix("- ").strip()
-        key, _, value = item.partition(":")
-        value = value.split("#", 1)[0].strip().strip("'\"")
-        if key == "name":
-            name = value
-        elif key == "count" and name is not None:
-            try:
-                result[name] = int(value)
-            except ValueError:
-                pass
+        code, text, err = await run_git(path, "show", f"{commit}:{file}", settings=settings, max_output=200_000)
+        if code != 0:
+            raise SourceError("GIT_SHOW_FAILED", err.strip())
+        if not text.endswith(_TRUNCATION_MARKER):
+            data = _load_kustomization(text)
+            images = _kustomize_images(data)
+            if images:
+                overlays.append((file, images, _kustomize_replicas(data)))
+    return overlays
+
+
+# Kubernetes image tags are strings even when written as an unquoted number in YAML.
+def _load_kustomization(text: str) -> dict[str, Any]:
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _kustomize_items(data: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    items = data.get(key)
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict) and isinstance(item.get("name"), str)]
+
+
+def _kustomize_images(data: dict[str, Any]) -> dict[str, str]:
+    return {
+        item["name"]: str(item["newTag"])
+        for item in _kustomize_items(data, "images")
+        if isinstance(item.get("newTag"), (str, int, float)) and not isinstance(item["newTag"], bool)
+    }
+
+
+def _kustomize_replicas(data: dict[str, Any]) -> dict[str, int]:
+    result = {}
+    for item in _kustomize_items(data, "replicas"):
+        count = item.get("count")
+        if type(count) is int or (isinstance(count, str) and count.isascii() and count.isdecimal() and len(count) < 20):
+            result[item["name"]] = int(count)
     return result
 
 
@@ -337,36 +500,64 @@ def _declared_replicas(replicas: dict[str, int], deployment: str, file: str) -> 
     return replicas[next(iter(replicas))] if len(replicas) == 1 else None
 
 
-def _kustomize_image_tag(text: str, image_name: str) -> Optional[str]:
-    """newTag of the images[] entry named image_name in a kustomization.yaml."""
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
-        match = _KUSTOMIZE_IMAGE_NAME_RE.match(line)
-        if not match or match.group(2) != image_name:
-            continue
-        item_indent = len(match.group(1))
-        for follow in lines[index + 1:index + 8]:
-            if not follow.strip():
-                continue
-            stripped = follow.lstrip()
-            indent = len(follow) - len(stripped)
-            if stripped.startswith("- ") or indent < item_indent or (indent == 0 and not follow.startswith(" ")):
-                break
-            tag = _KUSTOMIZE_NEW_TAG_RE.match(follow)
-            if tag:
-                return tag.group(1)
-    return None
-
-
 async def _first_runtime_image(
     deployment_names: list[str],
     environment: str,
     settings: Settings,
-) -> tuple[str, Optional[dict[str, Any]]]:
-    for candidate in deployment_names:
-        image = await _query_runtime_image(candidate, settings, environment)
-        if image:
-            return candidate, image
+) -> tuple[str, Optional[dict[str, Any]], bool]:
+    environment = ANY_ENVIRONMENT if _is_any_environment(environment) else environment
+    for name in deployment_names:
+        if not _KUBERNETES_DEPLOYMENT_RE.fullmatch(name):
+            raise RuntimeRefUnavailable(f"invalid Kubernetes deployment name: {name!r}")
+    keys = _image_cache_keys(deployment_names, environment, settings)
+    cache = _cache()
+    ttl = settings.runtime_cache_ttl_seconds
+    for key in keys:
+        entry = cache.read(key, ttl)
+        if entry is None:
+            break
+        if entry[1] is not None:
+            return key[-1], entry[1], False
+
+    async def load(missing: list[tuple]) -> dict[tuple, Any]:
+        names = [key[-1] for key in missing]
+        rows = await _signoz_query(
+            _runtime_sql(names, environment), settings.runtime_hours, settings,
+            f"deployments {', '.join(names)}",
+        )
+        grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for row in rows:
+            name = row.get("deployment")
+            if isinstance(name, str):
+                grouped[name].append(row)
+        return {key: _select_primary_image(grouped[key[-1]]) for key in missing}
+
+    try:
+        images = await cache.get_many(keys, ttl, load)
+    except SourceError as exc:
+        if exc.code != "RUNTIME_TELEMETRY_FAILED":
+            raise
+        name, image = _stale_runtime_image(keys)
+        if image is not None:
+            return name, image, True
+        raise
+    for key in keys:
+        if images[key] is not None:
+            return key[-1], images[key], False
+    return "", None, False
+
+
+def _image_cache_keys(deployments: list[str], environment: str, settings: Settings) -> list[tuple]:
+    scope = _telemetry_scope(settings, settings.runtime_hours)
+    return [("image", scope, environment, name) for name in deployments]
+
+
+def _stale_runtime_image(keys: list[tuple]) -> tuple[str, Optional[dict[str, Any]]]:
+    cache = _cache()
+    for key in keys:
+        entry = cache.read(key, _STALE_SECONDS)
+        if entry is not None and entry[1] is not None:
+            return key[-1], entry[1]
     return "", None
 
 
@@ -406,22 +597,6 @@ def _validate_environment(environment: str) -> None:
         raise RuntimeRefUnavailable(f"invalid deployment environment: {environment!r}")
 
 
-async def _query_runtime_image(
-    deployment: str,
-    settings: Settings,
-    environment: Optional[str] = None,
-) -> Optional[dict[str, Any]]:
-    environment = environment or settings.runtime_environment
-    sql = _runtime_sql(deployment, environment)
-    rows = await _signoz_query(sql, settings.runtime_hours, settings, f"deployment {deployment}")
-    return _select_primary_image(rows)
-
-
-async def _query_runtime_image_tag(deployment: str, settings: Settings) -> Optional[str]:
-    image = await _query_runtime_image(deployment, settings)
-    return image["image_tag"] if image else None
-
-
 async def _signoz_query(
     sql: str,
     hours: int,
@@ -446,17 +621,21 @@ async def _signoz_query(
     }
     if settings.signoz_mcp_api_key:
         headers["Authorization"] = f"Bearer {settings.signoz_mcp_api_key}"
-    status_code, text = await asyncio.to_thread(
-        _post_json,
-        endpoint,
-        payload,
-        headers,
-        settings.signoz_mcp_timeout_seconds + 5,
-    )
-    if status_code >= 400:
-        raise _runtime_telemetry_error(label, f"SigNoz MCP returned HTTP {status_code}")
     try:
-        data = _load_json_or_sse(text)
+        async with asyncio.timeout(settings.signoz_mcp_timeout_seconds + 5):
+            timeout = settings.signoz_mcp_timeout_seconds + 5
+            client = _cache().client
+            if client is None:
+                async with httpx.AsyncClient() as temporary_client:
+                    response = await temporary_client.post(endpoint, json=payload, headers=headers, timeout=timeout)
+            else:
+                response = await client.post(endpoint, json=payload, headers=headers, timeout=timeout)
+    except (httpx.RequestError, httpx.InvalidURL, TimeoutError) as exc:
+        raise _runtime_telemetry_error(label, f"SigNoz MCP request failed ({type(exc).__name__})") from exc
+    if response.status_code >= 400:
+        raise _runtime_telemetry_error(label, f"SigNoz MCP returned HTTP {response.status_code}")
+    try:
+        data = _load_json_or_sse(response.text)
     except (json.JSONDecodeError, TypeError, ValueError) as e:
         raise _runtime_telemetry_error(label, "SigNoz MCP returned invalid JSON") from e
     raw = data.get("result", {}) if isinstance(data, dict) else {}
@@ -468,7 +647,7 @@ async def _signoz_query(
         raise _runtime_telemetry_error(label, "SigNoz MCP content is invalid")
     try:
         parsed = json.loads(first.get("text") or "{}")
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, TypeError):
         raise _runtime_telemetry_error(label, "SigNoz tool returned invalid JSON") from None
     if not isinstance(parsed, dict) or not parsed.get("success"):
         raise _runtime_telemetry_error(label, "SigNoz tool query failed")
@@ -482,30 +661,30 @@ def _runtime_telemetry_error(label: str, message: str) -> SourceError:
     return SourceError("RUNTIME_TELEMETRY_FAILED", f"{message} for {label}")
 
 
-def _runtime_sql(deployment: str, environment: str) -> str:
-    if not _KUBERNETES_DEPLOYMENT_RE.fullmatch(deployment):
-        raise RuntimeRefUnavailable(f"invalid Kubernetes deployment name: {deployment!r}")
+def _runtime_sql(deployments: list[str], environment: str) -> str:
+    for deployment in deployments:
+        if not _KUBERNETES_DEPLOYMENT_RE.fullmatch(deployment):
+            raise RuntimeRefUnavailable(f"invalid Kubernetes deployment name: {deployment!r}")
     _validate_environment(environment)
-    deployment_q = deployment.replace("'", "''")
+    names = ", ".join(f"'{deployment}'" for deployment in deployments)
     environment_clause = ""
     if not _is_any_environment(environment):
-        environment_q = environment.replace("'", "''")
-        environment_clause = f"AND resources_string['deployment.environment'] = '{environment_q}' "
+        environment_clause = f"AND resources_string['deployment.environment'] = '{environment}' "
     return (
         "SELECT "
+        "resources_string['k8s.deployment.name'] AS deployment, "
         "resources_string['container.image.tag'] AS image_tag, "
         "resources_string['deployment.environment'] AS environment, "
-        "any(resources_string['service.version']) AS service_version, "
         "count() AS log_count, "
         "max(timestamp) AS latest_ts "
         "FROM signoz_logs.distributed_logs_v2 "
         "WHERE timestamp >= {start_ns} "
-        f"AND resources_string['k8s.deployment.name'] = '{deployment_q}' "
+        f"AND resources_string['k8s.deployment.name'] IN ({names}) "
         f"{environment_clause}"
         "AND resources_string['container.image.tag'] != '' "
-        "GROUP BY image_tag, environment "
+        "GROUP BY deployment, image_tag, environment "
         "ORDER BY latest_ts DESC, log_count DESC "
-        "LIMIT 5"
+        "LIMIT 5 BY deployment"
     )
 
 
@@ -567,7 +746,21 @@ async def list_runtime_deployments(
         if not _ENVIRONMENT_RE.fullmatch(environment):
             raise SourceError("BAD_ARGUMENT", f"invalid environment: {environment!r}")
     sql = _deployments_sql(name_contains=name_contains, environment=environment, limit=limit + 1)
-    rows = await _signoz_query(sql, hours, settings, "deployment listing")
+    key = ("listing", _telemetry_scope(settings, hours), sql)
+    cache = _cache()
+
+    async def load(_keys: list[tuple]) -> dict[tuple, Any]:
+        return {key: await _signoz_query(sql, hours, settings, "deployment listing")}
+
+    source_warning = None
+    try:
+        rows = (await cache.get_many([key], settings.runtime_cache_ttl_seconds, load))[key]
+    except SourceError as exc:
+        entry = cache.read(key, _STALE_SECONDS)
+        if exc.code != "RUNTIME_TELEMETRY_FAILED" or entry is None:
+            raise
+        rows = entry[1]
+        source_warning = "SigNoz query failed; used cached telemetry up to 1 hour old"
     truncated = len(rows) > limit
     rows = rows[:limit]
 
@@ -620,6 +813,7 @@ async def list_runtime_deployments(
         "configured_path_deployments": settings.runtime_path_deployments,
         "deployment_repos": deployment_repos,
         "configured_without_logs": without_logs,
+        **({"source_warning": source_warning} if source_warning else {}),
     }
 
 
@@ -695,23 +889,6 @@ def _load_json_or_sse(text: str) -> dict[str, Any]:
     if not chunks:
         return {}
     return json.loads("\n".join(chunks))
-
-
-def _post_json(
-    endpoint: str,
-    payload: dict[str, Any],
-    headers: dict[str, str],
-    timeout_seconds: float,
-) -> tuple[int, str]:
-    body = json.dumps(payload).encode("utf-8")
-    req = urlrequest.Request(endpoint, data=body, headers=headers, method="POST")
-    try:
-        with urlrequest.urlopen(req, timeout=timeout_seconds) as resp:  # noqa: S310 - configured internal endpoint.
-            return int(resp.status), resp.read().decode("utf-8", errors="replace")
-    except urlerror.HTTPError as e:
-        return int(e.code), e.read().decode("utf-8", errors="replace")
-    except urlerror.URLError:
-        return 599, ""
 
 
 _PATHSPEC_META = "*?[\\"

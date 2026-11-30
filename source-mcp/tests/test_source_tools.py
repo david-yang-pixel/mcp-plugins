@@ -233,6 +233,42 @@ def test_read_truncates_large_file_at_line_boundary(client, history, monkeypatch
     assert "start_line=4" in data["hint"]
 
 
+def test_read_distinguishes_missing_path_and_accepts_max_chars(client):
+    missing = _call(client, "source_read", repo="dify", ref="HEAD", filepath="missing.py")
+    assert missing["code"] == "PATH_NOT_FOUND"
+    data = _call(
+        client, "source_read", repo="dify", ref="HEAD", filepath="api/service.py", max_chars=15
+    )["data"]
+    assert data["content"] == "line 1\nline 2\n"
+    assert data["truncated"] is True
+    assert "start_line=3" in data["hint"]
+    invalid = _call(
+        client, "source_read", repo="dify", ref="HEAD", filepath="api/service.py", max_chars=0
+    )
+    assert invalid["code"] == "BAD_ARGUMENT"
+
+
+def test_diff_excludes_nested_and_root_lockfiles_and_reports_truncation(client, history):
+    origin = history["origin"]
+    _commit(origin, "api/yarn.lock", "nested lockfile\n", "nested lockfile")
+    _commit(origin, "uv.lock", "root lockfile\n", "root lockfile")
+    changed = _commit(origin, "api/new.py", "long line\n" * 40_000, "large patch")
+    args = {"repo": "dify", "ref1": history["head"], "ref2": changed}
+
+    data = _call(client, "source_diff", **args, mode="name-status")["data"]
+    assert "api/new.py" in data["output"]
+    assert "lock" not in data["output"]
+    assert data["truncated"] is False
+
+    data = _call(client, "source_diff", **args, mode="name-status", exclude_lockfiles=False)["data"]
+    assert "api/yarn.lock" in data["output"]
+    assert "uv.lock" in data["output"]
+
+    data = _call(client, "source_diff", **args, mode="patch")["data"]
+    assert data["truncated"] is True
+    assert "output truncated" in data["output"]
+
+
 def test_default_runtime_ref_is_flagged(client):
     data = _call(client, "source_read", repo="dify", filepath="api/service.py")["data"]
 

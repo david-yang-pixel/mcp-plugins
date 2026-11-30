@@ -29,7 +29,13 @@ def test_full_repo_search_concurrency_rejects_unsafe_values(
 def test_runtime_path_deployments_default_maps_dify_web(monkeypatch):
     monkeypatch.delenv("SOURCE_MCP_RUNTIME_PATH_DEPLOYMENTS", raising=False)
 
-    assert Settings(_env_file=None).runtime_path_deployments == {"dify": {"web/": "dify-web"}}
+    mappings = Settings(_env_file=None).runtime_path_deployments
+    assert mappings["dify"] == {"web/": "dify-web"}
+    assert mappings["dify-marketplace"] == {
+        "ops/": "dify-marketplace-ops-backend",
+        "frontend/": "dify-marketplace-web",
+        "creators/": "dify-marketplace-creators-backend",
+    }
 
 
 def test_runtime_path_deployments_ignores_invalid_entries(monkeypatch):
@@ -82,6 +88,7 @@ def test_deploy_runtime_config_matches_new_settings():
     assert deployments["dify-billing"] == "dify-billing,billing"
     assert deployments["rbac"] == "dify-rbac,rbac"
     assert deployments["dify-marketplace"] == "dify-marketplace-backend,dify-marketplace-ops-backend"
-    assert json.loads(config["SOURCE_MCP_RUNTIME_PATH_DEPLOYMENTS"]) == {"dify": {"web/": "dify-web"}}
+    default_paths = Settings.model_fields["runtime_path_deployments_json"].default
+    assert json.loads(config["SOURCE_MCP_RUNTIME_PATH_DEPLOYMENTS"]) == json.loads(default_paths)
     assert config["SOURCE_MCP_FULL_HISTORY_REPOS"] == "*"
     assert config["SOURCE_MCP_BACKGROUND_REFRESH_SECONDS"] == "3600"

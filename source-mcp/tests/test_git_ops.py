@@ -22,18 +22,18 @@ def test_run_git_cancellation_kills_and_reaps_process_group(monkeypatch, tmp_pat
         def __init__(self) -> None:
             self.pid = 4321
             self.returncode: int | None = None
-            self.started = asyncio.Event()
             self.finished = asyncio.Event()
-            self.communicate_calls = 0
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
 
-        async def communicate(self) -> tuple[bytes, bytes]:
-            self.communicate_calls += 1
-            self.started.set()
+        async def wait(self) -> int:
             await self.finished.wait()
-            return b"", b""
+            return self.returncode
 
         def kill(self) -> None:
             self.returncode = -signal.SIGKILL
+            self.stdout.feed_eof()
+            self.stderr.feed_eof()
             self.finished.set()
 
     async def exercise() -> None:
@@ -45,8 +45,8 @@ def test_run_git_cancellation_kills_and_reaps_process_group(monkeypatch, tmp_pat
 
         def killpg(pid: int, sig: signal.Signals) -> None:
             killed.append((pid, sig))
-            fake_process.returncode = -sig
-            fake_process.finished.set()
+            assert sig == signal.SIGKILL
+            fake_process.kill()
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
         monkeypatch.setattr(git_ops.os, "killpg", killpg)
@@ -54,18 +54,62 @@ def test_run_git_cancellation_kills_and_reaps_process_group(monkeypatch, tmp_pat
         task = asyncio.create_task(
             git_ops.run_git(tmp_path, "status", settings=settings)
         )
-        await fake_process.started.wait()
+        await asyncio.sleep(0)
         task.cancel()
 
         with pytest.raises(asyncio.CancelledError):
             await task
 
         assert killed == [(fake_process.pid, signal.SIGKILL)]
-        assert fake_process.communicate_calls == 1
+        assert fake_process.finished.is_set()
 
     anyio.run(exercise)
 
     assert subprocess_kwargs["start_new_session"] is True
+
+
+@pytest.mark.parametrize("command", ["show", "fetch"])
+def test_run_git_bounds_utf8_and_only_stops_read_only_commands(monkeypatch, tmp_path, command):
+    import sys
+
+    marker = tmp_path / "completed"
+    create_process = asyncio.create_subprocess_exec
+    code = (
+        "import os, pathlib, sys, time; "
+        "os.write(1, ('é' * 20 + '\\n').encode()); "
+        "time.sleep(.2); pathlib.Path(sys.argv[1]).touch()"
+    )
+
+    async def start(*_args, **kwargs):
+        return await create_process(sys.executable, "-c", code, str(marker), **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+    settings = Settings(_env_file=None)
+    status, output, stderr = anyio.run(
+        lambda: git_ops.run_git(tmp_path, command, settings=settings, max_output=3)
+    )
+    assert (status, output, stderr) == (0, "ééé" + git_ops._TRUNCATION_MARKER, "")
+    assert marker.exists() == (command == "fetch")
+
+
+def test_search_cache_evicts_least_recent_results_by_entries_and_bytes(monkeypatch):
+    from collections import OrderedDict
+
+    monkeypatch.setattr(git_ops, "_SEARCH_CACHE", OrderedDict())
+    monkeypatch.setattr(git_ops, "_SEARCH_CACHE_SIZES", {})
+    monkeypatch.setattr(git_ops, "_SEARCH_CACHE_SIZE", 0)
+    monkeypatch.setattr(git_ops, "_SEARCH_CACHE_ENTRIES", 2)
+    value = (0, "result", "fixed", None)
+    for name in ("first", "second"):
+        git_ops._remember_search((name,), value)
+    git_ops._SEARCH_CACHE.move_to_end(("first",))
+    git_ops._remember_search(("third",), value)
+    assert list(git_ops._SEARCH_CACHE) == [("first",), ("third",)]
+
+    monkeypatch.setattr(git_ops, "_SEARCH_CACHE_BYTES", git_ops._SEARCH_CACHE_SIZE)
+    git_ops._remember_search(("new",), (0, "longer result", "fixed", None))
+    assert list(git_ops._SEARCH_CACHE) == [("new",)]
+    assert git_ops._SEARCH_CACHE_SIZE <= git_ops._SEARCH_CACHE_BYTES
 
 
 def test_search_source_disables_lazy_fetch_and_reports_missing_blobs(monkeypatch, tmp_path):
@@ -179,7 +223,7 @@ def test_full_repo_searches_respect_configured_concurrency(
                 repo="dify",
                 ref="runtime",
                 pattern="second",
-                glob=None,
+                glob="**/*",
                 limit=10,
                 settings=settings,
             ),
@@ -220,7 +264,7 @@ def test_rev_parse_preserves_remote_lookup_failure(monkeypatch, tmp_path):
 
     monkeypatch.setattr(git_ops, "ensure_repo", ensure_repo)
     monkeypatch.setattr(git_ops, "_can_auto_fetch", can_auto_fetch)
-    monkeypatch.setattr(git_ops, "_configure_origin", configure_origin)
+    monkeypatch.setattr(git_ops, "_configure_origin_url", configure_origin)
     monkeypatch.setattr(git_ops, "run_git", run_git)
 
     async def resolve() -> None:
@@ -272,7 +316,7 @@ def test_rev_parse_uses_one_remote_lookup_to_confirm_missing_ref(monkeypatch, tm
 
     monkeypatch.setattr(git_ops, "ensure_repo", ensure_repo)
     monkeypatch.setattr(git_ops, "_can_auto_fetch", can_auto_fetch)
-    monkeypatch.setattr(git_ops, "_configure_origin", configure_origin)
+    monkeypatch.setattr(git_ops, "_configure_origin_url", configure_origin)
     monkeypatch.setattr(git_ops, "run_git", run_git)
 
     async def resolve() -> None:
@@ -327,7 +371,7 @@ def test_rev_parse_retries_default_git_credentials_after_rejected_token(monkeypa
 
     monkeypatch.setattr(git_ops, "ensure_repo", ensure_repo)
     monkeypatch.setattr(git_ops, "_can_auto_fetch", can_auto_fetch)
-    monkeypatch.setattr(git_ops, "_configure_origin", configure_origin)
+    monkeypatch.setattr(git_ops, "_configure_origin_url", configure_origin)
     monkeypatch.setattr(git_ops, "run_git", run_git)
 
     async def resolve() -> None:

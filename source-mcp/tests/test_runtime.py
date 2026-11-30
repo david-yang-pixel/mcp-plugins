@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 import anyio
+import httpx
 import pytest
 
 from source_mcp import app, runtime
@@ -38,7 +39,7 @@ def test_default_runtime_deployments_match_production_aliases(monkeypatch):
     }
 
 
-def test_resolve_runtime_ref_tries_configured_deployment_aliases(monkeypatch, tmp_path):
+def test_resolve_runtime_ref_tries_configured_deployment_aliases(monkeypatch, tmp_path, mock_runtime_images):
     queried_deployments: list[str] = []
     monkeypatch.setenv("SOURCE_MCP_REPOS_BASE_DIR", str(tmp_path))
     monkeypatch.setenv("SOURCE_MCP_REPOS", "dify-billing")
@@ -65,7 +66,7 @@ def test_resolve_runtime_ref_tries_configured_deployment_aliases(monkeypatch, tm
         assert ref == "release-20260708.1"
         return "a" * 40
 
-    monkeypatch.setattr(runtime, "_query_runtime_image", query_runtime_image)
+    mock_runtime_images(query_runtime_image)
 
     async def resolve() -> dict[str, object]:
         return await runtime.resolve_runtime_ref(
@@ -81,7 +82,7 @@ def test_resolve_runtime_ref_tries_configured_deployment_aliases(monkeypatch, tm
     assert result["deployment"] == "dify-saas-billing"
 
 
-def test_resolve_runtime_ref_marks_unpublished_git_ref(monkeypatch, tmp_path):
+def test_resolve_runtime_ref_marks_unpublished_git_ref(monkeypatch, tmp_path, mock_runtime_images):
     monkeypatch.setenv("SOURCE_MCP_REPOS_BASE_DIR", str(tmp_path))
     monkeypatch.setenv("SOURCE_MCP_REPOS", "dify-billing")
     monkeypatch.setenv(
@@ -102,7 +103,7 @@ def test_resolve_runtime_ref_marks_unpublished_git_ref(monkeypatch, tmp_path):
     ) -> str:
         raise SourceError("REF_NOT_FOUND", f"missing {ref}")
 
-    monkeypatch.setattr(runtime, "_query_runtime_image", query_runtime_image)
+    mock_runtime_images(query_runtime_image)
 
     async def resolve() -> None:
         await runtime.resolve_runtime_ref(
@@ -118,7 +119,7 @@ def test_resolve_runtime_ref_marks_unpublished_git_ref(monkeypatch, tmp_path):
     assert exc_info.value.code == "GIT_REF_UNPUBLISHED"
 
 
-def test_resolve_runtime_ref_preserves_git_transport_errors(monkeypatch, tmp_path):
+def test_resolve_runtime_ref_preserves_git_transport_errors(monkeypatch, tmp_path, mock_runtime_images):
     monkeypatch.setenv("SOURCE_MCP_REPOS_BASE_DIR", str(tmp_path))
     monkeypatch.setenv("SOURCE_MCP_REPOS", "dify-billing")
     monkeypatch.setenv(
@@ -139,7 +140,7 @@ def test_resolve_runtime_ref_preserves_git_transport_errors(monkeypatch, tmp_pat
     ) -> str:
         raise SourceError("GIT_CLONE_FAILED", "repository transport failed")
 
-    monkeypatch.setattr(runtime, "_query_runtime_image", query_runtime_image)
+    mock_runtime_images(query_runtime_image)
 
     async def resolve() -> None:
         await runtime.resolve_runtime_ref(
@@ -155,17 +156,17 @@ def test_resolve_runtime_ref_preserves_git_transport_errors(monkeypatch, tmp_pat
     assert exc_info.value.code == "GIT_CLONE_FAILED"
 
 
-def test_runtime_telemetry_transport_failure_is_not_an_empty_alias(monkeypatch):
+def test_runtime_telemetry_transport_failure_is_not_an_empty_alias(monkeypatch, mock_signoz_http):
     monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_URL", "https://signoz.invalid/mcp")
     settings = Settings()
 
-    def post_json(*_args: object) -> tuple[int, str]:
-        return 599, ""
+    def fail(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("synthetic transport disruption", request=request)
 
-    monkeypatch.setattr(runtime, "_post_json", post_json)
+    mock_signoz_http(fail)
 
     async def query() -> None:
-        await runtime._query_runtime_image_tag("dify-saas-billing", settings)
+        await runtime._first_runtime_image(["dify-saas-billing"], "production", settings)
 
     with pytest.raises(SourceError) as exc_info:
         anyio.run(query)
@@ -175,7 +176,47 @@ def test_runtime_telemetry_transport_failure_is_not_an_empty_alias(monkeypatch):
 
 def test_runtime_sql_rejects_non_kubernetes_deployment_names():
     with pytest.raises(RuntimeRefUnavailable):
-        runtime._runtime_sql(r"billing\' OR 1=1 --", "production")
+        runtime._runtime_sql([r"billing\' OR 1=1 --"], "production")
+
+
+def test_runtime_batches_aliases_and_coalesces_resolution(monkeypatch):
+    import asyncio
+
+    settings = Settings(SOURCE_MCP_RUNTIME_DEPLOYMENTS='{"svc":"first,second"}')
+    queries = []
+    git_calls = []
+
+    async def query(sql, *_args):
+        queries.append(sql)
+        await asyncio.sleep(0)
+        return [
+            {"deployment": "second", "image_tag": "2.0.0", "latest_ts": 123},
+            {"deployment": "first", "image_tag": "1.0.0", "latest_ts": 100},
+        ]
+
+    async def resolve_git(repo, ref, _settings):
+        git_calls.append((repo, ref))
+        await asyncio.sleep(0)
+        return "a" * 40
+
+    monkeypatch.setattr(runtime, "_signoz_query", query)
+
+    async def exercise():
+        def resolve(deployment=None):
+            return runtime.resolve_runtime_ref(
+                repo="svc", deployment=deployment, settings=settings, rev_parse_func=resolve_git
+            )
+
+        results = await asyncio.gather(resolve(), resolve(), resolve("first"))
+        assert {item["ref"] for item in results} == {"1.0.0"}
+        assert (await resolve("second"))["ref"] == "2.0.0"
+
+    anyio.run(exercise)
+
+    assert len(queries) == 1
+    assert "IN ('first', 'second')" in queries[0]
+    assert "LIMIT 5 BY deployment" in queries[0]
+    assert git_calls == [("svc", "1.0.0"), ("svc", "2.0.0")]
 
 
 def test_tool_call_preserves_runtime_error_code(monkeypatch):
