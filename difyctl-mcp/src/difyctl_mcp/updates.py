@@ -17,6 +17,10 @@ from urllib.request import urlopen
 
 LATEST = "https://api.github.com/repos/langgenius/dify/releases/latest"
 RELEASES = "https://github.com/langgenius/dify/releases/download"
+# Reviewed Linux x64 release digests shipped in the image. Upstream metadata cannot add pins.
+LINUX_X64_SHA256 = {
+    "1.20.0": "1717dbd897243d9f665e8570077dbb80573288945d545f5928585c18429dfd31",
+}
 DAY = 24 * 3600
 STABLE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+", re.ASCII)
 log = logging.getLogger(__name__)
@@ -43,6 +47,14 @@ def fetch_small(url: str) -> bytes:
     return data
 
 
+def matches_pin(binary: Path, version: str) -> bool:
+    expected = LINUX_X64_SHA256.get(version)
+    if expected is None:
+        return False
+    with binary.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest() == expected
+
+
 def install_latest(root: Path, current: str) -> None:
     release = json.loads(fetch_small(LATEST))
     version = release["tag_name"]
@@ -50,12 +62,11 @@ def install_latest(root: Path, current: str) -> None:
         return
     if unpack_version(version) <= unpack_version(current):
         return
+    if version not in LINUX_X64_SHA256:
+        log.info("New difyctl %s is available and awaiting a reviewed SHA-256 pin", version)
+        return
     filename = f"difyctl-v{version}-linux-x64"
     base = f"{RELEASES}/{version}"
-    manifest = fetch_small(f"{base}/difyctl-v{version}-checksums.txt").decode("ascii")
-    matches = re.findall(rf"^([0-9a-f]{{64}})[ \t]+\*?{re.escape(filename)}$", manifest, re.MULTILINE)
-    if len(matches) != 1:
-        raise ValueError("release checksum missing or ambiguous")
     with tempfile.TemporaryDirectory(dir=root, prefix=".stage-") as tmp:
         stage = Path(tmp)
         package = stage / "package"
@@ -66,9 +77,8 @@ def install_latest(root: Path, current: str) -> None:
                 dest.write(chunk)
                 if dest.tell() > 256 * 1024 * 1024:
                     raise ValueError("difyctl binary exceeds 256 MiB")
-        with binary.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != matches[0]:
-                raise ValueError("difyctl checksum mismatch")
+        if not matches_pin(binary, version):
+            raise ValueError("difyctl checksum differs from the reviewed SHA-256 pin")
         binary.chmod(0o500)
         if cli_version(str(binary), stage) != version:
             raise ValueError("downloaded CLI did not report the release version")
@@ -89,7 +99,7 @@ def install_latest(root: Path, current: str) -> None:
 def installed(root: Path, bundled: str | None) -> list[Path]:
     if not bundled or not STABLE.fullmatch(bundled) or not root.is_dir():
         return []
-    return sorted((p for p in root.iterdir() if STABLE.fullmatch(p.name) and p.is_dir()
+    return sorted((p for p in root.iterdir() if p.name in LINUX_X64_SHA256 and p.is_dir()
                    and unpack_version(p.name) > unpack_version(bundled) and (p / "difyctl").is_file()
                    and (p / "skills/difyctl/SKILL.md").is_file()), key=lambda p: unpack_version(p.name), reverse=True)
 

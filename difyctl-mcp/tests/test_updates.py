@@ -26,6 +26,7 @@ case "$1" in
 esac
 '''
     digest = hashlib.sha256(program).hexdigest()
+    monkeypatch.setattr(updates, 'LINUX_X64_SHA256', {'1.20.0': digest})
     base = updates.RELEASES + '/1.20.0/'
     files = {updates.LATEST: json.dumps({'tag_name': '1.20.0', 'draft': False, 'prerelease': False}).encode(),
              base + 'difyctl-v1.20.0-checksums.txt': f'{digest}  difyctl-v1.20.0-linux-x64\n'.encode(),
@@ -47,11 +48,54 @@ def test_verified_install_once_across_concurrent_checks_and_restart(tmp_path, re
     package = root / '1.20.0'
     assert all(path == package and 0 < delay <= updates.DAY for path, delay in checks)
     assert (package / 'skills/difyctl/SKILL.md').read_text().strip() == 'updated guide'
-    assert len(release[0]) == 3
+    assert release[0] == [updates.LATEST, updates.RELEASES + '/1.20.0/difyctl-v1.20.0-linux-x64']
     os.utime(root / '.last-check', (1, 1))
     assert updates.daily_check(root, '1.19.0')[0] == package
-    assert release[0][3:] == [updates.LATEST]
+    assert release[0][2:] == [updates.LATEST]
     assert updates.installed(root, '1.21.0') == []
+
+
+def test_unpinned_latest_checks_metadata_only(tmp_path, release, caplog):
+    requests, files = release
+    files[updates.LATEST] = json.dumps({'tag_name': '1.21.0', 'draft': False, 'prerelease': False}).encode()
+    with caplog.at_level('INFO', logger=updates.__name__):
+        assert updates.daily_check(tmp_path, '1.19.0')[0] is None
+    assert requests == [updates.LATEST]
+    assert '1.21.0 is available and awaiting a reviewed SHA-256 pin' in caplog.text
+
+
+def test_matching_publisher_manifest_cannot_override_pin(tmp_path, release, monkeypatch):
+    requests, files = release
+    base = updates.RELEASES + '/1.20.0/difyctl-v1.20.0-'
+    replacement = b'different release bytes'
+    files[base + 'linux-x64'] = replacement
+    files[base + 'checksums.txt'] = f'{hashlib.sha256(replacement).hexdigest()}  difyctl-v1.20.0-linux-x64\n'.encode()
+    monkeypatch.setattr(updates.subprocess, 'run', lambda *a, **kw: pytest.fail('unverified CLI was executed'))
+    assert updates.daily_check(tmp_path, '1.19.0')[0] is None
+    assert not (tmp_path / '1.20.0').exists()
+    assert base + 'checksums.txt' not in requests
+
+
+@pytest.mark.parametrize('cached_version', ['1.20.0', '1.21.0'])
+def test_restart_skips_untrusted_cache_before_version_probe(settings, cached_version, release, monkeypatch):
+    root = settings.data_dir / 'cli-releases'
+    binary = root / cached_version / 'difyctl'
+    skills = binary.parent / 'skills/difyctl'
+    skills.mkdir(parents=True)
+    (skills / 'SKILL.md').touch()
+    binary.write_bytes(b'unapproved cached bytes')
+    (root / '.last-check').touch()
+    original = updates.cli_version
+    def version_probe(path, home):
+        assert path != str(binary), 'cached CLI probed before digest verification'
+        return original(path, home)
+    monkeypatch.setattr(updates, 'cli_version', version_probe)
+    settings.auto_update = True
+    server = Live(settings)
+    try:
+        assert server.http.get('/health').json()['difyctl'] == '1.19.0'
+    finally:
+        server.close()
 
 
 def test_failed_checksum_cannot_publish_and_retry_after_one_day(tmp_path, release):
@@ -72,6 +116,7 @@ def test_prune_keeps_in_use_release(tmp_path, release):
     root = tmp_path / "releases"
     package, _ = updates.daily_check(root, "1.19.0")
     for version in ("1.21.0", "1.22.0"):
+        updates.LINUX_X64_SHA256[version] = updates.LINUX_X64_SHA256['1.20.0']
         shutil.copytree(package, root / version)
     with updates.pin(package):
         updates.prune(root)

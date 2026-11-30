@@ -368,7 +368,11 @@ def create_app(settings: Settings | None = None, *, runner: Runner | None = None
                     use_package(package)
 
         def usable(package: Path) -> bool:
-            if updates.cli_version(str(package / "difyctl"), settings.home_dir) == package.name:
+            binary = package / "difyctl"
+            if not updates.matches_pin(binary, package.name):
+                log.warning("Ignoring installed difyctl %s with an untrusted digest", package.name)
+                return False
+            if updates.cli_version(str(binary), settings.home_dir) == package.name:
                 return True
             log.warning("Ignoring unusable installed difyctl %s", package.name)
             return False
