@@ -36,7 +36,7 @@ uv run --locked signoz-mcp
 - 每个子窗口使用 `SIGNOZ_MCP_CHUNK_ROW_LIMIT`（默认 10000）行上限；任一子窗口达到上限时返回 `chunking.approximate: true`。
 - `p50`…`p99` 与 `count_distinct` 无法跨子窗口合并，仍按单次查询执行，并在返回的 `chunking.reason` 中说明。
 - 总预算默认 50 秒。分片使用单片超时和剩余预算中较短的时长。瞬时 5xx 和连接错误最多重试一次。单片失败后继续查询其他分片，并通过 `partial.data`、`partial.completedWindows` 和 `partial.remainingWindows` 返回部分结果。超时还会提供 `suggestion`。窗口列表超过上限时带有 `windowsTruncated` 和 `totalWindows`。
-- 结束超过 5 分钟的完整 UTC 自然日分片在进程内短暂缓存，并发的相同分片共享查询。
+- 结束超过 5 分钟的完整 UTC 自然日分片在进程内短暂缓存，并发的相同分片共享查询。历史分片与 `services`、`schema` 共用缓存池，按 UTF-8 JSON 字节计量。结果超过单条上限或总预算时仍正常返回；缓存达到条数或总字节上限时优先驱逐最久未使用的条目。
 - 结构化日志和链路 SQL 默认附加 `ts_bucket_start` 范围条件。`SIGNOZ_MCP_TS_BUCKET_PRUNING=false` 可关闭结构化 SQL 的裁剪。`sz` 的 `services`、`errors` 和 `traceback` 始终附加该条件。
 
 `signoz_search_logs` 和 `signoz_search_traces` 在窗口超过 24 小时且 `offset=0` 时，从新到旧逐个查询 UTC 自然日窗口，达到 `limit` 后早停。`time_series` 保留最新的 `limit` 行，并按时间升序返回。达到上限时标记 `truncated: true`。
@@ -72,7 +72,9 @@ uv run --locked signoz-mcp
 | `SIGNOZ_MCP_CHUNK_CONCURRENCY` | `2` | 单次请求内子窗口并发数（同时受 `SIGNOZ_MCP_MAX_CONCURRENT_RUNS` 限制） |
 | `SIGNOZ_MCP_CHUNK_ROW_LIMIT` | `10000` | 每个子窗口的行上限 |
 | `SIGNOZ_MCP_TOTAL_TIMEOUT_SECONDS` | `50` | 分段查询总预算，包含排队、HTTP 请求与重试退避 |
-| `SIGNOZ_MCP_HISTORY_CACHE_TTL_SECONDS` | `120` | 历史 UTC 自然日分片缓存时间，设为 0 禁用缓存 |
+| `SIGNOZ_MCP_HISTORY_CACHE_TTL_SECONDS` | `120` | 历史 UTC 自然日分片缓存时间，设为 0 禁用历史分片缓存 |
+| `SIGNOZ_MCP_CACHE_MAX_ENTRY_BYTES` | `524288`（512 KiB） | 每条缓存结果的最大 UTF-8 JSON 字节数，设为 0 禁用缓存 |
+| `SIGNOZ_MCP_CACHE_MAX_TOTAL_BYTES` | `16777216`（16 MiB） | 每个进程的缓存结果总字节预算，设为 0 禁用缓存 |
 | `SIGNOZ_MCP_TS_BUCKET_PRUNING` | `true` | 是否在结构化 SQL 附加 `ts_bucket_start` 条件 |
 | `SIGNOZ_MCP_LOG_COMPACT_DENYLIST` | 见 `settings.py` | compact 时删除的属性键，逗号分隔 |
 | `SIGNOZ_MCP_LOG_MAX_FIELD_CHARS` | `4000` | compact 时单个字符串截断长度 |

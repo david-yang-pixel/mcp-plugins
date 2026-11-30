@@ -680,6 +680,146 @@ async def test_chunk_history_is_singleflight_cached_and_expires(monkeypatch):
     assert len(clients) == 1 and clients[0].is_closed
 
 
+async def test_oversized_field_values_shard_is_returned_but_not_cached(monkeypatch):
+    from collections import Counter
+    from datetime import datetime, timezone
+
+    monkeypatch.setenv("SIGNOZ_MCP_CACHE_MAX_ENTRY_BYTES", "100")
+    monkeypatch.setattr(
+        "signoz_mcp.executor.utc_now", lambda: datetime(2026, 11, 2, 12, tzinfo=timezone.utc),
+    )
+    app = _app(monkeypatch)
+    calls = Counter()
+    large_value = "数" * 30
+
+    async def fake_run_sz(args, settings, **kwargs):
+        start = args[args.index("--start") + 1]
+        calls[start] += 1
+        value = large_value if start == "2026-10-31T00:00:00Z" else "small"
+        return {"success": True, "data": [{"value": value, "count": 1}]}
+
+    monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run_sz)
+    request = {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "signoz_get_field_values",
+            "arguments": {
+                "signal": "logs", "name": "test.value", "fieldContext": "attribute", "timeRange": "3d",
+            },
+        },
+    }
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        for _ in range(2):
+            response = await client.post("/mcp", headers=AUTH_HEADER, json=request)
+            assert response.status_code == 200
+            result = response.json()["result"]["structuredContent"]
+            assert result["success"] is True, result
+            assert result["data"] == [{"value": "small", "count": 3}, {"value": large_value, "count": 1}]
+
+    assert calls == {
+        "2026-10-30T12:00:00Z": 2,
+        "2026-10-31T00:00:00Z": 2,
+        "2026-11-01T00:00:00Z": 1,
+        "2026-11-02T00:00:00Z": 2,
+    }
+
+
+async def test_history_cache_evicts_least_recently_used_by_bytes(monkeypatch):
+    from signoz_mcp.app import _QueryRuntime
+    from signoz_mcp.settings import Settings
+
+    payload = {"success": True, "data": ["x" * 60]}
+    size = len(json.dumps(payload, separators=(",", ":")).encode())
+    settings = Settings(SIGNOZ_MCP_CACHE_MAX_TOTAL_BYTES=2 * size, SIGNOZ_MCP_CACHE_MAX_ENTRIES=5)
+    runtime = _QueryRuntime()
+    calls = []
+
+    async def fake_run_sz(args, settings, **kwargs):
+        calls.append(args[-1])
+        return payload
+
+    monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run_sz)
+    for label in ("a", "b", "a", "c", "a", "b"):
+        assert await runtime.run(["query", label], settings, historical=True) == payload
+        assert runtime.cache_bytes <= 2 * size
+
+    assert calls == ["a", "b", "c", "b"]
+    assert runtime.cache_bytes == 2 * size
+
+
+async def test_cache_bytes_track_concurrent_replacement_and_expiry(monkeypatch):
+    from types import SimpleNamespace
+
+    from signoz_mcp.app import _QueryRuntime
+    from signoz_mcp.settings import Settings
+
+    now = 0.0
+    monkeypatch.setattr("signoz_mcp.app.time", SimpleNamespace(monotonic=lambda: now))
+    settings = Settings(SIGNOZ_MCP_HISTORY_CACHE_TTL_SECONDS=10, SIGNOZ_MCP_SINGLEFLIGHT_ENABLED=False)
+    runtime = _QueryRuntime()
+    first_started = asyncio.Event()
+    unblock_first = asyncio.Event()
+
+    async def fake_run_sz(args, settings, **kwargs):
+        if args[-1] == "a" and not first_started.is_set():
+            first_started.set()
+            await unblock_first.wait()
+            return {"success": True, "data": ["longer"]}
+        return {"success": True, "data": ["small"]}
+
+    def size(payload):
+        return len(json.dumps(payload, separators=(",", ":")).encode())
+
+    monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run_sz)
+    first = asyncio.create_task(runtime.run(["query", "a"], settings, historical=True))
+    await first_started.wait()
+    small = await runtime.run(["query", "a"], settings, historical=True)
+    assert runtime.cache_bytes == size(small)
+    unblock_first.set()
+    larger = await first
+    assert runtime.cache_bytes == size(larger)
+    assert await runtime.run(["query", "a"], settings, historical=True) == larger
+
+    await runtime.run(["query", "b"], settings, historical=True)
+    now = 5.0
+    await runtime.run(["query", "c"], settings, historical=True)
+    assert runtime.cache_bytes == size(larger) + 2 * size(small)
+    now = 10.0
+    assert await runtime.run(["query", "a"], settings, historical=True) == small
+    assert runtime.cache_bytes == 2 * size(small)
+    assert [key[-1] for key in runtime.cache] == ["c", "a"]
+    runtime.clear_cache()
+    assert (len(runtime.cache), runtime.cache_bytes) == (0, 0)
+
+
+@pytest.mark.parametrize(("entry_bytes", "total_bytes", "cached"), [
+    (0, 100, False), (100, 0, False), (31, 100, False), (100, 31, False), (32, 32, True),
+])
+async def test_cache_byte_limits_include_utf8_and_accept_exact_boundary(monkeypatch, entry_bytes, total_bytes, cached):
+    from signoz_mcp.app import _QueryRuntime
+    from signoz_mcp.settings import Settings
+
+    monkeypatch.setenv("SIGNOZ_MCP_CACHE_MAX_ENTRY_BYTES", str(entry_bytes))
+    monkeypatch.setenv("SIGNOZ_MCP_CACHE_MAX_TOTAL_BYTES", str(total_bytes))
+    settings = Settings()
+    runtime = _QueryRuntime()
+    calls = 0
+    payload = {"success": True, "data": "测试"}  # 32 bytes in compact UTF-8 JSON.
+
+    async def fake_run_sz(args, settings, **kwargs):
+        nonlocal calls
+        calls += 1
+        return payload
+
+    monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run_sz)
+    for _ in range(2):
+        assert await runtime.run(["query", "a"], settings, historical=True) == payload
+
+    assert calls == (1 if cached else 2)
+    assert runtime.cache_bytes == (32 if cached else 0)
+
+
 async def test_global_limiter_charges_queue_time_to_chunk_budget(monkeypatch):
     from signoz_mcp.app import _QueryRuntime
     from signoz_mcp.settings import Settings

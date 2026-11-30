@@ -5,6 +5,7 @@ import copy
 import hmac
 import json
 import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -22,10 +23,30 @@ from .sz_commands import help_payload, sz_run_description
 from .sz_runner import create_http_client, run_sz
 
 
+_CACHE_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
+
+
+def _encode_cache_payload(payload: dict[str, Any], limit: int) -> bytes | None:
+    # Stop at the budget instead of serializing the entire oversized result.
+    encoded = bytearray()
+    try:
+        for chunk in _CACHE_ENCODER.iterencode(payload):
+            remaining = limit - len(encoded)
+            if len(chunk) > remaining:
+                return None
+            data = chunk.encode("utf-8")
+            if len(data) > remaining:
+                return None
+            encoded.extend(data)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return bytes(encoded)
+
+
 @dataclass
 class _CacheEntry:
     expires_at: float
-    payload: dict[str, Any]
+    payload: bytes
 
 
 @dataclass
@@ -38,16 +59,34 @@ class _QueryRuntime:
     def __init__(self) -> None:
         self.client: httpx.AsyncClient | None = None
         self.limiters: dict[int, asyncio.Semaphore] = {}
-        self.cache: dict[tuple[Any, ...], _CacheEntry] = {}
+        self.cache: OrderedDict[tuple[Any, ...], _CacheEntry] = OrderedDict()
+        self.cache_bytes = 0
         self.in_flight: dict[tuple[Any, ...], _InFlight] = {}
 
-    def _prune_cache(self, now: float, max_entries: int) -> None:
-        for key, entry in list(self.cache.items()):
+    def clear_cache(self) -> None:
+        self.cache.clear()
+        self.cache_bytes = 0
+
+    def _remove_cache_entry(self, key: tuple[Any, ...]) -> None:
+        entry = self.cache.pop(key)
+        self.cache_bytes -= len(entry.payload)
+
+    def _store_cache_entry(
+        self, key: tuple[Any, ...], payload: bytes, ttl: float, settings: Settings,
+    ) -> None:
+        now = time.monotonic()
+        if key in self.cache:
+            self._remove_cache_entry(key)
+        for old_key, entry in list(self.cache.items()):
             if entry.expires_at <= now:
-                del self.cache[key]
-        while len(self.cache) >= max_entries:
-            oldest = min(self.cache, key=lambda key: self.cache[key].expires_at)
-            del self.cache[oldest]
+                self._remove_cache_entry(old_key)
+        while (
+            len(self.cache) >= settings.cache_max_entries
+            or self.cache_bytes + len(payload) > settings.cache_max_total_bytes
+        ):
+            self._remove_cache_entry(next(iter(self.cache)))
+        self.cache[key] = _CacheEntry(now + ttl, payload)
+        self.cache_bytes += len(payload)
 
     async def _run_limited(
         self, args: Any, settings: Settings, deadline: float | None,
@@ -81,16 +120,20 @@ class _QueryRuntime:
 
         ttl = settings.history_cache_ttl_seconds if historical else _cache_ttl(args_key, settings)
         key = (settings.signoz_url, settings.signoz_api_key, historical, *args_key)
-        entry = self.cache.get(key)
-        if ttl > 0 and entry and entry.expires_at > time.monotonic():
-            return copy.deepcopy(entry.payload)
+        entry_limit = min(settings.cache_max_entry_bytes, settings.cache_max_total_bytes)
+        cache_enabled = ttl > 0 and settings.cache_max_entries > 0 and entry_limit > 0
+        if cache_enabled and (entry := self.cache.get(key)) is not None:
+            if entry.expires_at > time.monotonic():
+                self.cache.move_to_end(key)
+                return json.loads(entry.payload)
+            self._remove_cache_entry(key)
 
         async def query() -> dict[str, Any]:
             payload = await self._run_limited(args, settings, deadline)
-            if ttl > 0 and settings.cache_max_entries > 0 and payload.get("success"):
-                now = time.monotonic()
-                self._prune_cache(now, settings.cache_max_entries)
-                self.cache[key] = _CacheEntry(now + ttl, payload)
+            if cache_enabled and payload.get("success"):
+                encoded = _encode_cache_payload(payload, entry_limit)
+                if encoded is not None:
+                    self._store_cache_entry(key, encoded, ttl, settings)
             return payload
 
         if not settings.singleflight_enabled:
@@ -238,7 +281,7 @@ def create_app() -> FastAPI:
                 yield
             finally:
                 runtime.client = None
-                runtime.cache.clear()
+                runtime.clear_cache()
                 runtime.limiters.clear()
 
     app = FastAPI(title="SigNoz MCP", version="0.2.0", lifespan=lifespan)
