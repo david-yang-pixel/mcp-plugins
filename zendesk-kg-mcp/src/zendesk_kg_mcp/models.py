@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 Channel = Literal["issue_vector", "solution_vector", "fulltext", "keyword_graph"]
 Include = Literal["parser", "fusion", "graph", "embedding2d", "trace"]
@@ -13,6 +13,7 @@ RrfK = Annotated[int, Field(ge=1, strict=True)]
 LinkK = Annotated[int, Field(ge=1, le=10, strict=True)]
 Weight = Annotated[float, Field(ge=0, allow_inf_nan=False, strict=True)]
 Query = Annotated[str, Field(min_length=1, max_length=8192, strict=True)]
+SummaryChars = Annotated[int, Field(ge=1, le=8192, strict=True)]
 
 
 def iso_instant(value: str) -> datetime:
@@ -34,13 +35,15 @@ class RetrievalFilter(BaseModel):
     createdAfter: Nonempty | None = None
     createdBefore: Nonempty | None = None
 
-    @model_validator(mode="after")
-    def validate_dates(self):
-        after = iso_instant(self.createdAfter) if self.createdAfter else None
-        before = iso_instant(self.createdBefore) if self.createdBefore else None
-        if after and before and after > before:
-            raise ValueError("createdAfter must not be later than createdBefore")
-        return self
+    @field_validator("createdAfter", "createdBefore")
+    @classmethod
+    def validate_date(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is not None:
+            instant = iso_instant(value)
+            after = info.data.get("createdAfter") if info.field_name == "createdBefore" else None
+            if after is not None and instant < iso_instant(after):
+                raise ValueError("createdBefore must not be earlier than createdAfter")
+        return value
 
 
 class RetrievalRequest(BaseModel):
@@ -59,8 +62,9 @@ class RetrievalRequest(BaseModel):
     allowVersionFamilyFallback: bool = False
     recommendedLinkK: LinkK = 3
 
-    @model_validator(mode="after")
-    def validate_query(self):
-        if not self.query.strip():
+    @field_validator("query")
+    @classmethod
+    def validate_query(cls, value: str) -> str:
+        if not value.strip():
             raise ValueError("query must contain non-whitespace text")
-        return self
+        return value

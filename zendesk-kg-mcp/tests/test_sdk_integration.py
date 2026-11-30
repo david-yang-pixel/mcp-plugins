@@ -46,6 +46,12 @@ def test_official_client_can_discover_and_search_over_http():
                         body = result.model_dump(by_alias=True)
                         assert body["isError"] is False
                         assert body["structuredContent"] == payload
+                        invalid = await client.call_tool("search_historical_tickets",
+                            {"query": "redis", "filter": {"status": ["synthetic-rejected-value"]}})
+                        assert invalid.is_error
+                        error = invalid.structured_content["error"]
+                        assert error["details"][0]["field"] == "filter.status"
+                        assert "synthetic-rejected-value" not in invalid.model_dump_json()
             asyncio.run(verify())
         finally:
             server.should_exit = True
