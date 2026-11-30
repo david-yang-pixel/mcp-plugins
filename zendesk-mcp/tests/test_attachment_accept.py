@@ -8,6 +8,7 @@ from requests.exceptions import Timeout
 
 from zendesk_mcp.client import ZendeskClient
 from zendesk_mcp.settings import get_settings
+from zendesk_mcp.transport import _PoolSession
 
 
 @pytest.mark.parametrize("content_type,payload", [
@@ -29,7 +30,8 @@ def test_attachment_accept_survives_redirect_without_mutating_api_headers(
             response = requests.Response()
             response.request = request
             response.url = request.url
-            if request.url.endswith("/attachment"):
+            if request.url.endswith("/attachments/token/example"):
+                assert request.headers["Authorization"].startswith("Basic ")
                 response.status_code = 302
                 response.headers["Location"] = "https://cdn.example/file"
                 body = b""
@@ -57,19 +59,18 @@ def test_attachment_accept_survives_redirect_without_mutating_api_headers(
         connect_timeout_seconds=3.0, read_timeout_seconds=20.0,
     )
     client = ZendeskClient(settings)
-    with requests.Session() as session:
-        session.trust_env = False
-        session.headers.update({"Accept": "application/json", "Content-Type": "application/json"})
-        session.auth = ("test@example.com/token", "test-token")
+    with _PoolSession() as session, _PoolSession() as cdn_session:
+        session.trust_env = cdn_session.trust_env = False
         session.mount("https://", Adapter())
-        client.session = session
+        cdn_session.mount("https://", Adapter())
+        client.session, client.cdn_session = session, cdn_session
+        original_headers = session.headers.copy()
         result = client.download_attachment(
-            "https://example.zendesk.com/attachment", max_bytes=1024,
+            "https://example.zendesk.com/attachments/token/example", max_bytes=1024,
         )
         assert result == {"content": payload, "content_type": content_type, "size": len(payload)}
         assert all(req.headers["Accept"] == "*/*" for req in seen)
         assert len(seen) == (3 if transient_timeout else 2)
-        assert session.headers["Accept"] == "application/json"
-        assert session.headers["Content-Type"] == "application/json"
+        assert session.headers == original_headers
         assert client.get_ticket(4846) == {"ticket": {"id": 4846}}
         assert seen[-1].headers["Accept"] == "application/json"

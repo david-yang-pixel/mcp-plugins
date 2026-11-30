@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,7 @@ from zendesk_mcp.mcp_schema import (
     resolve_disabled_tools,
 )
 from zendesk_mcp.settings import Settings, get_settings
-from zendesk_mcp.tools import _write_audit, handle_tool_call
+from zendesk_mcp.tools import _CACHE_LOAD_LOCKS, _cached_read, _write_audit, handle_tool_call
 
 ROOT = Path(__file__).resolve().parents[1]
 API_KEY = "z" * 32
@@ -168,3 +169,39 @@ def test_audit_log_creates_missing_parent_directories(tmp_path):
     audit_id = _write_audit(_settings(tmp_path, audit_log=str(audit)), {"action": "probe"})
     line = json.loads(audit.read_text())
     assert line["audit_id"] == audit_id and line["action"] == "probe"
+
+
+def test_audit_writes_complete_lines_under_concurrency(tmp_path):
+    settings = _settings(tmp_path)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        audit_ids = list(pool.map(lambda i: _write_audit(settings, {"action": "probe", "index": i}), range(20)))
+    lines = [json.loads(line) for line in Path(settings.audit_log).read_text().splitlines()]
+    assert {line["audit_id"] for line in lines} == set(audit_ids)
+    assert {line["index"] for line in lines} == set(range(20))
+
+
+@pytest.mark.parametrize("allowlist,field_id,succeeds", [("", 10, False), ("9", 10, False), ("9, 10", 10, True), ("*", 10, True)])
+def test_ticket_custom_field_updates_fail_closed(tmp_path, monkeypatch, allowlist, field_id, succeeds):
+    class FakeZendesk:
+        def get_ticket(self, ticket_id):
+            assert succeeds
+            return {"ticket": {"id": ticket_id}}
+
+    monkeypatch.setattr("zendesk_mcp.tools.ZendeskClient", lambda *args: FakeZendesk())
+    settings = _settings(tmp_path, allowed_custom_field_ids=allowlist)
+    output = handle_tool_call("update_ticket_metadata", {
+        "ticket_id": 123, "custom_fields": [{"id": field_id, "value": "new"}],
+        "explicit_user_metadata_request": "修改自定义字段",
+    }, settings=settings)
+    assert output["success"] is succeeds
+    if succeeds:
+        assert output["fields"] == {"custom_fields": [{"id": field_id, "value": "new"}]}
+    else:
+        assert output["code"] == "BAD_ARGUMENTS"
+
+
+def test_cache_releases_load_locks_after_loader_finishes(tmp_path):
+    settings = _settings(tmp_path, cache_ttl_seconds=300, cache_max_entries=2)
+    for ticket_id in range(10):
+        _cached_read("probe", {}, settings, dict, resource_id=ticket_id)
+    assert not any(group[0] == settings for group, _ in list(_CACHE_LOAD_LOCKS))

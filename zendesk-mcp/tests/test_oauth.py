@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import stat
-import threading
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -40,8 +39,8 @@ class FakeZendesk:
         self.user_calls: list[str] = []
         self.tokens = list(tokens)
         self.users = list(users)
-        monkeypatch.setattr(oauth.requests, "post", self.post)
-        monkeypatch.setattr(oauth.requests, "get", self.get)
+        monkeypatch.setattr(oauth.API_SESSION, "post", self.post)
+        monkeypatch.setattr(oauth.API_SESSION, "get", self.get)
 
     @staticmethod
     def _response(status, body):
@@ -406,7 +405,9 @@ def _oauth_settings(tmp_path: Path, **overrides) -> Settings:
     return dataclasses.replace(settings, **overrides)
 
 
-def test_client_sends_bearer_and_refreshes_once_after_401(tmp_path, monkeypatch):
+@pytest.mark.parametrize("path", [None, "/attachments/token/example", "/sc/attachments/v2/01ABC/file.png"])
+@pytest.mark.parametrize("authorized_after_refresh", [False, True])
+def test_client_sends_bearer_and_refreshes_once_after_401(tmp_path, monkeypatch, path, authorized_after_refresh):
     fake = FakeZendesk(monkeypatch, tokens=[_token("replacement", "rotated")])
     settings = _oauth_settings(tmp_path)
     _store(client_module._oauth_provider(settings))
@@ -416,12 +417,28 @@ def test_client_sends_bearer_and_refreshes_once_after_401(tmp_path, monkeypatch)
         seen.append(request.headers.get("Authorization"))
         response = requests.Response()
         response.request = request
-        response.status_code = 401 if len(seen) == 1 else 200
+        response.status_code = 200 if len(seen) > 1 and authorized_after_refresh else 401
         response._content = b'{"views": []}'
+        response._content_consumed = True
         return response
 
     monkeypatch.setattr(requests.Session, "send", fake_send)
-    assert ZendeskClient(settings)._get("views") == {"views": []}
+    client = ZendeskClient(settings)
+
+    def call():
+        if path is None:
+            return client._get("views")
+        return client.download_attachment(f"https://{SUBDOMAIN}.zendesk.com{path}", max_bytes=1024)
+
+    if authorized_after_refresh:
+        result = call()
+        assert result == ({"views": []} if path is None else {
+            "content": b'{"views": []}', "content_type": "application/octet-stream", "size": 13,
+        })
+    else:
+        with pytest.raises(ZendeskApiError) as exc:
+            call()
+        assert exc.value.status_code == 401
     assert seen == ["Bearer stored-access", "Bearer replacement"]
     assert len(fake.token_calls) == 1
 
@@ -550,4 +567,3 @@ def test_health_reports_oauth_configured_without_api_token_or_email(tmp_path):
 @pytest.fixture(autouse=True)
 def _isolated_providers(monkeypatch):
     monkeypatch.setattr(oauth, "_PROVIDERS", {})
-    monkeypatch.setattr(client_module, "_THREAD_LOCAL", threading.local())
