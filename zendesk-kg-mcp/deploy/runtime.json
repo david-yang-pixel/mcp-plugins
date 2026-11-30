@@ -7,7 +7,9 @@
   "environment": {
     "ZENDESK_KG_MCP_HOST": "0.0.0.0",
     "ZENDESK_KG_MCP_PORT": "8000",
-    "ZENDESK_KG_MCP_TIMEOUT_SECONDS": "45"
+    "ZENDESK_KG_MCP_TIMEOUT_SECONDS": "45",
+    "ZENDESK_KG_MCP_CACHE_TTL_SECONDS": "180",
+    "ZENDESK_KG_MCP_ALLOWED_HOSTS": "[]"
   },
   "smoke_environment": {
     "ZENDESK_KG_MCP_HOST": "0.0.0.0",
