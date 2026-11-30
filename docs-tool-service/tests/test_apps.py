@@ -128,7 +128,7 @@ def test_official_content_url_validation_blocks_ssrf_targets() -> None:
 
 
 def test_redirect_target_is_validated_before_following() -> None:
-    from docs_tool_service.tools import DOCS_HOSTS, _fetch_text_with_client
+    from docs_tool_service.tools import DOCS_HOSTS, OfficialContentError, _fetch_text_with_client
 
     requests: list[str] = []
 
@@ -150,7 +150,8 @@ def test_redirect_target_is_validated_before_following() -> None:
 
     try:
         asyncio.run(run())
-    except ValueError as exc:
+    except OfficialContentError as exc:
+        assert exc.code == "OFFICIAL_CONTENT_UNSAFE_URL"
         assert "HTTPS" in str(exc)
     else:
         raise AssertionError("unsafe redirect target should have been rejected")

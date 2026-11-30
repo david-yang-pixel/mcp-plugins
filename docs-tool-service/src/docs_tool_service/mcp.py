@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import json
 from typing import Any, Awaitable, Callable, Optional
 
@@ -20,7 +21,7 @@ def check_auth(
             status_code=503,
             detail=f"{service_name} API key is not configured",
         )
-    if authorization != f"Bearer {api_key}":
+    if not hmac.compare_digest((authorization or "").encode(), f"Bearer {api_key}".encode()):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
