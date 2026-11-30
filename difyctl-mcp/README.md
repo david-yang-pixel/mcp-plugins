@@ -163,7 +163,11 @@ Dify 登录 14 天到期，不能延长，也没有 refresh token，所以无法
 | `DIFYCTL_ALLOW_INCLUDE_SECRET` | runtime.json | 默认 `false`，禁止通过 `include_secret` 导出明文密钥 |
 | `DIFYCTL_MAX_CONCURRENT`、`DIFYCTL_MAX_ACCOUNT_CONCURRENT` | 环境变量 | 全局和单账户进程上限默认 16、4，部署将单账户上限设为 12。超限返回 `busy` 和 `retry_after_seconds` |
 
-升级 difyctl：修改 Dockerfile 的 `DIFY_VERSION` 和 `DIFYCTL_SHA256`（取自新 release 的 checksums 文件），重新构建；数据卷保留登录信息。升级后要回归登录流程（依赖 `login --no-wait` 和 `--resume`）。
+生产配置通过 `DIFYCTL_AUTO_UPDATE=true` 启用容器内每日检查。首次启动在后台检查 GitHub `langgenius/dify` 最新稳定版，以后每 24 小时检查一次。检查时间和已安装版本保存在数据卷的 `cli-releases/` 中。容器重启会复用已安装的新版和检查时间。数据卷默认保留最近两个已安装版本，其他仍在使用中的版本会延后清理。
+
+更新器核对官方 Linux x64 文件的 SHA-256、CLI 自报版本、skills 安装和设备登录参数，再等当前请求结束，一起切换 CLI、skills 和操作描述缓存。下载或验证失败时继续服务，原因写入容器日志。`/health` 的 `difyctl` 字段显示正在使用的版本。
+
+需要回到镜像自带的 CLI 时，将本服务的 `DIFYCTL_AUTO_UPDATE` 设为 `false` 后重新部署。镜像自带版本仍由 Dockerfile 的 `DIFY_VERSION` 和 `DIFYCTL_SHA256` 决定。
 
 ## 开发
 
