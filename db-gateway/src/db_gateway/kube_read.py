@@ -15,7 +15,7 @@ from typing import Any
 
 import yaml
 
-from db_gateway.core import _audit_path
+from db_gateway.core import _audit_path, _parse_int
 from db_gateway.log import get_logger
 from db_gateway.postgres import TeleportAuthExpired, audit_log
 from db_gateway.teleport_cli import (
@@ -34,6 +34,9 @@ TOOL_NAME = "kube_read"
 LOGIN_ARGS = ["kube", "login", "--all"]
 MAX_ARGS = 64
 MAX_ARG_LENGTH = 4096
+MAX_OUTPUT_BYTES = 1024 * 1024
+MAX_CONTEXT_LINES = 10
+_LOG_LIMIT_FLAGS = {"--tail", "--since", "--since-time", "--limit-bytes"}
 READ_ONLY_VERBS = frozenset({
     "get", "describe", "logs", "top", "explain", "api-resources", "api-versions",
     "version", "auth",
@@ -74,12 +77,14 @@ KUBE_LOGIN_MARKERS: tuple[re.Pattern[str], ...] = (
 
 _semaphore: asyncio.Semaphore | None = None
 _semaphore_size: int | None = None
+_context_cache: dict[tuple[int, str], str] = {}
 
 
 def _reset_state() -> None:
     global _semaphore, _semaphore_size
     _semaphore = None
     _semaphore_size = None
+    _context_cache.clear()
 
 
 def _limiter(size: int) -> asyncio.Semaphore:
@@ -146,7 +151,10 @@ def _needs_login(result: TshResult) -> bool:
     return any(p.search(result.stderr) for p in KUBE_LOGIN_MARKERS)
 
 
-async def execute_kube_read(*, cfg: Any, cluster: Any, args: Any) -> dict[str, Any]:
+async def execute_kube_read(
+    *, cfg: Any, cluster: Any, args: Any,
+    grep: Any = None, context_lines: Any = None, max_output_bytes: Any = None,
+) -> dict[str, Any]:
     started = time.monotonic()
     tools = cfg.teleport_tools
     kube = tools.kube
@@ -155,28 +163,51 @@ async def execute_kube_read(*, cfg: Any, cluster: Any, args: Any) -> dict[str, A
     def elapsed() -> int:
         return int((time.monotonic() - started) * 1000)
 
-    def fail(code: str, error: str, *, record: bool = True) -> dict[str, Any]:
+    async def fail(code: str, error: str, *, record: bool = True) -> dict[str, Any]:
         logger.warning("kube_read_failed", code=code, cluster=cluster)
         if record:
-            audit_log(log_path=_audit_path(cfg), database="", sql="", status=code,
+            await audit_log(log_path=_audit_path(cfg), deadline=deadline, database="", sql="", status=code,
                       elapsed_ms=elapsed(), error=error, tool=TOOL_NAME, cluster=cluster,
                       args=args)
         return {"success": False, "code": code, "error": error, "elapsed_ms": elapsed(),
-                "cluster": cluster}
+                "cluster": cluster, "warnings": warnings}
 
+    warnings: list[str] = []
     clusters = dict(kube.clusters)
     if not isinstance(cluster, str) or cluster not in clusters:
         aliases = ", ".join(f"{k}={v}" for k, v in clusters.items())
-        return fail("INVALID_ARGUMENT", f"未知集群 {cluster!r}，可用：{aliases}", record=False)
+        return await fail("INVALID_ARGUMENT", f"未知集群 {cluster!r}，可用：{aliases}", record=False)
     try:
         args = validate_kubectl_args(args)
+        output_cap = _parse_int(max_output_bytes, "max_output_bytes", minimum=1) or kube.max_output_bytes
+        output_cap = max(1, min(output_cap, MAX_OUTPUT_BYTES))
+        context_count = _parse_int(context_lines, "context_lines", minimum=0) or 0
+        if context_count > MAX_CONTEXT_LINES:
+            raise ValueError(f"context_lines 不能超过 {MAX_CONTEXT_LINES}")
+        if grep is not None and (
+            not isinstance(grep, str) or not 1 <= len(grep) <= MAX_ARG_LENGTH or "\n" in grep
+        ):
+            raise ValueError("grep 必须是非空的单行字符串")
+        if context_count and grep is None:
+            raise ValueError("context_lines 需与 grep 一起使用")
+        needle = grep.encode("utf-8") if grep is not None else None
     except ValueError as e:
-        return fail("INVALID_ARGUMENT", str(e), record=False)
+        return await fail("INVALID_ARGUMENT", str(e), record=False)
     cluster_name = clusters[cluster]
+    is_logs = args[0] == "logs"
+    kubectl_args = args
+    if is_logs:
+        boundary = args.index("--") if "--" in args else len(args)
+        flags = {arg.split("=", 1)[0] for arg in args[1:boundary] if arg.startswith("--")}
+        if not flags.intersection(_LOG_LIMIT_FLAGS):
+            kubectl_args = [*args[:boundary], "--tail=500", *args[boundary:]]
+            warnings.append("已添加 --tail=500；可用 --tail、--since、--since-time 或 --limit-bytes 指定范围")
+        if "--all-pods" not in flags and any(arg.startswith(("deploy/", "deployment/")) for arg in args[1:]):
+            warnings.append("默认只读取 Deployment 的一个 Pod；传 --all-pods 或指定 Pod 名称")
 
     slot = _limiter(max(1, int(tools.max_concurrent)))
     if not await acquire_before(slot, deadline):
-        return fail("TSH_TIMEOUT", "等待并发槽位超过了时间预算（网关繁忙），稍后重试")
+        return await fail("TSH_TIMEOUT", "等待并发槽位超过了时间预算（网关繁忙），稍后重试")
     try:
         try:
             # Pin one session generation for the whole call: a renewal switching
@@ -185,37 +216,51 @@ async def execute_kube_read(*, cfg: Any, cluster: Any, args: Any) -> dict[str, A
             session = await SESSION.ensure_session(cfg, deadline)
             paths = {"home": session.home_dir, "kubeconfig": session.kubeconfig_path}
             kubeconfig = str(session.kubeconfig_path)
-            context = resolve_context(kubeconfig, proxy=cfg.teleport.proxy, cluster_name=cluster_name)
+            key = (session.generation, cluster_name)
+            for old in list(_context_cache):
+                if old[0] < session.generation:
+                    _context_cache.pop(old)
+            context = _context_cache.get(key)
             if context is None:
-                await tsh_login(LOGIN_ARGS, cfg=cfg, deadline=deadline, not_before=started, **paths)
                 context = resolve_context(kubeconfig, proxy=cfg.teleport.proxy, cluster_name=cluster_name)
                 if context is None:
-                    return fail("NOT_AUTHORIZED", f"Teleport 里看不到集群 {cluster_name}")
+                    await tsh_login(LOGIN_ARGS, cfg=cfg, deadline=deadline, not_before=started, **paths)
+                    context = resolve_context(kubeconfig, proxy=cfg.teleport.proxy, cluster_name=cluster_name)
+                    if context is None:
+                        return await fail("NOT_AUTHORIZED", f"Teleport 里看不到集群 {cluster_name}")
+                _context_cache[key] = context
+
+            def needs_login(result: TshResult) -> bool:
+                retry = _needs_login(result)
+                if retry:
+                    _context_cache.pop(key, None)
+                return retry
             # --context right after the verb: never behind a user `--`, never before
             # the verb (tsh 18.0 parses it as its own flag there).
-            argv = ["kubectl", args[0], "--context", context, *args[1:]]
+            argv = ["kubectl", args[0], "--context", context, *kubectl_args[1:]]
             result = await run_tsh_with_login(
                 argv, cfg=cfg, deadline=deadline, login_args=LOGIN_ARGS,
-                needs_login=_needs_login, max_output_bytes=kube.max_output_bytes, **paths,
+                needs_login=needs_login, max_output_bytes=output_cap, keep_tail=is_logs,
+                stop_on_limit=not is_logs, grep=needle, context_lines=context_count, **paths,
             )
         except TeleportAuthExpired as e:
-            return fail("TELEPORT_EXPIRED", str(e))
+            return await fail("TELEPORT_EXPIRED", str(e))
         except TshTimeout as e:
-            return fail("TSH_TIMEOUT", str(e))
+            return await fail("TSH_TIMEOUT", str(e))
         except TeleportNotAuthorized as e:
-            return fail("NOT_AUTHORIZED", str(e))
+            return await fail("NOT_AUTHORIZED", str(e))
     finally:
         slot.release()
 
     failed = kubectl_failed(result)
     if result.timed_out and not failed and not result.stdout:
         # Nothing ran or nothing came back before the deadline: not a success.
-        return fail("TSH_TIMEOUT", "到时间预算 kubectl 还没有任何输出，稍后重试，或用 --tail、--since、-l 缩小范围")
-    warnings: list[str] = []
+        return await fail("TSH_TIMEOUT", "到时间预算 kubectl 还没有任何输出，稍后重试，或用 --tail、--since、-l 缩小范围")
     if result.truncated:
-        warnings.append(
-            f"输出超过 {kube.max_output_bytes} 字节，只保留开头；用 --tail、--since、--since-time、-l 缩小范围"
-        )
+        if is_logs:
+            warnings.append(f"输出超过 {output_cap} 字节，保留末尾；可缩小时间范围或按 grep 过滤")
+        else:
+            warnings.append(f"输出超过 {output_cap} 字节，已中止命令并保留开头；可用选择器缩小范围")
     if result.timed_out and not failed:
         warnings.append("到时间预算被中止，输出不完整；用 --tail、--since、-l 缩小范围")
     payload: dict[str, Any] = {
@@ -232,7 +277,7 @@ async def execute_kube_read(*, cfg: Any, cluster: Any, args: Any) -> dict[str, A
         "warnings": warnings,
         "elapsed_ms": elapsed(),
     }
-    audit_log(log_path=_audit_path(cfg), database="", sql="",
+    await audit_log(log_path=_audit_path(cfg), deadline=deadline, database="", sql="",
               status=payload["code"] or "OK", elapsed_ms=payload["elapsed_ms"],
               error=payload["error"], tool=TOOL_NAME, cluster=cluster, args=args,
               exit_code=result.exit_code, output_bytes=len(result.stdout.encode("utf-8")),

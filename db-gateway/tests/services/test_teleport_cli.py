@@ -146,3 +146,27 @@ async def test_login_timeout_with_valid_session_is_timeout(cfg, fake_tsh):
     with pytest.raises(TshTimeout):
         await run_tsh_with_login(["aws"], cfg=cfg, deadline=dl(1),
                                  login_args=["apps", "login", "a"], needs_login=lambda r: True)
+
+
+async def test_tsh_login_lock_respects_deadline_and_retires_old_generation(cfg, fake_tsh):
+    from db_gateway import teleport_cli as cli
+    from tsh_helpers import install_session
+
+    a = install_session(cfg, generation=1)
+    args = ["kube", "login", "--all"]
+    old_key = (*args, str(a.home_dir))
+    lock = asyncio.Lock()
+    await lock.acquire()
+    cli._login_locks[old_key] = lock
+    with pytest.raises(cli.TshTimeout, match="并发"):
+        await cli.tsh_login(args, cfg=cfg, deadline=time.monotonic() + 0.02, home=a.home_dir)
+    assert lock.locked() and not fake_tsh.calls
+    lock.release()
+    del lock
+    fake_tsh.push()
+    await cli.tsh_login(args, cfg=cfg, deadline=time.monotonic() + 2, home=a.home_dir)
+    assert old_key in cli._last_login_ok
+    b = install_session(cfg, generation=2)
+    fake_tsh.push()
+    await cli.tsh_login(args, cfg=cfg, deadline=time.monotonic() + 2, home=b.home_dir)
+    assert old_key not in cli._last_login_ok and old_key not in cli._login_locks

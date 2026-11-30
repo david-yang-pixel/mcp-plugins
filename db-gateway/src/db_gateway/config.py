@@ -76,7 +76,8 @@ class DbGatewayConfig(BaseModel):
     api_key: str = ""
     listen_host: str = "127.0.0.1"
     listen_port: int = 18081
-    request_timeout_seconds: int = 35
+    # Total time for a query, including tunnel setup, queueing and retries.
+    request_timeout_seconds: int = Field(default=35, ge=1, le=55)
     # 审计日志目录（文件名固定为 db_gateway_audit.log）；为空时使用
     # <resources.base_dir>/<resources.state_dir>/logs。相对路径相对 config.yaml 所在目录。
     audit_log_dir: str = ""
@@ -132,7 +133,7 @@ class KubeReadConfig(BaseModel):
     clusters: dict[str, str] = Field(
         default_factory=lambda: {"prod": "lg-eks-01", "staging": "dify-plugin-1"}
     )
-    max_output_bytes: int = 1048576
+    max_output_bytes: int = 256 * 1024
     # The kubeconfig lives in each session's gen-<N> directory (teleport_session.py).
 
 

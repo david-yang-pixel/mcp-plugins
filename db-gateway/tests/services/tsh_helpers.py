@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -162,7 +163,11 @@ class FakeTsh:
 
 
 def alive(pid: int) -> bool:
-    """False when the process is gone or a zombie (Linux /proc)."""
+    """False when the process is gone or a zombie."""
+    if sys.platform == "darwin":
+        stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
+                              text=True, check=False).stdout.strip()
+        return bool(stat) and not stat.startswith("Z")
     try:
         stat = Path(f"/proc/{pid}/stat").read_text()
     except OSError:

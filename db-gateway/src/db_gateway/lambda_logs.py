@@ -3,20 +3,24 @@
 Same query as the manual procedure in the "Teleport 查询 SaaS 插件 Lambda 指南"
 (``tsh aws --app aws-support-logs logs filter-log-events --region us-east-1
 --log-group-name /aws/lambda/<function_name> ...``), sent with botocore through a
-long-running ``tsh proxy aws`` (aws_logs.py). Nothing is truncated; a large range
-is fetched over several calls with ``next_token``.
+long-running ``tsh proxy aws`` (aws_logs.py). A large range is fetched over
+several calls with ``next_token``, preserving whole events.
 """
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from db_gateway.core import _audit_path, _db_name, _metadata_kwargs, _prepare_database, _query_limiter
+from db_gateway.core import (
+    _audit_path, _db_name, _json_bytes, _metadata_kwargs, _parse_bool, _prepare_database, _query_limiter,
+)
 from db_gateway.log import get_logger
 from db_gateway.pg_pool import run_metadata_query
 from db_gateway.postgres import TeleportAuthExpired, audit_log
@@ -35,6 +39,10 @@ TOOL_NAME = "plugin_lambda_logs"
 FUNCTION_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MIN_TIMESTAMP_MS = 10**11          # smaller numbers are almost certainly seconds
 CLOUDWATCH_MAX_PAGE = 10000
+_RESPONSE_BYTES = 512 * 1024
+_CURSOR_PREFIX = "db-gateway-v1."
+_BEIJING = ZoneInfo("Asia/Shanghai")
+_REPORT_LINE = re.compile(r"^\s*REPORT\s+RequestId:")
 RESOLVE_QUERY_TIMEOUT_SECONDS = 10
 RESOLVE_TOTAL_TIMEOUT_SECONDS = 15
 PAGING_BUDGET_FRACTION = 0.6       # stop paging after this share of the budget
@@ -83,6 +91,10 @@ def parse_time_ms(value: Any, *, default_timezone: str) -> int:
 
     Strings without a zone are read in ``default_timezone``. Raises ValueError.
     """
+    return _parse_window_time(value, ZoneInfo(default_timezone))[0]
+
+
+def _parse_window_time(value: Any, zone: ZoneInfo) -> tuple[int, bool]:
     if isinstance(value, bool):
         raise ValueError("时间不能是布尔值")
     if isinstance(value, (int, float)):
@@ -97,14 +109,15 @@ def parse_time_ms(value: Any, *, default_timezone: str) -> int:
             dt = datetime.fromisoformat(text)
         except ValueError:
             raise ValueError(f"无法解析时间 {value!r}：用 ISO 8601 或毫秒时间戳") from None
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=ZoneInfo(default_timezone))
-        return (dt - _EPOCH) // timedelta(milliseconds=1)
+        naive = dt.tzinfo is None
+        if naive:
+            dt = dt.replace(tzinfo=zone)
+        return (dt - _EPOCH) // timedelta(milliseconds=1), naive
     else:
         raise ValueError(f"无法解析时间 {value!r}：用 ISO 8601 或毫秒时间戳")
     if ms < MIN_TIMESTAMP_MS:
         raise ValueError(f"时间戳 {value!r} 看起来是秒级时间戳，请改用毫秒")
-    return ms
+    return ms, False
 
 
 def _positive_int(value: Any, name: str) -> int:
@@ -135,6 +148,27 @@ def _event(raw: dict[str, Any]) -> dict[str, Any]:
         "event_id": raw.get("eventId"),
         "message": raw.get("message"),
     }
+
+
+def _encode_cursor(token: str | None, consumed: int, limit: int) -> str:
+    """Resume inside a CloudWatch page without dropping its remaining events."""
+    encoded = base64.urlsafe_b64encode(json.dumps([token, consumed, limit]).encode()).decode()
+    return _CURSOR_PREFIX + encoded
+
+
+def _decode_cursor(token: str | None) -> tuple[str | None, int, int | None]:
+    if token is None or not token.startswith(_CURSOR_PREFIX):
+        return token, 0, None
+    try:
+        raw, consumed, limit = json.loads(base64.b64decode(
+            token[len(_CURSOR_PREFIX):], altchars=b"-_", validate=True,
+        ))
+        if (raw is None or isinstance(raw, str)) and type(consumed) is int and type(limit) is int:
+            if 0 < consumed < limit <= CLOUDWATCH_MAX_PAGE:
+                return raw, consumed, limit
+    except (ValueError, TypeError):
+        pass
+    raise _InvalidArgument("next_token 无效，请使用上一次响应中的值")
 
 
 async def _fetch_page(cfg: Any, params: dict[str, Any], deadline: float) -> tuple[dict | None, str, bool]:
@@ -183,6 +217,9 @@ async def execute_plugin_lambda_logs(
     log_stream_names: Any = None,
     limit: Any = None,
     next_token: Any = None,
+    timezone: Any = None,
+    request_id: Any = None,
+    exclude_report_lines: Any = False,
 ) -> dict[str, Any]:
     started = time.monotonic()
     tools = cfg.teleport_tools
@@ -194,16 +231,16 @@ async def execute_plugin_lambda_logs(
     def elapsed() -> int:
         return int((time.monotonic() - started) * 1000)
 
-    def fail(code: str, error: str, *, record: bool = True, **extra: Any) -> dict[str, Any]:
+    async def fail(code: str, error: str, *, record: bool = True, **extra: Any) -> dict[str, Any]:
         logger.warning("plugin_lambda_logs_failed", code=code, **{
             k: audit.get(k) for k in ("function_name", "start_ms", "end_ms")
         })
         if record:
-            audit_log(log_path=_audit_path(cfg), database="", sql="", status=code,
+            await audit_log(log_path=_audit_path(cfg), deadline=deadline, database="", sql="", status=code,
                       elapsed_ms=elapsed(), error=error, tool=TOOL_NAME, **audit)
         return {"success": False, "code": code, "error": error, "elapsed_ms": elapsed(),
                 **({"function_name": audit["function_name"]} if audit.get("function_name") else {}),
-                **extra}
+                "warnings": warnings, **extra}
 
     # --- arguments -------------------------------------------------------------
     warnings: list[str] = []
@@ -226,6 +263,13 @@ async def execute_plugin_lambda_logs(
                     or not all(part.strip() for part in plugin_id.split("/"))):
                 raise _InvalidArgument(f"plugin_id 应为 publisher/name，例如 langgenius/openai：{plugin_id!r}")
 
+        zone_name = lc.default_timezone if timezone is None else timezone
+        if not isinstance(zone_name, str) or not 1 <= len(zone_name) <= 128:
+            raise _InvalidArgument("timezone 必须是 IANA 时区名，例如 UTC 或 Asia/Shanghai")
+        try:
+            zone = ZoneInfo(zone_name)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise _InvalidArgument("timezone 必须是有效的 IANA 时区名，例如 UTC 或 Asia/Shanghai") from None
         has_since = since_minutes is not None
         has_range = start_time is not None or end_time is not None
         if has_since == has_range:
@@ -238,12 +282,28 @@ async def execute_plugin_lambda_logs(
             if start_time is None or end_time is None:
                 raise _InvalidArgument("start_time 和 end_time 要一起给")
             try:
-                start_ms = parse_time_ms(start_time, default_timezone=lc.default_timezone)
-                end_ms = parse_time_ms(end_time, default_timezone=lc.default_timezone)
+                start_ms, naive_start = _parse_window_time(start_time, zone)
+                end_ms, naive_end = _parse_window_time(end_time, zone)
             except ValueError as e:
                 raise _InvalidArgument(str(e)) from None
             if end_ms <= start_ms:
                 raise _InvalidArgument("end_time 必须晚于 start_time")
+            if naive_start or naive_end:
+                warnings.append(
+                    f"无偏移时间按 {zone_name} 解析。实际查询窗口（结束不含）："
+                    f"UTC {_iso(start_ms)} 至 {_iso(end_ms)}，"
+                    f"北京时间 {_iso(start_ms, _BEIJING)} 至 {_iso(end_ms, _BEIJING)}。"
+                    "请传带 Z 或 +08:00 的 ISO 8601 时间以明确时区。"
+                )
+
+        if request_id in (None, ""):
+            request_id = None
+        elif not isinstance(request_id, str) or len(request_id) > 128 or not request_id.strip():
+            raise _InvalidArgument("request_id 必须是 1–128 字符的字符串")
+        try:
+            exclude_report_lines = _parse_bool(exclude_report_lines, "exclude_report_lines")
+        except ValueError as e:
+            raise _InvalidArgument(str(e)) from None
 
         page_limit = lc.default_limit if limit is None else _positive_int(limit, "limit")
         if page_limit > lc.max_limit:
@@ -270,14 +330,15 @@ async def execute_plugin_lambda_logs(
                 "带 next_token 续页时不要用 since_minutes：把上次返回的 window.start_ms、"
                 "window.end_ms 作为 start_time、end_time，再带上 next_token"
             )
-    except _InvalidArgument as e:
-        return fail("INVALID_ARGUMENT", str(e), record=False)
+        token, skip, replay_limit = _decode_cursor(next_token)
+    except (OverflowError, _InvalidArgument) as e:
+        return await fail("INVALID_ARGUMENT", str(e), record=False)
 
     audit.update(start_ms=start_ms, end_ms=end_ms, filter_pattern=filter_pattern, limit=page_limit)
 
     slot = _limiter(max(1, int(tools.max_concurrent)))
     if not await acquire_before(slot, deadline):
-        return fail("TSH_TIMEOUT", "等待并发槽位超过了时间预算（网关繁忙），稍后重试")
+        return await fail("TSH_TIMEOUT", "等待并发槽位超过了时间预算（网关繁忙），稍后重试")
     try:
         # --- locate the function -------------------------------------------------
         plugin_unique_identifier = None
@@ -285,9 +346,9 @@ async def execute_plugin_lambda_logs(
             audit.update(tenant_id=tenant_id, plugin_id=plugin_id)
             # Same port db_gateway_query uses: the host tunnel, or db-gateway's own
             # plugin tunnel once teleport_db_plugin is set.
-            db_port, prepare_error = await _prepare_database(cfg, "plugin")
+            db_port, prepare_error = await _prepare_database(cfg, "plugin", deadline)
             if prepare_error:
-                return fail(*prepare_error)
+                return await fail(*prepare_error)
             kwargs = _metadata_kwargs(cfg, db_name=_db_name(cfg, "plugin"), db_port=db_port)
             max_queries = max(1, int(getattr(cfg.postgres, "max_concurrent_queries", 3) or 3))
 
@@ -305,20 +366,20 @@ async def execute_plugin_lambda_logs(
                     timeout=max(0.1, min(RESOLVE_TOTAL_TIMEOUT_SECONDS, deadline - time.monotonic())),
                 )
             except TeleportAuthExpired as e:
-                return fail("TELEPORT_EXPIRED", str(e))
+                return await fail("TELEPORT_EXPIRED", str(e))
             except asyncio.TimeoutError:
-                return fail("QUERY_ERROR", "查询插件安装记录超时（含排队等待）")
+                return await fail("QUERY_ERROR", "查询插件安装记录超时（含排队等待）")
             except Exception as e:
-                return fail("QUERY_ERROR", f"查询插件安装记录失败：{e}")
+                return await fail("QUERY_ERROR", f"查询插件安装记录失败：{e}")
             if not rows:
-                return fail("UNKNOWN_FUNCTION", f"该工作空间没有安装 {plugin_id}")
+                return await fail("UNKNOWN_FUNCTION", f"该工作空间没有安装 {plugin_id}")
             plugin_unique_identifier, runtime_type, resolved, function_url = (list(rows[0]) + [None] * 4)[:4]
             if not resolved:
-                return fail("UNKNOWN_FUNCTION",
+                return await fail("UNKNOWN_FUNCTION",
                             f"有安装记录（runtime_type={runtime_type}）但没有运行映射")
             url_re = rf"^https://[^/]+\.lambda-url\.{re.escape(lc.region)}\.on\.aws(/|$)"
             if not re.match(url_re, str(function_url or "")):
-                return fail("UNKNOWN_FUNCTION",
+                return await fail("UNKNOWN_FUNCTION",
                             f"运行后端不是 Lambda {lc.region}（function_url={function_url}）")
             function_name = str(resolved)
             warnings.append(INSTALLATION_WARNING)
@@ -328,13 +389,14 @@ async def execute_plugin_lambda_logs(
         # --- fetch pages ---------------------------------------------------------
         try:
             events: list[dict[str, Any]] = []
-            token = next_token
+            event_bytes = 0
+            continuation = next_token
             pages = 0
             complete = False
             while True:
                 if time.monotonic() >= deadline:
                     if pages == 0:
-                        return fail("TSH_TIMEOUT", "开始查询前时间预算就用完了（排队或登录耗时），稍后重试")
+                        return await fail("TSH_TIMEOUT", "开始查询前时间预算就用完了（排队或登录耗时），稍后重试")
                     warnings.append(f"第 {pages + 1} 页之前时间预算用完，已返回之前取到的事件；用 next_token 继续")
                     break
                 params: dict[str, Any] = {
@@ -346,7 +408,7 @@ async def execute_plugin_lambda_logs(
                     params["filterPattern"] = filter_pattern
                 if log_stream_names:
                     params["logStreamNames"] = list(log_stream_names)
-                params["limit"] = min(page_limit - len(events), CLOUDWATCH_MAX_PAGE)
+                params["limit"] = replay_limit or min(page_limit - len(events), CLOUDWATCH_MAX_PAGE)
                 if token:
                     params["nextToken"] = token
                 data, error, timed_out = await _fetch_page(cfg, params, deadline)
@@ -358,34 +420,53 @@ async def execute_plugin_lambda_logs(
                         reason, code = f"AWS 报错：{error[:300]}", "AWS_ERROR"
                         error = error[:800] or "CloudWatch 返回了无法解析的结果"
                     if pages == 0:
-                        return fail(code, error)
+                        return await fail(code, error)
                     warnings.append(f"第 {pages + 1} 页中断（{reason}），已返回之前取到的事件；用 next_token 继续")
                     break
                 pages += 1
-                events.extend(data.get("events") or [])
-                token = data.get("nextToken") or None
+                raw_events = data.get("events") or []
+                for i in range(skip, len(raw_events)):
+                    event = _event(raw_events[i])
+                    message = str(event["message"] or "")
+                    if request_id and request_id not in message:
+                        continue
+                    if exclude_report_lines and _REPORT_LINE.match(message):
+                        continue
+                    size = _json_bytes(event) + 2
+                    if len(events) >= page_limit or (events and event_bytes + size > _RESPONSE_BYTES):
+                        break
+                    events.append(event)
+                    event_bytes += size
+                else:
+                    i = len(raw_events)
+                if i < len(raw_events):
+                    continuation = _encode_cursor(token, i, params["limit"]) if i else token
+                    warnings.append("达到响应字节预算或 limit，已在事件边界截断；用 next_token 继续")
+                    break
+                token = continuation = data.get("nextToken") or None
+                skip, replay_limit = 0, None
                 if token is None:
                     complete = True
                     break
-                if len(events) >= page_limit:
-                    warnings.append("已达到 limit，用 next_token 继续")
+                if len(events) >= page_limit or event_bytes >= _RESPONSE_BYTES:
+                    warnings.append("已达到 limit 或响应字节预算，用 next_token 继续")
                     break
                 if time.monotonic() - started >= budget * PAGING_BUDGET_FRACTION:
                     warnings.append("时间预算用完，用 next_token 继续")
                     break
         except TshDaemonTimeout as e:
-            return fail("TSH_TIMEOUT", f"AWS 代理没有在时间预算内就绪，稍后重试：{str(e)[:400]}")
+            return await fail("TSH_TIMEOUT", f"AWS 代理没有在时间预算内就绪，稍后重试：{str(e)[:400]}")
         except TshDaemonError as e:
             classified = await classify_failure(cfg, str(e)[:600])
             if isinstance(classified, TeleportAuthExpired):
-                return fail("TELEPORT_EXPIRED", str(classified))
-            return fail("NOT_AUTHORIZED", f"{classified}；需要 Teleport 角色 support-lambda-logs")
+                return await fail("TELEPORT_EXPIRED", str(classified))
+            return await fail("NOT_AUTHORIZED", f"{classified}；需要 Teleport 角色 support-lambda-logs")
         except TeleportAuthExpired as e:
-            return fail("TELEPORT_EXPIRED", str(e))
+            return await fail("TELEPORT_EXPIRED", str(e))
         except TshTimeout as e:
-            return fail("TSH_TIMEOUT", str(e))
+            return await fail("TSH_TIMEOUT", str(e))
         except TeleportNotAuthorized as e:
-            return fail("NOT_AUTHORIZED", f"{e}；需要 Teleport 角色 support-lambda-logs")
+            return await fail("NOT_AUTHORIZED", f"{e}；需要 Teleport 角色 support-lambda-logs")
     finally:
         slot.release()
 
@@ -396,7 +477,8 @@ async def execute_plugin_lambda_logs(
             f"续页：start_time={start_ms}、end_time={end_ms}（即 window.start_ms / window.end_ms），"
             "其他参数不变，再带上 next_token"
         )
-    tz = ZoneInfo(lc.default_timezone)
+    if event_bytes > _RESPONSE_BYTES:
+        warnings.append("单条事件超过 512 KiB，已完整返回该事件")
     payload: dict[str, Any] = {
         "success": True,
         "code": "",
@@ -409,20 +491,21 @@ async def execute_plugin_lambda_logs(
             "end_ms": end_ms,
             "start_utc": _iso(start_ms),
             "end_utc": _iso(end_ms),
-            "start_local": _iso(start_ms, tz),
-            "end_local": _iso(end_ms, tz),
-            "timezone": lc.default_timezone,
+            "start_local": _iso(start_ms, zone),
+            "end_local": _iso(end_ms, zone),
+            "timezone": zone_name,
         },
-        "events": [_event(e) for e in events],
+        "events": events,
         "event_count": len(events),
-        "next_token": None if complete else token,
+        "next_token": None if complete else continuation,
+        "pages_scanned": pages,
         "complete": complete,
         "warnings": warnings,
     }
     if plugin_unique_identifier is not None:
         payload["plugin_unique_identifier"] = plugin_unique_identifier
     payload["elapsed_ms"] = elapsed()
-    audit_log(log_path=_audit_path(cfg), database="", sql="", status="OK",
+    await audit_log(log_path=_audit_path(cfg), deadline=deadline, database="", sql="", status="OK",
               row_count=len(events), elapsed_ms=payload["elapsed_ms"], tool=TOOL_NAME,
               complete=complete, **audit)
     logger.info("plugin_lambda_logs", function_name=function_name, events=len(events),

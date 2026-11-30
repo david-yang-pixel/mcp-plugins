@@ -27,7 +27,7 @@ from botocore.exceptions import (
 )
 
 from db_gateway.log import get_logger
-from db_gateway.teleport_cli import tsh_login
+from db_gateway.teleport_cli import TshTimeout, tsh_login
 from db_gateway.tsh_daemons import TshDaemon
 
 logger = get_logger(module="aws_logs")
@@ -35,8 +35,8 @@ logger = get_logger(module="aws_logs")
 _ENV_KEYS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_CA_BUNDLE", "HTTPS_PROXY")
 _EXPORT_RE = re.compile(r"^\s*export\s+(" + "|".join(_ENV_KEYS) + r")=(.*)$")
 
-CONNECT_TIMEOUT_SECONDS = 10
-READ_TIMEOUT_SECONDS = 30
+CONNECT_TIMEOUT_SECONDS = 3
+READ_TIMEOUT_SECONDS = 8
 
 # Private copies of each proxy's local CA, outside every TELEPORT_HOME. The proxy
 # writes `<app>-localca.pem` into the key ring once, at start, and the client
@@ -104,48 +104,63 @@ AWS_PROXY = TshDaemon(
     rotate_on_renew=True,
 )
 
-_session: Any = None
 _client: Any = None
 _client_key: tuple[str, ...] | None = None
+_client_lock = asyncio.Lock()
+_proxy_revision = 0
 
 
 def _reset_state() -> None:
-    global _session, _client, _client_key
-    _session = _client = _client_key = None
+    global _client, _client_key, _client_lock, _proxy_revision
+    _client = _client_key = None
+    _client_lock = asyncio.Lock()
+    _proxy_revision = 0
 
 
 def reset_proxy() -> None:
     """Restart the proxy and rebuild the client on next use (the proxy misbehaved)."""
-    global _client, _client_key
+    global _client, _client_key, _proxy_revision
+    _proxy_revision += 1
     AWS_PROXY.mark_stale()
     _client = _client_key = None
 
 
 async def get_logs_client(cfg: Any, deadline: float) -> Any:
     """A botocore CloudWatch Logs client wired to the running proxy (started if needed)."""
-    global _session, _client, _client_key
-    env = await AWS_PROXY.ensure(cfg, deadline)
-    region = cfg.teleport_tools.lambda_logs.region
-    key = (env["HTTPS_PROXY"], env["AWS_ACCESS_KEY_ID"], env["AWS_CA_BUNDLE"], region)
-    if _client is None or _client_key != key:
-        if _session is None:
-            _session = botocore.session.get_session()
-        _client = await asyncio.to_thread(
-            _session.create_client,
-            "logs",
-            region_name=region,
-            aws_access_key_id=env["AWS_ACCESS_KEY_ID"],
-            aws_secret_access_key=env["AWS_SECRET_ACCESS_KEY"],
-            verify=env["AWS_CA_BUNDLE"],
-            config=Config(
-                proxies={"https": env["HTTPS_PROXY"]},
-                connect_timeout=CONNECT_TIMEOUT_SECONDS,
-                read_timeout=READ_TIMEOUT_SECONDS,
-                retries={"max_attempts": 3, "mode": "standard"},
-            ),
-        )
-        _client_key = key
-    return _client
+    global _client, _client_key
+    try:
+        async with asyncio.timeout(deadline - time.monotonic()), _client_lock:
+            while True:
+                revision = _proxy_revision
+                env = await AWS_PROXY.ensure(cfg, deadline)
+                region = cfg.teleport_tools.lambda_logs.region
+                key = (env["HTTPS_PROXY"], env["AWS_ACCESS_KEY_ID"], env["AWS_CA_BUNDLE"], region)
+                if _client is not None and _client_key == key:
+                    return _client
+                client = await asyncio.to_thread(_new_logs_client, env, region)
+                if revision == _proxy_revision:
+                    _client, _client_key = client, key
+                    return client
+                await asyncio.to_thread(client.close)
+    except TimeoutError as e:
+        raise TshTimeout("初始化 AWS 日志客户端超过时间预算") from e
+
+
+def _new_logs_client(env: dict[str, str], region: str) -> Any:
+    return botocore.session.get_session().create_client(
+        "logs",
+        region_name=region,
+        aws_access_key_id=env["AWS_ACCESS_KEY_ID"],
+        aws_secret_access_key=env["AWS_SECRET_ACCESS_KEY"],
+        verify=env["AWS_CA_BUNDLE"],
+        config=Config(
+            proxies={"https": env["HTTPS_PROXY"]},
+            connect_timeout=CONNECT_TIMEOUT_SECONDS,
+            read_timeout=READ_TIMEOUT_SECONDS,
+            # One total attempt: botocore's max_attempts counts retries only.
+            retries={"total_max_attempts": 1, "mode": "standard"},
+        ),
+    )
 
 
 def classify_page_error(exc: BaseException) -> tuple[str, str]:

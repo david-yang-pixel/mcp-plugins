@@ -4,8 +4,10 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 import time
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -21,12 +23,13 @@ from db_gateway.postgres import (
     PsqlSafetyError,
     TeleportAuthExpired,
     audit_log,
+    rows_to_csv,
     run_psql,
     sql_has_top_level_order_by,
     validate_read_only_sql,
 )
 from db_gateway.sql_text import SqlLexError, referenced_tables, tokenize
-from db_gateway.teleport_cli import classify_failure
+from db_gateway.teleport_cli import TshTimeout, classify_failure
 from db_gateway.tsh_daemons import (
     TshDaemonError,
     TshDaemonTimeout,
@@ -74,7 +77,9 @@ def _database_disabled(cfg: Any, database_key: str) -> str | None:
 _TUNNEL_LABELS = {"knowledgefs": "KnowledgeFS"}
 
 
-async def _prepare_database(cfg: Any, database_key: str) -> tuple[int | None, tuple[str, str] | None]:
+async def _prepare_database(
+    cfg: Any, database_key: str, deadline: float | None = None,
+) -> tuple[int | None, tuple[str, str] | None]:
     """The local port to query ``database_key`` on: ``(port, None)`` or ``(None, (code, error))``.
 
     With a ``teleport_db`` configured (always for knowledgefs) db-gateway runs the
@@ -86,17 +91,21 @@ async def _prepare_database(cfg: Any, database_key: str) -> tuple[int | None, tu
     label = _TUNNEL_LABELS.get(database_key, database_key)
     daemon = tunnel_daemon(database_key)
     starts = daemon.starts
+    prepare_deadline = time.monotonic() + TUNNEL_PREPARE_TIMEOUT_SECONDS
+    if deadline is not None:
+        prepare_deadline = min(deadline, prepare_deadline)
     try:
-        port = await ensure_tunnel(cfg, database_key, time.monotonic() + TUNNEL_PREPARE_TIMEOUT_SECONDS)
-        if starts and daemon.starts != starts:
-            # Restarted on this request (it exited or was marked stale): every pooled
-            # connection went through the old process, so drop them instead of failing
-            # on them one by one.
-            await pg_pool.MANAGER.drain_port(port, f"{database_key} tunnel restarted")
+        async with asyncio.timeout(prepare_deadline - time.monotonic()):
+            port = await ensure_tunnel(cfg, database_key, prepare_deadline)
+            if starts and daemon.starts != starts:
+                # Every pooled connection went through the previous process.
+                await pg_pool.MANAGER.drain_port(port, f"{database_key} tunnel restarted")
         return port, None
     except TeleportAuthExpired as e:
         return None, ("TELEPORT_EXPIRED", str(e))
-    except TshDaemonTimeout as e:
+    except TimeoutError:
+        return None, ("QUERY_TIMEOUT", f"{label} 隧道准备超过请求时间预算")
+    except (TshDaemonTimeout, TshTimeout) as e:
         return None, ("QUERY_ERROR", f"{label} 隧道启动超时，稍后重试：{str(e)[:400]}")
     except TshDaemonError as e:
         classified = await classify_failure(cfg, str(e)[:600])
@@ -108,6 +117,10 @@ async def _prepare_database(cfg: Any, database_key: str) -> tuple[int | None, tu
 
 _VALID_FORMATS = ("csv", "json")
 _DEFAULT_COUNT_TIMEOUT_SECONDS = 5.0
+_DEFAULT_REQUEST_TIMEOUT_SECONDS = 35
+_DEFAULT_RESPONSE_BYTES = 512 * 1024
+_DEFAULT_CELL_CHARS = 4096
+_MAX_RESPONSE_BYTES = 1024 * 1024
 
 _QUERY_STATE_LOCK = asyncio.Lock()
 _QUERY_LIMITERS: dict[tuple[str, int, int], asyncio.Semaphore] = {}
@@ -127,6 +140,9 @@ _INDEX_CACHE_FAILED_AT: dict[tuple[Any, ...], float] = {}
 _INDEX_CACHE_LOCKS: dict[tuple[Any, ...], asyncio.Lock] = {}
 
 _SCHEMA_STATEMENT_TIMEOUT_SECONDS = 15.0
+_SCHEMA_CACHE_TTL_SECONDS = 600
+_SCHEMA_CACHE_MAX_ENTRIES = 512
+_SCHEMA_CACHE: OrderedDict[tuple[Any, ...], tuple[float, list[list[Any]], list[list[Any]]]] = OrderedDict()
 
 @dataclass
 class GatewayQueryResult:
@@ -135,6 +151,7 @@ class GatewayQueryResult:
     row_count: int = 0
     elapsed_ms: int = 0
     truncated: bool = False
+    truncated_by_bytes: bool = False
     code: str = ""
     error: str | None = None
     format: str = "csv"
@@ -161,6 +178,7 @@ class GatewayQueryResult:
             "has_more": self.has_more,
             "next_offset": self.next_offset,
             "truncated": self.truncated,
+            "truncated_by_bytes": self.truncated_by_bytes,
             "columns": self.columns,
             "elapsed_ms": self.elapsed_ms,
             "timing_ms": self.timing_ms,
@@ -195,6 +213,13 @@ def _cfg_number(obj: Any, name: str, default: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
     return value
+
+
+def _request_budget(cfg: Any) -> float:
+    configured = _cfg_number(
+        getattr(cfg, "db_gateway", None), "request_timeout_seconds", _DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    )
+    return max(0.001, min(configured, 55))
 
 
 def _parse_int(value: Any, name: str, *, minimum: int) -> int | None:
@@ -242,16 +267,72 @@ def _csv_to_table(csv_text: str) -> tuple[list[str], list[list[str | None]]]:
     return parsed[0], [list(row) for row in parsed[1:]]
 
 
-def _schedule_query_cleanup(
-    singleflight_key: tuple[Any, ...],
-    task: asyncio.Task[PsqlResult],
-) -> None:
-    async def cleanup() -> None:
-        async with _QUERY_STATE_LOCK:
-            if _INFLIGHT_QUERIES.get(singleflight_key) is task:
-                _INFLIGHT_QUERIES.pop(singleflight_key, None)
+_BYTE_LIMIT_WARNING = "响应达到字节预算，已在行边界截断；用 next_offset 续页"
+_WIDE_ROW_WARNING = "本页首行超过字节预算，请减少查询列、降低 max_cell_chars 或提高 max_response_bytes"
 
-    asyncio.create_task(cleanup())
+
+def _json_bytes(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+
+def _apply_page_budget(
+    page: GatewayQueryResult,
+    data: list[list[str | None]],
+    *,
+    max_cell_chars: int,
+    byte_budget: int,
+    paging_warning: str,
+) -> bool:
+    """Fit complete rows using their byte cost in the serialized tool payload."""
+    is_json = page.format == "json"
+    if not is_json and page.columns:
+        page.csv = rows_to_csv(page.columns, [])
+    cell_warning = f"部分返回单元格已截断至 max_cell_chars={max_cell_chars} 字符"
+    # Reserve space for pagination metadata and warnings before adding any rows.
+    worst_case = replace(
+        page, row_count=len(data), truncated=True, truncated_by_bytes=True, has_more=True,
+        next_offset=page.offset + len(data),
+        warnings=[*page.warnings, paging_warning, cell_warning, _BYTE_LIMIT_WARNING, _WIDE_ROW_WARNING],
+    )
+    remaining = byte_budget - _json_bytes(worst_case.to_json())
+    rows: list[list[str | None]] = []
+    csv_parts: list[str] = [page.csv]
+    cells_truncated = False
+    returned = 0
+    for row in data:
+        clipped = [v[:max_cell_chars] if v is not None else None for v in row]
+        if is_json:
+            cost = _json_bytes(clipped) + (2 if returned else 0)  # ', ' between rows
+        else:
+            csv_row = rows_to_csv(clipped, [])
+            cost = _json_bytes(csv_row) - 2  # exclude the outer JSON string quotes
+        if cost > remaining:
+            page.truncated = page.truncated_by_bytes = page.has_more = True
+            page.warnings.append(_WIDE_ROW_WARNING if not returned else _BYTE_LIMIT_WARNING)
+            break
+        remaining -= cost
+        cells_truncated |= clipped != row
+        returned += 1
+        if is_json:
+            rows.append(clipped)
+        else:
+            csv_parts.append(csv_row)
+    page.row_count = returned
+    page.next_offset = page.offset + returned if page.has_more else None
+    page.rows = rows if is_json else None
+    page.csv = "" if is_json else "".join(csv_parts)
+    if cells_truncated:
+        page.warnings.append(cell_warning)
+    if page.has_more and paging_warning:
+        page.warnings.append(paging_warning)
+    return _json_bytes(page.to_json()) <= byte_budget
+
+
+def _forget_query(key: tuple[Any, ...], task: asyncio.Task[PsqlResult]) -> None:
+    if not task.cancelled():
+        task.exception()
+    if _INFLIGHT_QUERIES.get(key) is task:
+        _INFLIGHT_QUERIES.pop(key)
 
 
 async def execute_gateway_query(
@@ -264,6 +345,8 @@ async def execute_gateway_query(
     output_format: Any = "csv",
     explain: Any = False,
     count_total: Any = False,
+    max_cell_chars: Any = None,
+    max_response_bytes: Any = None,
 ) -> GatewayQueryResult:
     """Validate and execute one read-only query page through local DB proxy.
 
@@ -276,6 +359,8 @@ async def execute_gateway_query(
     the plan lines as rows of the ``QUERY PLAN`` column.
     """
     started = time.perf_counter()
+    request_budget = _request_budget(cfg)
+    deadline = time.monotonic() + request_budget
     sql = (sql or "").strip()
     warnings: list[str] = []
 
@@ -319,6 +404,9 @@ async def execute_gateway_query(
     try:
         page_offset = _parse_int(offset, "offset", minimum=0) or 0
         page_limit = _parse_int(limit, "limit", minimum=1)
+        cell_chars = _parse_int(max_cell_chars, "max_cell_chars", minimum=1) or _DEFAULT_CELL_CHARS
+        byte_budget = _parse_int(max_response_bytes, "max_response_bytes", minimum=4096)
+        byte_budget = min(byte_budget or _DEFAULT_RESPONSE_BYTES, _MAX_RESPONSE_BYTES)
     except ValueError as e:
         return fail("INVALID_ARGUMENT", str(e))
     if page_limit is None:
@@ -346,22 +434,22 @@ async def execute_gateway_query(
     try:
         body = validate_read_only_sql(sql)
     except PsqlSafetyError as e:
-        audit_log(
+        await audit_log(
             log_path=audit_file,
             database=database,
             sql=sql,
-            status="REJECTED_SQL_SAFETY",
+            deadline=deadline, status="REJECTED_SQL_SAFETY",
             error=str(e),
             **audit_extra,
         )
         return fail("SQL_SAFETY_ERROR", f"SQL safety check failed: {e}")
 
     db_name = getattr(cfg.postgres, _DB_KEY_TO_ATTR[database])
-    db_port, prepare_error = await _prepare_database(cfg, database)
+    db_port, prepare_error = await _prepare_database(cfg, database, deadline)
     if prepare_error:
         code, text = prepare_error
         timing = elapsed_timing()
-        audit_log(log_path=audit_file, database=database, sql=sql, status=code, error=text,
+        await audit_log(log_path=audit_file, deadline=deadline, database=database, sql=sql, status=code, error=text,
                   timing_ms=timing, **audit_extra)
         return fail(code, text, timing_ms=timing)
 
@@ -379,7 +467,7 @@ async def execute_gateway_query(
             limit=page_limit,
             describe=(fmt == "json" and not explain_plan),
             explain=explain_plan,
-            count_timeout=count_budget,
+            count_timeout=count_budget, format=fmt, deadline=deadline,
         )
     except PsqlSafetyError as e:
         error_status, error_code, error_text = "REJECTED_SQL_SAFETY", "SQL_SAFETY_ERROR", f"SQL safety check failed: {e}"
@@ -390,18 +478,20 @@ async def execute_gateway_query(
         error_status, error_code = "TIMEOUT", "QUERY_TIMEOUT"
         budget = f"（另加 {count_budget:g}s 计数预算）" if count_budget > 0 else " "
         error_text = f"查询超时：超过 {timeout}s{budget}仍未完成，已终止"
+        if time.monotonic() >= deadline:
+            error_text = f"查询超过 {request_budget:g}s 请求总预算（含隧道准备、排队和执行）"
         error_text += await _timeout_index_hint(
-            cfg=cfg, database_key=database, db_name=db_name, db_port=db_port, body=body,
+            cfg=cfg, database_key=database, db_name=db_name, db_port=db_port, body=body, deadline=deadline,
         )
     except Exception as e:
         error_status, error_code, error_text = "ERROR", "QUERY_ERROR", str(e)
     if error_code:
         timing = elapsed_timing()
-        audit_log(
+        await audit_log(
             log_path=audit_file,
             database=database,
             sql=sql,
-            status=error_status,
+            deadline=deadline, status=error_status,
             error=error_text,
             timing_ms=timing,
             **audit_extra,
@@ -409,11 +499,15 @@ async def execute_gateway_query(
         return fail(error_code, error_text, timing_ms=timing)
 
     has_more = bool(result.has_more if result.has_more is not None else result.truncated)
-    if (page_offset > 0 or has_more) and not explain_plan and not sql_has_top_level_order_by(body):
-        warnings.append(
+    paging_warning = ""
+    if not explain_plan and not sql_has_top_level_order_by(body):
+        paging_warning = (
             "原查询没有顶层 ORDER BY：分页（offset/next_offset）结果顺序不保证稳定，"
             "请加 ORDER BY（建议包含唯一键）"
         )
+        if page_offset > 0:
+            warnings.append(paging_warning)
+            paging_warning = ""
     if (
         page_offset > 0
         and result.offset_skipped is not None
@@ -429,63 +523,39 @@ async def execute_gateway_query(
     elif total_rows is None and result.total_rows_note:
         warnings.append(f"total_rows 为 null：{result.total_rows_note}")
 
-    if fmt == "json":
-        if result.rows is not None:
-            columns, rows = list(result.columns), result.rows
-        else:
-            columns, rows = _csv_to_table(result.csv)
-        csv_text = ""
+    if result.rows is None:
+        columns, data_rows = _csv_to_table(result.csv)
+        columns = result.columns or columns
     else:
-        columns = list(result.columns) if result.columns else _csv_to_table(result.csv)[0]
-        rows = None
-        csv_text = result.csv
+        columns, data_rows = result.columns, result.rows
 
     timing = dict(result.timing_ms)
     timing.update(elapsed_timing())
-    next_offset = page_offset + result.row_count if has_more else None
+    page = GatewayQueryResult(
+        success=True, elapsed_ms=result.elapsed_ms, truncated=has_more, format=fmt,
+        columns=columns, column_types=result.column_types if fmt == "json" else None,
+        total_rows=total_rows, has_more=has_more, offset=page_offset, limit=page_limit,
+        warnings=warnings, timing_ms=timing,
+    )
+    if not _apply_page_budget(page, data_rows, max_cell_chars=cell_chars,
+                              byte_budget=byte_budget, paging_warning=paging_warning):
+        code = "RESPONSE_TOO_LARGE"
+        error = "列名或响应元数据超过字节预算，请减少查询列或提高 max_response_bytes"
+        await audit_log(log_path=audit_file, deadline=deadline, database=database, sql=sql,
+                        status=code, error=error, **audit_extra)
+        return fail(code, error)
 
-    audit_log(
-        log_path=audit_file,
-        database=database,
-        sql=sql,
-        status="OK",
-        row_count=result.row_count,
-        elapsed_ms=result.elapsed_ms,
-        total_rows=total_rows,
-        has_more=has_more,
-        timing_ms=timing,
-        **audit_extra,
+    await audit_log(
+        log_path=audit_file, deadline=deadline, database=database, sql=sql,
+        status="OK", row_count=page.row_count, elapsed_ms=result.elapsed_ms,
+        total_rows=total_rows, has_more=page.has_more, timing_ms=timing, **audit_extra,
     )
     logger.info(
-        "db_gateway_query",
-        database=database,
-        explain=explain_plan,
-        row_count=result.row_count,
-        total_rows=total_rows,
-        offset=page_offset,
-        limit=page_limit,
-        format=fmt,
-        has_more=has_more,
-        timing_ms=timing,
+        "db_gateway_query", database=database, explain=explain_plan, row_count=page.row_count,
+        total_rows=total_rows, offset=page_offset, limit=page_limit, format=fmt,
+        has_more=page.has_more, timing_ms=timing,
     )
-    return GatewayQueryResult(
-        success=True,
-        csv=csv_text,
-        row_count=result.row_count,
-        elapsed_ms=result.elapsed_ms,
-        truncated=has_more,
-        format=fmt,
-        columns=columns,
-        rows=rows,
-        column_types=result.column_types if fmt == "json" else None,
-        total_rows=total_rows,
-        has_more=has_more,
-        next_offset=next_offset,
-        offset=page_offset,
-        limit=page_limit,
-        warnings=warnings,
-        timing_ms=timing,
-    )
+    return page
 
 
 async def _run_psql_controlled(
@@ -500,6 +570,8 @@ async def _run_psql_controlled(
     describe: bool = False,
     explain: bool = False,
     count_timeout: float = 0.0,
+    format: str = "csv",
+    deadline: float | None = None,
 ) -> PsqlResult:
     max_concurrent = max(1, int(getattr(cfg.postgres, "max_concurrent_queries", 3) or 3))
     singleflight_enabled = bool(getattr(cfg.postgres, "singleflight_enabled", True))
@@ -516,6 +588,8 @@ async def _run_psql_controlled(
         "describe": describe,
         "explain": explain,
         "max_concurrent": max_concurrent,
+        "format": format,
+        "deadline": deadline,
     }
     singleflight_key = (
         database_key,
@@ -530,30 +604,21 @@ async def _run_psql_controlled(
         count_timeout,
         describe,
         explain,
+        format,
     )
     if not singleflight_enabled:
         return await _run_psql_with_limiter(**run_kwargs)
 
-    owner = False
     async with _QUERY_STATE_LOCK:
         task = _INFLIGHT_QUERIES.get(singleflight_key)
         if task is None:
             task = asyncio.create_task(_run_psql_with_limiter(**run_kwargs))
             _INFLIGHT_QUERIES[singleflight_key] = task
-            owner = True
+            task.add_done_callback(lambda finished: _forget_query(singleflight_key, finished))
 
-    try:
+    remaining = None if deadline is None else deadline - time.monotonic()
+    async with asyncio.timeout(remaining):
         return await asyncio.shield(task)
-    finally:
-        if owner:
-            if task.done():
-                async with _QUERY_STATE_LOCK:
-                    if _INFLIGHT_QUERIES.get(singleflight_key) is task:
-                        _INFLIGHT_QUERIES.pop(singleflight_key, None)
-            else:
-                task.add_done_callback(
-                    lambda finished: _schedule_query_cleanup(singleflight_key, finished)
-                )
 
 
 async def _run_psql_with_limiter(
@@ -569,22 +634,20 @@ async def _run_psql_with_limiter(
     count_timeout: float = 0,
     describe: bool = False,
     explain: bool = False,
+    format: str = "csv",
+    deadline: float | None = None,
 ) -> PsqlResult:
-    limiter = await _query_limiter(database_key, db_port, max_concurrent)
     wait_started = time.perf_counter()
-    async with limiter:
-        queue_wait_ms = round((time.perf_counter() - wait_started) * 1000, 1)
-        result = await _run_psql_with_retries(
-            cfg=cfg,
-            db_name=db_name,
-            db_port=db_port,
-            sql=sql,
-            offset=offset,
-            limit=limit,
-            count_timeout=count_timeout,
-            describe=describe,
-            explain=explain,
-        )
+    remaining = None if deadline is None else deadline - time.monotonic()
+    async with asyncio.timeout(remaining):
+        limiter = await _query_limiter(database_key, db_port, max_concurrent)
+        async with limiter:
+            queue_wait_ms = round((time.perf_counter() - wait_started) * 1000, 1)
+            result = await _run_psql_with_retries(
+                cfg=cfg, db_name=db_name, db_port=db_port, sql=sql, offset=offset, limit=limit,
+                count_timeout=count_timeout, describe=describe, explain=explain,
+                database_key=database_key, format=format, deadline=deadline,
+            )
     if isinstance(result.timing_ms, dict):
         result.timing_ms["queue_wait_ms"] = queue_wait_ms
     return result
@@ -611,6 +674,9 @@ async def _run_psql_with_retries(
     count_timeout: float = 0,
     describe: bool = False,
     explain: bool = False,
+    database_key: str | None = None,
+    format: str = "csv",
+    deadline: float | None = None,
 ) -> PsqlResult:
     use_pool = getattr(cfg.postgres, "driver", "psql") == "pool"
     attempts = max(0, int(getattr(cfg.postgres, "teleport_retry_attempts", 1) or 0)) + 1
@@ -631,11 +697,14 @@ async def _run_psql_with_retries(
         "limit": limit,
         "count_timeout": count_timeout,
         "describe": describe,
+        "format": format,
+        "defer_csv": format == "csv",
     }
     if explain:
         query_kwargs["explain"] = True
     if use_pool:
         query_kwargs["settings"] = pool_settings_from_config(cfg)
+        query_kwargs["deadline"] = deadline
     for attempt in range(attempts):
         attempt_started = time.perf_counter()
         try:
@@ -655,6 +724,16 @@ async def _run_psql_with_retries(
             # The pool already retried this statement on a fresh connection.
             if attempt >= attempts - 1 or getattr(e, "retryable", True) is False:
                 raise
+            if database_key is not None and tunnel_spec(cfg, database_key) is not None:
+                port, error = await _prepare_database(cfg, database_key, deadline)
+                if error is not None:
+                    code, detail = error
+                    if code == "QUERY_TIMEOUT":
+                        raise TimeoutError(detail) from e
+                    if code == "TELEPORT_EXPIRED":
+                        raise TeleportAuthExpired(detail) from e
+                    raise RuntimeError(detail) from e
+                query_kwargs["port"] = port
             if retry_delay:
                 await asyncio.sleep(retry_delay)
     assert last_error is not None
@@ -739,6 +818,7 @@ def _format_index_hint(tables: list[tuple[str, list[str]]]) -> str:
 
 async def _timeout_index_hint(
     *, cfg: Any, database_key: str, db_name: str, db_port: int, body: str,
+    deadline: float | None = None,
 ) -> str:
     """Index list of the tables a timed-out query reads, or "" on any failure.
 
@@ -754,10 +834,17 @@ async def _timeout_index_hint(
         return ""
     if not refs:
         return ""
+    budget = _INDEX_HINT_TOTAL_BUDGET_SECONDS
+    if deadline is not None:
+        budget = min(budget, deadline - time.monotonic())
+        if deadline - time.monotonic() < 2:
+            key = _index_cache_key(cfg, database_key=database_key, db_name=db_name, db_port=db_port)
+            cached = _INDEX_CACHE.get(key)
+            return _format_index_hint(schema_info.indexes_for_tables(refs, cached[1])) if cached else ""
     try:
         rows = await asyncio.wait_for(
             _cached_indexes(cfg, database_key=database_key, db_name=db_name, db_port=db_port),
-            timeout=_INDEX_HINT_TOTAL_BUDGET_SECONDS,
+            timeout=budget,
         )
     except asyncio.TimeoutError:
         # The budget ran out: wait_for cancelled the lookup with CancelledError,
@@ -791,22 +878,24 @@ async def execute_schema_lookup(
     *,
     cfg: Any,
     database: str,
-    tables: Any,
+    tables: Any = None,
+    table_pattern: Any = None,
 ) -> dict[str, Any]:
     """Columns (information_schema.columns) and indexes (pg_indexes) per table.
 
     Read-only catalog queries with the table names as bind parameters.
     """
     started = time.perf_counter()
+    deadline = time.monotonic() + _request_budget(cfg)
 
     def elapsed() -> int:
         return int((time.perf_counter() - started) * 1000)
 
-    def fail(code: str, error: str, *, audit: bool = True) -> dict[str, Any]:
+    async def fail(code: str, error: str, *, audit: bool = True) -> dict[str, Any]:
         logger.warning("db_gateway_schema_failed", database=database, code=code)
         if audit and database in _DB_KEY_TO_ATTR:
-            audit_log(
-                log_path=_audit_path(cfg), database=database, sql="", status=code,
+            await audit_log(
+                log_path=_audit_path(cfg), deadline=deadline, database=database, sql="", status=code,
                 error=error, tool="db_gateway_schema", tables=requested,
             )
         return {
@@ -819,73 +908,112 @@ async def execute_schema_lookup(
 
     requested: list[str] = []
     if database not in _DB_KEY_TO_ATTR:
-        return fail(
+        return await fail(
             "UNKNOWN_DATABASE",
             f"unknown database key: {database}. Must be one of {list(_DB_KEY_TO_ATTR)}",
             audit=False,
         )
     disabled = _database_disabled(cfg, database)
     if disabled:
-        return fail("UNKNOWN_DATABASE", disabled, audit=False)
-    try:
-        refs = schema_info.parse_table_refs(tables)
-    except ValueError as e:
-        return fail("INVALID_ARGUMENT", str(e), audit=False)
+        return await fail("UNKNOWN_DATABASE", disabled, audit=False)
+    pattern_mode = table_pattern is not None
+    if pattern_mode:
+        if tables is not None or not isinstance(table_pattern, str) or not 1 <= len(table_pattern) <= 256:
+            return await fail("INVALID_ARGUMENT", "请只提供 tables 或 table_pattern；table_pattern 需为 1–256 字符",
+                              audit=False)
+        refs = []
+    else:
+        try:
+            refs = schema_info.parse_table_refs(tables)
+        except ValueError as e:
+            return await fail("INVALID_ARGUMENT", str(e), audit=False)
     requested = [f"{r.schema}.{r.table}" if r.schema else r.table for r in refs]
+    db_name = _db_name(cfg, database)
+    spec = tunnel_spec(cfg, database)
+    configured_port = spec.port if spec else int(getattr(cfg.postgres, _DB_KEY_TO_PORT_ATTR[database], cfg.postgres.port))
+    cache_key = (database, cfg.postgres.host, configured_port, cfg.postgres.user, db_name)
     names = schema_info.lookup_names(refs)
-    db_name = getattr(cfg.postgres, _DB_KEY_TO_ATTR[database])
-    db_port, prepare_error = await _prepare_database(cfg, database)
-    if prepare_error:
-        return fail(*prepare_error)
+    fresh_names: list[str] = []
+    column_rows: list[list[Any]] = []
+    index_rows: list[list[Any]] = []
+    now = time.monotonic()
+    for name in names:
+        key = (*cache_key, name)
+        cached = _SCHEMA_CACHE.get(key)
+        if cached is None or cached[0] <= now:
+            fresh_names.append(name)
+        else:
+            _SCHEMA_CACHE.move_to_end(key)
+            column_rows.extend(cached[1])
+            index_rows.extend(cached[2])
+
     timeout = min(
         float(_cfg_number(cfg.postgres, "query_timeout_seconds", _SCHEMA_STATEMENT_TIMEOUT_SECONDS)),
         _SCHEMA_STATEMENT_TIMEOUT_SECONDS,
     )
-    kwargs = _metadata_kwargs(cfg, db_name=db_name, db_port=db_port)
-    max_concurrent = max(1, int(getattr(cfg.postgres, "max_concurrent_queries", 3) or 3))
-    attempts = max(0, int(getattr(cfg.postgres, "teleport_retry_attempts", 1) or 0)) + 1
-    delay_attr = "pool_retry_delay_seconds" if kwargs["use_pool"] else "teleport_retry_delay_seconds"
-    retry_delay = max(0.0, float(_cfg_number(cfg.postgres, delay_attr, 0.25)))
+    if pattern_mode or fresh_names:
+        if pattern_mode:
+            queries = [(schema_info.PATTERN_COLUMNS_SQL, (table_pattern,)),
+                       (schema_info.PATTERN_INDEXES_SQL, (table_pattern,))]
+        else:
+            queries = [(schema_info.COLUMNS_SQL, (fresh_names,)), (schema_info.INDEXES_SQL, (fresh_names,))]
+        max_concurrent = max(1, int(getattr(cfg.postgres, "max_concurrent_queries", 3) or 3))
+        attempts = max(0, int(getattr(cfg.postgres, "teleport_retry_attempts", 1) or 0)) + 1
+        try:
+            async with asyncio.timeout(deadline - time.monotonic()):
+                for attempt in range(attempts):
+                    db_port, prepare_error = await _prepare_database(cfg, database, deadline)
+                    if prepare_error:
+                        return await fail(*prepare_error)
+                    kwargs = _metadata_kwargs(cfg, db_name=db_name, db_port=db_port)
+                    limiter = await _query_limiter(database, db_port, max_concurrent)
+                    try:
+                        async with limiter:
+                            new_columns, new_indexes = await run_metadata_queries(
+                                **kwargs, queries=queries, timeout=timeout,
+                            )
+                        break
+                    except TeleportAuthExpired:
+                        if attempt >= attempts - 1:
+                            raise
+                        delay_attr = "pool_retry_delay_seconds" if kwargs["use_pool"] else "teleport_retry_delay_seconds"
+                        await asyncio.sleep(max(0.0, _cfg_number(cfg.postgres, delay_attr, 0.25)))
+        except TeleportAuthExpired as e:
+            return await fail("TELEPORT_EXPIRED", str(e))
+        except asyncio.TimeoutError:
+            return await fail("QUERY_TIMEOUT", f"查询表结构超时（单条目录语句上限 {timeout:g}s）")
+        except Exception as e:
+            return await fail("QUERY_ERROR", str(e))
 
-    async def lookup() -> tuple[list[list[Any]], list[list[Any]]]:
-        limiter = await _query_limiter(database, db_port, max_concurrent)
-        async with limiter:
-            for attempt in range(attempts):
-                try:
-                    # Both catalog queries in one transaction and one round trip.
-                    columns, indexes = await run_metadata_queries(
-                        **kwargs,
-                        queries=[(schema_info.COLUMNS_SQL, (names,)), (schema_info.INDEXES_SQL, (names,))],
-                        timeout=timeout,
-                    )
-                    return columns, indexes
-                except TeleportAuthExpired:
-                    if attempt >= attempts - 1:
-                        raise
-                    if retry_delay:
-                        await asyncio.sleep(retry_delay)
-        raise AssertionError("unreachable")
+        expires = time.monotonic() + _SCHEMA_CACHE_TTL_SECONDS
+        for name in fresh_names:
+            key = (*cache_key, name)
+            _SCHEMA_CACHE[key] = (
+                expires, [r for r in new_columns if r[1] == name], [r for r in new_indexes if r[1] == name],
+            )
+            _SCHEMA_CACHE.move_to_end(key)
+        while len(_SCHEMA_CACHE) > _SCHEMA_CACHE_MAX_ENTRIES:
+            _SCHEMA_CACHE.popitem(last=False)
+        column_rows.extend(new_columns)
+        index_rows.extend(new_indexes)
 
-    try:
-        column_rows, index_rows = await lookup()
-    except TeleportAuthExpired as e:
-        return fail("TELEPORT_EXPIRED", str(e))
-    except asyncio.TimeoutError:
-        return fail("QUERY_TIMEOUT", f"查询表结构超时（{timeout:g}s）")
-    except Exception as e:
-        return fail("QUERY_ERROR", str(e))
-
-    found, missing = schema_info.build_schema_tables(refs, column_rows, index_rows)
     warnings: list[str] = []
+    if pattern_mode:
+        matches = sorted({(row[1], row[0]) for row in column_rows + index_rows})
+        if len(matches) > schema_info.MAX_SCHEMA_TABLES:
+            warnings.append(f"匹配超过 {schema_info.MAX_SCHEMA_TABLES} 张表；可缩小 table_pattern 获取其余表")
+        refs = [schema_info.TableRef(schema, table, True, True)
+                for table, schema in matches[:schema_info.MAX_SCHEMA_TABLES]]
+    found, missing = schema_info.build_schema_tables(refs, column_rows, index_rows)
     if missing:
         warnings.append(
             f"未找到这些表（或当前账号无权限查看）：{', '.join(missing)}。"
             "表名区分大小写需加双引号；可写 schema.table"
         )
-    audit_log(
-        log_path=_audit_path(cfg), database=database, sql="", status="OK",
+    await audit_log(
+        log_path=_audit_path(cfg), deadline=deadline, database=database, sql="", status="OK",
         row_count=len(found), elapsed_ms=elapsed(), tool="db_gateway_schema",
-        tables=requested,
+        tables=requested, table_pattern=table_pattern,
     )
     logger.info("db_gateway_schema", database=database, tables=requested, found=len(found))
     return {

@@ -46,17 +46,17 @@ def _gateway_query(args: dict[str, Any]) -> dict[str, Any]:
     }
     # Only forward optional args when given, so older gateways keep working.
     # Unknown arguments (e.g. the retired ticket_id) are dropped.
-    for key in ("offset", "limit", "format", "explain", "count_total"):
+    for key in ("offset", "limit", "format", "explain", "count_total", "max_cell_chars", "max_response_bytes"):
         if args.get(key) is not None:
             payload[key] = args[key]
     return _gateway_post("/query", payload)
 
 
 def _gateway_schema(args: dict[str, Any]) -> dict[str, Any]:
-    return _gateway_post("/schema", {
-        "database": args.get("database"),
-        "tables": args.get("tables"),
-    })
+    payload = {"database": args.get("database"), "tables": args.get("tables")}
+    if args.get("table_pattern") is not None:
+        payload["table_pattern"] = args["table_pattern"]
+    return _gateway_post("/schema", payload)
 
 
 def _gateway_post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -109,7 +109,18 @@ def _gateway_post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
 def _handle(req: dict[str, Any]) -> None:
     req_id = req.get("id")
     method = req.get("method")
+    if not isinstance(method, str) or not method:
+        _error(req_id, -32600, "invalid method")
+        return
+    if method.startswith("notifications/"):
+        if "id" in req or method == "notifications/":
+            _error(req_id, -32600, "invalid notification")
+        return
     if req_id is None:
+        _error(req_id, -32600, "requests must have an id")
+        return
+    if method == "ping":
+        _result(req_id, {})
         return
 
     if method == "initialize":

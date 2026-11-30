@@ -7,9 +7,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from db_gateway.postgres import TeleportAuthExpired
-from db_gateway.teleport_cli import TshTimeout
 from db_gateway.teleport_session import live_home
-from db_gateway.tsh_daemons import TshDaemon, TshDaemonError, stop_all
+from db_gateway.tsh_daemons import TshDaemon, TshDaemonError, TshDaemonTimeout, stop_all
 from tsh_helpers import alive, install_session
 
 READY = "Started tunnel on 127.0.0.1:{port}.\n"
@@ -163,7 +162,7 @@ async def test_ready_timeout_kills_process_group(cfg, fake_tsh):
 
 
 async def test_past_deadline_raises_timeout(cfg, fake_tsh):
-    with pytest.raises(TshTimeout):
+    with pytest.raises(TshDaemonTimeout):
         await make().ensure(cfg, time.monotonic() - 1)
     assert fake_tsh.calls == []
 
@@ -328,3 +327,11 @@ async def test_ensure_tunnel_runs_tsh_proxy_db_on_the_fixed_port(cfg, fake_tsh):
         "--db-name", "billing", "lg-billing-01",
     ]
     assert fake_tsh.calls[0]["env"]["TELEPORT_HOME"] == str(live_home(cfg))
+
+
+async def test_ensure_lock_respects_deadline(cfg, fake_tsh):
+    daemon = make()
+    async with daemon._get_lock():
+        with pytest.raises(TshDaemonTimeout, match="等待"):
+            await asyncio.wait_for(daemon.ensure(cfg, dl(0.02)), timeout=0.3)
+    assert not fake_tsh.calls

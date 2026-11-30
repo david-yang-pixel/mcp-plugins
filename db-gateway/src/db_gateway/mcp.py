@@ -17,6 +17,7 @@ MCP_PROTOCOL_VERSION = "2025-06-18"
 _LAMBDA_LOGS_ARGS = (
     "function_name", "tenant_id", "plugin_id", "start_time", "end_time", "since_minutes",
     "filter_pattern", "log_stream_names", "limit", "next_token",
+    "timezone", "request_id", "exclude_report_lines",
 )
 
 def _jsonrpc_result(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
@@ -38,8 +39,16 @@ async def handle_mcp_message(message: dict[str, Any], *, cfg: Any) -> dict[str, 
     """
     req_id = message.get("id")
     method = message.get("method")
-    if req_id is None:
+    if not isinstance(method, str) or not method:
+        return _jsonrpc_error(req_id, -32600, "invalid method")
+    if method.startswith("notifications/"):
+        if "id" in message or method == "notifications/":
+            return _jsonrpc_error(req_id, -32600, "invalid notification")
         return None
+    if req_id is None:
+        return _jsonrpc_error(req_id, -32600, "requests must have an id")
+    if method == "ping":
+        return _jsonrpc_result(req_id, {})
 
     if method == "initialize":
         requested_version = (
@@ -72,6 +81,8 @@ async def handle_mcp_message(message: dict[str, Any], *, cfg: Any) -> dict[str, 
                 output_format=args.get("format") or "csv",
                 explain=args.get("explain"),
                 count_total=args.get("count_total"),
+                max_cell_chars=args.get("max_cell_chars"),
+                max_response_bytes=args.get("max_response_bytes"),
             )
             payload = data.to_json()
         elif name == "db_gateway_schema":
@@ -79,6 +90,7 @@ async def handle_mcp_message(message: dict[str, Any], *, cfg: Any) -> dict[str, 
                 cfg=cfg,
                 database=str(args.get("database") or ""),
                 tables=args.get("tables"),
+                table_pattern=args.get("table_pattern"),
             )
         elif name == "plugin_lambda_logs" and tool_enabled(cfg, name):
             payload = await execute_plugin_lambda_logs(
@@ -87,6 +99,8 @@ async def handle_mcp_message(message: dict[str, Any], *, cfg: Any) -> dict[str, 
         elif name == "kube_read" and tool_enabled(cfg, name):
             payload = await execute_kube_read(
                 cfg=cfg, cluster=args.get("cluster"), args=args.get("args"),
+                grep=args.get("grep"), context_lines=args.get("context_lines"),
+                max_output_bytes=args.get("max_output_bytes"),
             )
         else:
             return _jsonrpc_error(req_id, -32601, f"unknown tool: {name}")

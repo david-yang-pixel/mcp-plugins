@@ -161,3 +161,21 @@ def test_copies_older_than_ten_minutes_are_removed(tmp_path, ca_copies):
     (tmp_path / "localca.pem").write_text("proxy-ca")
     env = parse_proxy_env(PROXY_OUT.format(ca=tmp_path / "localca.pem").splitlines())
     assert not old.exists() and Path(env["AWS_CA_BUNDLE"]).read_text() == "proxy-ca"
+
+
+async def test_client_initialization_is_shared_and_has_single_bounded_attempt(cfg, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    env = {"AWS_ACCESS_KEY_ID": "A", "AWS_SECRET_ACCESS_KEY": "S", "AWS_CA_BUNDLE": "/mock/ca",
+           "HTTPS_PROXY": "http://127.0.0.1:1"}
+    monkeypatch.setattr(aws_logs.AWS_PROXY, "ensure", AsyncMock(return_value=env))
+    client = object()
+    create = Mock(return_value=client)
+    monkeypatch.setattr(aws_logs.botocore.session, "get_session", lambda: Mock(create_client=create))
+    deadline = time.monotonic() + 2
+    clients = await asyncio.gather(*(get_logs_client(cfg, deadline) for _ in range(8)))
+    assert all(got is client for got in clients)
+    create.assert_called_once()
+    settings = create.call_args.kwargs["config"]
+    assert settings.retries["total_max_attempts"] == 1 and settings.read_timeout < 10

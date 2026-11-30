@@ -22,7 +22,8 @@ TOOL_SCHEMA: dict[str, Any] = {
         "(single statement; may start with '(' e.g. '(SELECT 1) UNION ALL (SELECT 2)'). "
         "Results are paginated: at most `limit` rows (<= server max_rows, default 1000) "
         "starting at `offset`. The response includes row_count, total_rows, has_more, "
-        "next_offset (pass it as `offset` for the next page), warnings and timing_ms. "
+        "next_offset (pass it as `offset` for the next page), warnings and timing_ms. The tool "
+        "payload has a 512 KiB default budget; it trims whole rows and sets truncated_by_bytes. "
         "total_rows is exact when the result fits in the page; when has_more=true it is null "
         "unless count_total=true (a bounded count that costs extra time and can still time "
         "out). Add ORDER BY (ideally on a unique key) when paging, "
@@ -72,6 +73,14 @@ TOOL_SCHEMA: dict[str, Any] = {
                     "`rows` as array of arrays (string values, SQL NULL as null)."
                 ),
             },
+            "max_cell_chars": {
+                "type": "integer", "minimum": 1, "default": 4096,
+                "description": "Maximum characters per returned cell. Truncated cells produce a warning.",
+            },
+            "max_response_bytes": {
+                "type": "integer", "minimum": 4096, "maximum": 1048576, "default": 524288,
+                "description": "UTF-8 byte budget for the tool payload. Rows are returned whole.",
+            },
             "count_total": {
                 "type": "boolean",
                 "default": False,
@@ -106,7 +115,8 @@ SCHEMA_TOOL_SCHEMA: dict[str, Any] = {
     },
     "description": (
         "Look up the real columns (name, type, nullable, default) and indexes of one or more "
-        "tables through the DB Gateway, from information_schema.columns and pg_indexes. "
+        "tables through the DB Gateway, with approx_rows from PostgreSQL planner statistics. "
+        "Pass tables or table_pattern. Catalog results for named tables are cached for ten minutes. "
         "Databases: prod, billing, plugin, knowledgefs. Use it before writing SQL to avoid 'column does "
         "not exist' errors and type mismatches (e.g. uuid = text), and to pick filters that "
         "hit an index. Read-only."
@@ -132,8 +142,13 @@ SCHEMA_TOOL_SCHEMA: dict[str, Any] = {
                     "Unqualified names match every non-system schema."
                 ),
             },
+            "table_pattern": {
+                "type": "string", "minLength": 1, "maxLength": 256,
+                "description": "SQL LIKE pattern for table names, e.g. workflow% or %. Returns up to 20 matches.",
+            },
         },
-        "required": ["database", "tables"],
+        "required": ["database"],
+        "oneOf": [{"required": ["tables"]}, {"required": ["table_pattern"]}],
     },
 }
 
@@ -158,8 +173,10 @@ LAMBDA_LOGS_TOOL_SCHEMA: dict[str, Any] = {
         "current installation, so check the version at the time of the incident if the plugin "
         "was upgraded or reinstalled since). Window: exactly one of `since_minutes` or "
         "`start_time` + `end_time` (end exclusive; ISO 8601 or millisecond timestamps; times "
-        "without a zone are Asia/Shanghai; second-precision numbers are rejected). Messages are "
-        "never truncated. When `complete` is false, call again with the returned `next_token`, "
+        "without an offset use timezone or the server default, normally Asia/Shanghai. "
+        "Use Z for UTC timestamps from PostgreSQL, SigNoz and Lambda, or +08:00 for Beijing time). "
+        "Events are returned whole, with a soft 512 KiB event budget. When complete is false, "
+        "call again with the returned next_token, "
         "start_time=window.start_ms, end_time=window.end_ms and the same other arguments "
         "(since_minutes cannot be combined with next_token). Many or long events use a lot of context: lower `limit` "
         "or add `filter_pattern` (CloudWatch syntax). REPORT lines are invocation stats only; "
@@ -185,12 +202,18 @@ LAMBDA_LOGS_TOOL_SCHEMA: dict[str, Any] = {
             "plugin_id": {"type": "string", "description": "publisher/name, e.g. langgenius/openai; use with tenant_id."},
             "start_time": {
                 "type": ["string", "number"],
-                "description": "Window start (inclusive): ISO 8601 or epoch milliseconds; no zone = Asia/Shanghai.",
+                "description": "Inclusive ISO 8601 or epoch milliseconds. Include Z or +08:00 to make the offset explicit.",
             },
             "end_time": {
                 "type": ["string", "number"],
-                "description": "Window end (exclusive): ISO 8601 or epoch milliseconds; no zone = Asia/Shanghai.",
+                "description": "Exclusive ISO 8601 or epoch milliseconds. Include Z or +08:00 to make the offset explicit.",
             },
+            "timezone": {
+                "type": "string",
+                "description": "IANA zone for timestamps without an offset, e.g. UTC or Asia/Shanghai (server default).",
+            },
+            "request_id": {"type": "string", "description": "Keep log events containing this Lambda request ID."},
+            "exclude_report_lines": {"type": "boolean", "description": "Omit Lambda REPORT RequestId lines."},
             "since_minutes": {"type": "integer", "minimum": 1, "description": "Last N minutes up to now (no upper bound)."},
             "filter_pattern": {
                 "type": "string",
@@ -221,8 +244,8 @@ KUBE_READ_TOOL_SCHEMA: dict[str, Any] = {
         "SaaS runs in the `prod` cluster, namespace dify-plugin; staging in the `staging` "
         "cluster, namespace dify-staging. Deployments are labelled "
         "workload.user.cattle.io/workloadselector=apps.deployment-<namespace>-<deployment>. "
-        "Output is capped at 1 MB (truncated=true); limit logs with --tail, --since, "
-        "--since-time. Examples: [\"get\",\"deploy\",\"-n\",\"dify-plugin\",\"-o\",\"wide\"] "
+        "Output defaults to 256 KiB and is capped at 1 MiB. Logs retain the newest output and "
+        "default to --tail=500 unless you specify a range. Use grep to keep matching lines. Examples: [\"get\",\"deploy\",\"-n\",\"dify-plugin\",\"-o\",\"wide\"] "
         "(images and replicas); [\"get\",\"pods\",\"-n\",\"dify-plugin\",\"-l\",\"<label>\"]; "
         "[\"describe\",\"pod\",\"<name>\",\"-n\",\"dify-plugin\"]; "
         "[\"logs\",\"deploy/dify-api-oltp\",\"-n\",\"dify-plugin\",\"--since=10m\",\"--tail=500\"]."
@@ -236,6 +259,15 @@ KUBE_READ_TOOL_SCHEMA: dict[str, Any] = {
                 "items": {"type": "string"},
                 "minItems": 1,
                 "description": "kubectl arguments, e.g. [\"get\", \"pods\", \"-n\", \"dify-plugin\"].",
+            },
+            "grep": {"type": "string", "description": "Case-sensitive literal substring to match in output lines."},
+            "context_lines": {
+                "type": "integer", "minimum": 0, "maximum": 10,
+                "description": "Lines before and after each grep match.",
+            },
+            "max_output_bytes": {
+                "type": "integer", "minimum": 1, "maximum": 1048576,
+                "description": "Output byte cap, default 256 KiB. Logs keep the tail; other commands stop at the cap.",
             },
         },
         "required": ["cluster", "args"],
@@ -253,7 +285,11 @@ def tools_for(cfg: Any) -> list[dict[str, Any]]:
     tools = list(TOOLS)
     teleport_tools = getattr(cfg, "teleport_tools", None)
     if _tool_enabled(getattr(teleport_tools, "lambda_logs", None)):
-        tools.append(LAMBDA_LOGS_TOOL_SCHEMA)
+        schema = copy.deepcopy(LAMBDA_LOGS_TOOL_SCHEMA)
+        zone = teleport_tools.lambda_logs.default_timezone
+        prop = schema["inputSchema"]["properties"]["timezone"]
+        prop["description"] = f"IANA zone for timestamps without an offset. Configured default is {zone}."
+        tools.append(schema)
     kube = getattr(teleport_tools, "kube", None)
     if _tool_enabled(kube):
         schema = copy.deepcopy(KUBE_READ_TOOL_SCHEMA)

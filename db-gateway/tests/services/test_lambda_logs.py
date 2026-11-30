@@ -322,3 +322,44 @@ async def test_daemon_timeout_with_session_is_tsh_timeout(cfg, logs):
     logs.get_error = TshDaemonTimeout("aws_proxy 在 15s 内没有就绪：")
     out = await execute_plugin_lambda_logs(cfg=cfg, function_name="f", since_minutes=5)
     assert out["code"] == "TSH_TIMEOUT"
+
+
+@pytest.mark.parametrize("zone,start,expected_utc,expected_bj", [
+    (None, "2026-11-27 18:31:00", "2026-11-27T10:31:00.000Z", "2026-11-27T18:31:00.000+08:00"),
+    ("UTC", "2026-11-27 18:31:00", "2026-11-27T18:31:00.000Z", "2026-11-28T02:31:00.000+08:00"),
+])
+async def test_naive_window_warns_with_both_timezones(cfg, logs, zone, start, expected_utc, expected_bj):
+    logs.push(page([EV]))
+    result = await execute_plugin_lambda_logs(
+        cfg=cfg, function_name="f", start_time=start, end_time="2026-11-27T19:00:00Z", timezone=zone,
+    )
+    assert result["window"]["start_utc"] == expected_utc and result["pages_scanned"] == 1
+    warning = result["warnings"][0]
+    assert expected_utc in warning and expected_bj in warning and "Z 或 +08:00" in warning
+
+
+async def test_offset_bypasses_timezone_default_and_invalid_timezone_is_rejected(cfg, logs):
+    args = dict(cfg=cfg, function_name="f", start_time="2026-11-27T18:31:00+08:00",
+                end_time="2026-11-27T10:32:00Z")
+    bad = await execute_plugin_lambda_logs(**args, timezone="Not/A-Timezone")
+    assert bad["code"] == "INVALID_ARGUMENT" and not logs.calls
+    logs.push(page([EV]))
+    good = await execute_plugin_lambda_logs(**args, timezone="UTC")
+    assert good["warnings"] == [] and good["window"]["start_utc"] == "2026-11-27T10:31:00.000Z"
+
+
+async def test_byte_limit_resumes_within_cloudwatch_page_and_filters_events(cfg, logs):
+    text = "请查 req-123 " + "新" * 100_000
+    events = [{**EV, "message": "REPORT RequestId: req-123"}, {**EV, "message": "req-other"},
+              {**EV, "message": text, "eventId": "first"}, {**EV, "message": text, "eventId": "second"}]
+    logs.push(page(events))
+    logs.push(page(events))
+    args = dict(cfg=cfg, function_name="f", start_time=1795775460000, end_time=1795775520000,
+                request_id="req-123", exclude_report_lines=True)
+    first = await execute_plugin_lambda_logs(**args)
+    assert [e["event_id"] for e in first["events"]] == ["first"]
+    assert first["pages_scanned"] == 1 and not first["complete"] and first["next_token"]
+    second = await execute_plugin_lambda_logs(**args, next_token=first["next_token"], limit=1)
+    assert [e["event_id"] for e in second["events"]] == ["second"]
+    assert second["complete"] and second["next_token"] is None and second["events"][0]["message"] == text
+    assert logs.calls[0] == logs.calls[1]
