@@ -36,6 +36,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import requests
 from requests.auth import AuthBase
 
+from .transport import API_SESSION, remaining_time, request_timeout
+
 # Refresh this long before the access token expires.
 EXPIRY_MARGIN_SECONDS = 60
 # Lifetimes requested from Zendesk (defaults for new OAuth clients).
@@ -283,10 +285,10 @@ class OAuthTokenProvider:
 
     def _token_request(self, payload: dict[str, Any], *, rejected_message: str) -> dict[str, Any]:
         try:
-            response = requests.post(
+            response = API_SESSION.post(
                 f"https://{self.host}/oauth/tokens",
                 json=payload,
-                timeout=self.timeout,
+                timeout=request_timeout(*self.timeout),
                 allow_redirects=False,
             )
         except requests.RequestException:
@@ -309,10 +311,10 @@ class OAuthTokenProvider:
 
     def _current_user(self, access_token: str) -> dict[str, Any]:
         try:
-            response = requests.get(
+            response = API_SESSION.get(
                 f"https://{self.host}/api/v2/users/me.json",
                 headers={"Authorization": "Bearer " + access_token, "Accept": "application/json"},
-                timeout=self.timeout,
+                timeout=request_timeout(*self.timeout),
                 allow_redirects=False,
             )
         except requests.RequestException:
@@ -338,7 +340,17 @@ class OAuthTokenProvider:
         except OSError:
             raise OAuthError("Cannot open the Zendesk OAuth credential lock") from None
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            remaining = remaining_time()
+            if remaining is None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        time.sleep(min(0.05, remaining))
+                        remaining = remaining_time()
             yield
         finally:
             os.close(fd)
@@ -364,16 +376,17 @@ class OAuthTokenProvider:
 class ZendeskBearerAuth(AuthBase):
     """Attach the OAuth token only to this Zendesk account's HTTPS origin."""
 
-    def __init__(self, provider: OAuthTokenProvider) -> None:
+    def __init__(self, provider: OAuthTokenProvider, *, token: str | None = None) -> None:
         self.provider = provider
+        self.token = token
 
     def __call__(self, request: requests.PreparedRequest) -> requests.PreparedRequest:
         parsed = urlsplit(request.url or "")
-        if parsed.scheme != "https" or parsed.hostname != self.provider.host or parsed.port not in (None, 443):
+        if parsed.scheme != "https" or parsed.hostname != self.provider.host.lower() or parsed.port not in (None, 443):
             # Attachment CDNs and other hosts must never receive the credential.
             request.headers.pop("Authorization", None)
             return request
-        request.headers["Authorization"] = "Bearer " + self.provider.access_token()
+        request.headers["Authorization"] = "Bearer " + (self.token or self.provider.access_token())
         return request
 
 
@@ -405,13 +418,6 @@ def get_provider(
             )
             _PROVIDERS[key] = provider
         return provider
-
-
-def bearer_token(request_headers: Any) -> Optional[str]:
-    value = request_headers.get("Authorization") if request_headers is not None else None
-    if isinstance(value, str) and value.startswith("Bearer "):
-        return value[len("Bearer "):]
-    return None
 
 
 def _parse_callback(callback_url: str) -> tuple[str, str]:

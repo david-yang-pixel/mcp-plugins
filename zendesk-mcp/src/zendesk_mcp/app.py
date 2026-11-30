@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
+import secrets
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -31,10 +33,12 @@ def _check_auth(
 ) -> None:
     if not settings.api_key:
         raise HTTPException(status_code=503, detail="ZENDESK_MCP_API_KEY is not configured")
-    bearer = f"Bearer {settings.api_key}"
-    if authorization == bearer:
-        return
-    if x_api_key == settings.api_key:
+    if authorization is None:
+        supplied_key = x_api_key
+    else:
+        scheme, _, token = authorization.partition(" ")
+        supplied_key = token if scheme.lower() == "bearer" else None
+    if supplied_key is not None and secrets.compare_digest(supplied_key.encode(), settings.api_key.encode()):
         return
     raise HTTPException(status_code=401, detail="Unauthorized")
 
@@ -43,9 +47,9 @@ def _attachment_block(data: dict[str, Any]) -> dict[str, Any] | None:
     if data.get("encoding") != "base64":
         return None
     encoded = data.get("data_base64")
-    if not isinstance(encoded, str) or not encoded:
+    if not isinstance(encoded, str):
         return None
-    mime_type = str(data.get("content_type") or "application/octet-stream")
+    mime_type = str(data.get("content_type") or "application/octet-stream").split(";", 1)[0].strip().lower()
     if mime_type.startswith("image/"):
         return {"type": "image", "data": encoded, "mimeType": mime_type}
     if mime_type.startswith("audio/"):
@@ -64,14 +68,8 @@ def _attachment_block(data: dict[str, Any]) -> dict[str, Any] | None:
 def _attachment_content(payload: dict[str, Any]) -> list[dict[str, Any]]:
     if not payload.get("success"):
         return []
-    candidates: list[dict[str, Any]] = []
-    data = payload.get("data")
-    if isinstance(data, dict):
-        candidates.append(data)
-    attachment_files = payload.get("_attachment_files")
-    if isinstance(attachment_files, list):
-        candidates.extend(item for item in attachment_files if isinstance(item, dict))
-    return [block for item in candidates if (block := _attachment_block(item)) is not None]
+    attachment_files = payload.get("_attachment_files") or []
+    return [block for item in attachment_files if (block := _attachment_block(item)) is not None]
 
 
 def _tool_result(request_id: Any, payload: dict[str, Any]) -> dict[str, Any]:
@@ -195,6 +193,8 @@ def create_app() -> FastAPI:
     ) -> StreamingResponse:
         _check_auth(authorization, x_api_key, settings)
         endpoint = x_mcp_endpoint or "/zendesk-mcp/mcp"
+        if "\r" in endpoint or "\n" in endpoint:
+            raise HTTPException(status_code=400, detail="Invalid X-MCP-Endpoint")
 
         async def event_generator():
             yield f"event: endpoint\ndata: {endpoint}\n\n"
@@ -228,8 +228,18 @@ def create_app() -> FastAPI:
         except Exception:
             return _jsonrpc_error(None, -32700, "invalid JSON")
 
-        method = body.get("method")
+        if not isinstance(body, dict) or body.get("jsonrpc") != "2.0" or not isinstance(body.get("method"), str):
+            return _jsonrpc_error(None, -32600, "invalid request")
+        method = body["method"]
         request_id = body.get("id")
+        if request_id is not None and (
+            type(request_id) not in (str, int, float)
+            or (type(request_id) is float and not math.isfinite(request_id))
+        ):
+            return _jsonrpc_error(None, -32600, "invalid request id")
+        params = body.get("params", {})
+        if not isinstance(params, dict):
+            return _jsonrpc_error(request_id, -32602, "params must be an object")
         if request_id is None and isinstance(method, str) and method.startswith("notifications/"):
             return Response(status_code=202)
 
@@ -250,16 +260,14 @@ def create_app() -> FastAPI:
         if method != "tools/call":
             return _jsonrpc_error(request_id, -32601, f"unsupported method: {method}")
 
-        params = body.get("params") or {}
         name = params.get("name")
+        if not isinstance(name, str):
+            return _jsonrpc_error(request_id, -32602, "tool name must be a string")
         if name not in TOOL_NAMES or name in settings.disabled_tool_set:
             return _jsonrpc_error(request_id, -32601, f"unknown tool: {name}")
-        arguments = params.get("arguments") or {}
+        arguments = params.get("arguments", {})
         if not isinstance(arguments, dict):
-            return _tool_result(
-                request_id,
-                {"success": False, "code": "BAD_ARGUMENTS", "error": "arguments must be an object"},
-            )
+            return _jsonrpc_error(request_id, -32602, "arguments must be an object")
         started = time.perf_counter()
         payload = await run_in_threadpool(handle_tool_call, name, arguments, settings=settings)
         logger.info(

@@ -43,9 +43,17 @@ OAuth 模式不读取 `ZENDESK_API_TOKEN`，也不需要 `ZENDESK_EMAIL`；`depl
 
 `ZENDESK_MCP_DISABLED_TOOLS` 填写逗号分隔的工具名（允许空格，留空表示不禁用）。名称可带或不带 `zendesk_` 前缀，例如 `auth_start` 与 `zendesk_auth_start` 等价；无法识别的名称会被忽略。被禁用的工具不会出现在 `tools/list` 中，调用时返回与不存在的工具相同的 `unknown tool` 错误。生产配置当前禁用 `search_help_center,get_article`。
 
+## 工单读取与附件
+
+- `get_ticket`、`get_ticket_comments`、`get_ticket_conversation_log`、`list_tickets`、`search_tickets` 和 `get_view_tickets` 默认启用 `compact`。需要完整 Zendesk 字段时传 `compact=false`。带状态过滤的 `list_tickets` 在 `tickets` 和旧版 `results` 中提供相同的工单列表。
+- `get_ticket(include_context=true)` 在 `data.context` 返回 Zendesk 同次请求带回的请求者、处理人、组织和组。可使用 `get_organization` 按 ID 单独读取组织。`comments_has_more` 表示还有评论页。
+- 文本附件在 `data.text` 返回 UTF-8 文本，默认预览 50,000 字符，可用 `max_text_chars` 调整。`truncated` 和 `total_chars` 分别标明是否截断和原字符数。二进制默认通过 MCP 媒体或资源块返回，旧客户端可在 `download_attachment` 中传 `include_base64_in_json=true` 读取 `data.data_base64`。
+- `get_ticket(include_attachment_files=true)` 默认尝试下载前 8 个附件。`max_total_attachment_bytes` 默认为 15 MiB，可按需调低。`data.attachment_files` 包含已下载的文件信息与文本预览，`data.attachment_file_errors` 记录下载错误或超出预算的附件。
+- `ZENDESK_MCP_REQUEST_TIMEOUT_SECONDS` 为工具调用设置共享的上游请求截止时间。连接、读取和退避使用剩余预算。向 `ZENDESK_MCP_ALLOWED_CUSTOM_FIELD_IDS` 配置字段 ID 列表或 `*` 后可修改对应自定义字段。
+
 ## 审计日志
 
-工单写操作和 OAuth 授权写入 `ZENDESK_MCP_AUDIT_LOG`（JSON Lines）。生产路径为 `/var/lib/mcp/logs/audit.jsonl`，对应持久化挂载 `@data/logs` → `/var/lib/mcp/logs`（服务器 `/opt/mcp-plugins/data/zendesk-mcp/logs/`），重新部署不会丢失。父目录不存在时自动创建；镜像以 root 运行，可写入部署器创建的 root 0700 目录。
+工单写操作和 OAuth 授权写入 `ZENDESK_MCP_AUDIT_LOG`（JSON Lines）。生产路径为 `/var/lib/mcp/logs/audit.jsonl`，对应持久化挂载 `@data/logs` → `/var/lib/mcp/logs`（服务器 `/opt/mcp-plugins/data/zendesk-mcp/logs/`），重新部署不会丢失。父目录不存在时自动创建；镜像以 root 运行，可写入部署器创建的 root 0700 目录。审计写入失败时，已经成功的操作返回 `audit_id: null`，服务记录一条警告。
 
 ## 构建
 

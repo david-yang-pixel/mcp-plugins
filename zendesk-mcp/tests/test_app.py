@@ -3,6 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+import threading
+from copy import deepcopy
+
+import pytest
 
 import httpx
 from fastapi.testclient import TestClient
@@ -270,7 +274,7 @@ def test_get_ticket_can_include_comments_and_conversation_log(monkeypatch, tmp_p
     assert data["conversation_log"]["events"] == [{"id": "evt-1"}]
 
 
-def test_read_only_tool_retries_transient_connection_error(monkeypatch, tmp_path):
+def test_read_only_tool_does_not_repeat_client_retries(monkeypatch, tmp_path):
     client = _client(monkeypatch, tmp_path)
     calls = 0
 
@@ -283,14 +287,13 @@ def test_read_only_tool_retries_transient_connection_error(monkeypatch, tmp_path
             return {"ticket": {"id": ticket_id, "updated_at": "u1"}}
 
     monkeypatch.setattr("zendesk_mcp.tools.ZendeskClient", lambda settings=None: FakeZendesk())
-    monkeypatch.setattr("zendesk_mcp.tools.time.sleep", lambda seconds: None)
 
     response = _tool_call(client, "get_ticket", {"ticket_id": 123})
 
     body = response.json()
-    assert body["result"]["isError"] is False
-    assert body["result"]["structuredContent"]["data"]["ticket"]["id"] == 123
-    assert calls == 2
+    assert body["result"]["isError"] is True
+    assert body["result"]["structuredContent"]["status_code"] == 0
+    assert calls == 1
 
 
 def test_get_ticket_conversation_log_is_explicit_heavy_tool(monkeypatch, tmp_path):
@@ -440,7 +443,8 @@ def test_list_attachments_can_skip_conversation_log_explicitly(monkeypatch, tmp_
     assert data["attachments"] == []
 
 
-def test_download_attachment_returns_base64_payload(monkeypatch, tmp_path):
+@pytest.mark.parametrize("include_json", [False, True])
+def test_download_attachment_binary_content_and_legacy_json(monkeypatch, tmp_path, include_json):
     client = _client(monkeypatch, tmp_path)
     calls: list[tuple[str, int]] = []
 
@@ -462,6 +466,7 @@ def test_download_attachment_returns_base64_payload(monkeypatch, tmp_path):
             "content_url": "https://example.zendesk.com/attachments/token/abc/?name=screenshot.png",
             "file_name": "screenshot.png",
             "max_bytes": 1024,
+            **({"include_base64_in_json": True} if include_json else {}),
         },
     )
 
@@ -474,8 +479,12 @@ def test_download_attachment_returns_base64_payload(monkeypatch, tmp_path):
         "content_type": "image/png",
         "size": 7,
         "encoding": "base64",
-        "data_base64": "UE5HREFUQQ==",
+        **({"data_base64": "UE5HREFUQQ=="} if include_json else {}),
     }
+    text, image = body["result"]["content"]
+    assert json.loads(text["text"])["data"] == data
+    assert image == {"type": "image", "data": "UE5HREFUQQ==", "mimeType": "image/png"}
+    assert response.text.count("UE5HREFUQQ==") == (3 if include_json else 1)
     assert calls == [
         ("https://example.zendesk.com/attachments/token/abc/?name=screenshot.png", 1024)
     ]
@@ -608,7 +617,7 @@ def test_confirmed_status_update_writes_audit_log(monkeypatch, tmp_path):
 
     body = response.json()
     assert body["result"]["isError"] is False
-    assert updates == [(123, {"status": "pending"})]
+    assert updates == [(123, {"status": "pending", "safe_update": True, "updated_stamp": "u1"})]
     audit_line = json.loads(audit_path.read_text().strip())
     assert audit_line["action"] == "update_ticket_status"
     assert audit_line["ticket_id"] == 123
@@ -794,3 +803,381 @@ def test_metadata_update_preserves_other_tags_and_uses_optimistic_lock(monkeypat
             },
         )
     ]
+
+
+@pytest.mark.parametrize("mime,filename", [
+    ("text/markdown; charset=utf-8", "file"), ("application/json", "file"),
+    ("application/xml", "file"), ("application/x-yaml", "file"),
+    ("application/octet-stream", "file.LOG"), ("application/octet-stream", "file.csv"),
+])
+def test_text_attachment_decodes_invalid_utf8_and_reports_truncation(monkeypatch, tmp_path, mime, filename):
+    client = _client(monkeypatch, tmp_path)
+
+    class FakeZendesk:
+        def download_attachment(self, content_url, *, max_bytes):
+            return {"content": b"a\xffbc", "content_type": mime}
+
+    monkeypatch.setattr("zendesk_mcp.tools.ZendeskClient", lambda *args: FakeZendesk())
+    result = _tool_call(client, "download_attachment", {
+        "content_url": "https://example.zendesk.com/attachments/token/example",
+        "file_name": filename, "max_text_chars": 2, "include_base64_in_json": True,
+    }).json()["result"]
+    assert result["isError"] is False
+    assert len(result["content"]) == 1
+    data = result["structuredContent"]["data"]
+    assert {key: data[key] for key in ("encoding", "text", "truncated", "total_chars")} == {
+        "encoding": "utf-8", "text": "a�", "truncated": True, "total_chars": 4,
+    }
+    assert "data_base64" not in data
+
+
+@pytest.mark.parametrize("mime,content_type", [("audio/wav", "audio"), ("application/pdf", "resource")])
+def test_download_adds_standard_binary_block(monkeypatch, tmp_path, mime, content_type):
+    client = _client(monkeypatch, tmp_path)
+
+    class FakeZendesk:
+        def download_attachment(self, content_url, *, max_bytes):
+            return {"content": b"data", "content_type": mime}
+
+    monkeypatch.setattr("zendesk_mcp.tools.ZendeskClient", lambda *args: FakeZendesk())
+    result = _tool_call(client, "download_attachment", {
+        "content_url": "https://example.zendesk.com/attachments/token/example",
+    }).json()["result"]
+    block = result["content"][1]
+    assert block["type"] == content_type
+    data = block.get("resource", block)
+    assert data["mimeType"] == mime
+    assert data.get("blob", data.get("data")) == "ZGF0YQ=="
+
+
+def test_ticket_batches_attachments_concurrently_and_stops_at_byte_budget(monkeypatch, tmp_path):
+    client = _client(monkeypatch, tmp_path)
+    reads = threading.Barrier(2)
+    downloads = threading.Barrier(4)
+    calls = []
+    urls = [f"https://example.zendesk.com/attachments/token/{index}" for index in range(5)]
+    attachments = [
+        {"id": index, "content_url": url, "file_name": f"file-{index}.{'txt' if index == 0 else 'png'}", "size": 4}
+        for index, url in enumerate(urls)
+    ]
+
+    class FakeZendesk:
+        def get_ticket(self, ticket_id):
+            calls.append("ticket")
+            return {"ticket": {"id": ticket_id}}
+
+        def get_ticket_comments(self, ticket_id):
+            calls.append("comments")
+            reads.wait(timeout=2)
+            return {"comments": [], "next_page": "synthetic-next-page"}
+
+        def get_ticket_conversation_log(self, ticket_id, *, page_size, after):
+            calls.append("conversation")
+            reads.wait(timeout=2)
+            return {"events": [{"attachments": attachments}]}
+
+        def download_attachment(self, content_url, *, max_bytes):
+            calls.append(content_url)
+            assert max_bytes == 4
+            downloads.wait(timeout=2)
+            return {"content": b"data", "content_type": "image/png"}
+
+    monkeypatch.setattr("zendesk_mcp.tools.ZendeskClient", lambda *args: FakeZendesk())
+    result = _tool_call(client, "get_ticket", {
+        "ticket_id": 123, "include_comments": True, "include_conversation_log": True,
+        "include_attachment_files": True, "max_total_attachment_bytes": 16,
+    }).json()["result"]
+    data = result["structuredContent"]["data"]
+    assert data["comments"] == [] and data["comments_has_more"]
+    assert data["attachment_file_count"] == 4 and data["attachment_file_total"] == 5
+    assert [row["content_url"] for row in data["attachment_files"]] == urls[:4]
+    assert data["attachment_files"][0]["text"] == "data"
+    assert data["attachment_file_errors"][0]["file_name"] == "file-4.png"
+    assert "byte budget" in data["attachment_file_errors"][0]["error"]
+    assert [block["type"] for block in result["content"]] == ["text", "image", "image", "image"]
+    assert sorted(calls) == sorted(["ticket", "comments", "conversation", *urls[:4]])
+
+
+def test_ticket_empty_comment_and_event_pages_are_fetched_once(monkeypatch, tmp_path):
+    client = _client(monkeypatch, tmp_path)
+    calls = []
+
+    class FakeZendesk:
+        def get_ticket(self, ticket_id):
+            calls.append("ticket")
+            return {"ticket": {"id": ticket_id}}
+
+        def get_ticket_comments(self, ticket_id):
+            calls.append("comments")
+            return {"comments": []}
+
+        def get_ticket_conversation_log(self, ticket_id, *, page_size, after):
+            calls.append("conversation")
+            return {"events": []}
+
+    monkeypatch.setattr("zendesk_mcp.tools.ZendeskClient", lambda *args: FakeZendesk())
+    result = _tool_call(client, "get_ticket", {
+        "ticket_id": 123, "include_comments": True, "include_conversation_log": True,
+        "include_attachment_files": True,
+    }).json()["result"]
+    data = result["structuredContent"]["data"]
+    assert data["comments"] == [] and not data["comments_has_more"]
+    assert data["attachment_file_count"] == 0
+    assert sorted(calls) == ["comments", "conversation", "ticket"]
+
+
+def test_unknown_size_download_receives_remaining_budget_and_stops_on_overflow(monkeypatch, tmp_path):
+    client = _client(monkeypatch, tmp_path)
+    urls = [f"https://example.zendesk.com/attachments/token/{index}" for index in range(3)]
+    calls = []
+
+    class FakeZendesk:
+        def get_ticket(self, ticket_id):
+            return {"ticket": {"id": ticket_id}}
+
+        def get_ticket_comments(self, ticket_id):
+            return {"comments": [{"attachments": [{"content_url": url} for url in urls]}]}
+
+        def get_ticket_conversation_log(self, *args, **kwargs):
+            return {"events": []}
+
+        def download_attachment(self, content_url, *, max_bytes):
+            calls.append((content_url, max_bytes))
+            if content_url == urls[1]:
+                raise ZendeskApiError(413, "Zendesk attachment too large")
+            return {"content": b"data"}
+
+    monkeypatch.setattr("zendesk_mcp.tools.ZendeskClient", lambda *args: FakeZendesk())
+    result = _tool_call(client, "get_ticket", {
+        "ticket_id": 123, "include_attachment_files": True, "max_total_attachment_bytes": 6,
+    }).json()["result"]["structuredContent"]["data"]
+    assert result["attachment_file_count"] == 1
+    assert "byte budget" in result["attachment_file_errors"][0]["error"]
+    assert calls == [(urls[0], 6), (urls[1], 2)]
+
+
+def test_conversation_force_refresh_skips_ticket_and_invalidates_cached_pages(monkeypatch, tmp_path):
+    client = _client(monkeypatch, tmp_path)
+    calls = []
+
+    class FakeZendesk:
+        def get_ticket(self, ticket_id):
+            calls.append("ticket")
+            return {"ticket": {"updated_at": "u1"}}
+
+        def get_ticket_conversation_log(self, ticket_id, *, page_size, after):
+            calls.append(after)
+            return {"conversation_log": {"events": [{
+                "id": "event-1", "author": {"type": "end-user"}, "timestamp": "2026-01-01",
+            }], "meta": {"has_more": True, "after_cursor": "next"}}}
+
+    monkeypatch.setattr("zendesk_mcp.tools.ZendeskClient", lambda *args: FakeZendesk())
+    for args in ({"conversation_after": "next"}, {"force_refresh": True}, {"conversation_after": "next"}):
+        result = _tool_call(client, "get_ticket_conversation_log", {"ticket_id": 123, **args}).json()["result"]
+        data = result["structuredContent"]["data"]["conversation_log"]
+        assert data["events"][0]["author"]["type"] == "end-user"
+        assert data["events"][0]["timestamp"] == "2026-01-01"
+        assert data["meta"]["after_cursor"] == "next"
+    assert calls == ["ticket", "next", None, "ticket", "next"]
+
+
+def test_parallel_ticket_reads_share_call_deadline(monkeypatch, tmp_path):
+    from zendesk_mcp.transport import remaining_time
+
+    monkeypatch.setenv("ZENDESK_MCP_REQUEST_TIMEOUT_SECONDS", "0.2")
+    client = _client(monkeypatch, tmp_path)
+    read_budget = []
+    release = threading.Event()
+    tasks_done = [threading.Event(), threading.Event()]
+    initial_budget = []
+
+    class FakeZendesk:
+        def get_ticket(self, ticket_id):
+            initial_budget.append(remaining_time())
+            time.sleep(0.04)
+            return {"ticket": {"id": ticket_id}}
+
+        def get_ticket_comments(self, ticket_id):
+            read_budget.append(remaining_time())
+            release.wait(timeout=2)
+            tasks_done[0].set()
+            return {"comments": []}
+
+        def get_ticket_conversation_log(self, *args, **kwargs):
+            read_budget.append(remaining_time())
+            release.wait(timeout=2)
+            tasks_done[1].set()
+            return {"events": []}
+
+    monkeypatch.setattr("zendesk_mcp.tools.ZendeskClient", lambda *args: FakeZendesk())
+    try:
+        result = _tool_call(client, "get_ticket", {
+            "ticket_id": 123, "include_comments": True, "include_conversation_log": True,
+        }).json()["result"]
+        assert result["isError"]
+        assert result["structuredContent"]["status_code"] == 0
+        assert len(read_budget) == 2
+        assert all(0 < budget < initial_budget[0] - 0.03 for budget in read_budget)
+    finally:
+        release.set()
+        for task in tasks_done:
+            assert task.wait(timeout=2)
+
+
+def test_get_ticket_sideloads_compact_context_and_preserves_full_response(monkeypatch, tmp_path):
+    client = _client(monkeypatch, tmp_path)
+    calls = []
+    raw = {
+        "ticket": {
+            "id": 123, "requester_id": 1, "assignee_id": 2, "organization_id": 3, "group_id": 4,
+            "custom_fields": [{"id": 9, "value": None}, {"id": 10, "value": False}], "fields": [{"id": 9}],
+        },
+        "users": [{"id": 1, "name": "Customer", "notes": "note"}, {"id": 2, "name": "Agent"}],
+        "organizations": [{"id": 3, "name": "Org", "details": "details"}],
+        "groups": [{"id": 4, "name": "Group"}],
+    }
+
+    class FakeZendesk:
+        def get_ticket(self, ticket_id, *, include_context=False):
+            calls.append(include_context)
+            return deepcopy(raw)
+
+        def get_organization(self, organization_id):
+            return {"organization": {"id": organization_id, "name": "Org"}}
+
+    monkeypatch.setattr("zendesk_mcp.tools.ZendeskClient", lambda *args: FakeZendesk())
+    args = {"ticket_id": 123, "include_context": True}
+    compact = _tool_call(client, "get_ticket", args).json()["result"]["structuredContent"]["data"]
+    full = _tool_call(client, "get_ticket", {**args, "compact": False}).json()["result"]["structuredContent"]["data"]
+    assert calls == [True, True]
+    assert compact["context"] == {
+        "requester": {"id": 1, "name": "Customer"}, "assignee": {"id": 2, "name": "Agent"},
+        "organization": {"id": 3, "name": "Org"}, "group": {"id": 4, "name": "Group"},
+    }
+    assert not {"users", "organizations", "groups"} & compact.keys()
+    assert compact["ticket"]["custom_fields"] == [{"id": 10, "value": False}]
+    assert "fields" not in compact["ticket"]
+    assert full == {**raw, "context": compact["context"]}
+    organization = _tool_call(client, "get_organization", {"organization_id": 3}).json()["result"]
+    assert organization["structuredContent"]["data"] == {"organization": {"id": 3, "name": "Org"}}
+
+
+@pytest.mark.parametrize("tool,args,key", [
+    ("list_tickets", {}, "tickets"), ("search_tickets", {"query": "error"}, "results"),
+    ("get_view_tickets", {"view_id": 8}, "tickets"),
+])
+def test_ticket_lists_shorten_description_only_in_compact_mode(monkeypatch, tmp_path, tool, args, key):
+    client = _client(monkeypatch, tmp_path)
+    row = {"id": 123, "description": "x" * 600, "fields": [], "custom_fields": [{"id": 1, "value": None}]}
+
+    class FakeZendesk:
+        def list_tickets(self, *args, **kwargs):
+            return {key: [deepcopy(row)], "count": 1}
+
+        search_tickets = get_view_tickets = list_tickets
+
+    monkeypatch.setattr("zendesk_mcp.tools.ZendeskClient", lambda *args: FakeZendesk())
+    compact = _tool_call(client, tool, args).json()["result"]["structuredContent"]["data"]
+    full = _tool_call(client, tool, {**args, "compact": False}).json()["result"]["structuredContent"]["data"]
+    assert compact == {key: [{"id": 123, "description": "x" * 497 + "...", "custom_fields": []}], "count": 1}
+    assert full == {key: [row], "count": 1}
+
+
+def test_compact_comments_and_conversations_preserve_paging_and_full_cached_data(monkeypatch, tmp_path):
+    client = _client(monkeypatch, tmp_path)
+    comment = {
+        "id": 1, "body": "body", "plain_body": "plain", "html_body": "<p>html</p>",
+        "metadata": {"system": {"client": "sample"}, "custom": "keep"},
+        "attachments": [{"id": 2, "file_name": "example.txt", "thumbnails": [{"id": 3}]}],
+    }
+    conversation = {"events": [{"id": "e1", "content": comment}], "meta": {"has_more": True}}
+    calls = []
+
+    class FakeZendesk:
+        def get_ticket(self, ticket_id):
+            return {"ticket": {"id": ticket_id, "updated_at": "u1"}}
+
+        def get_ticket_comments(self, ticket_id, **kwargs):
+            return {"comments": [deepcopy(comment), {"id": 2, "body": "fallback"}], "count": 200}
+
+        def get_ticket_conversation_log(self, *args, **kwargs):
+            calls.append(1)
+            return deepcopy(conversation)
+
+    monkeypatch.setattr("zendesk_mcp.tools.ZendeskClient", lambda *args: FakeZendesk())
+    args = {"ticket_id": 123, "include_conversation_log": True}
+    compact = _tool_call(client, "get_ticket_comments", args).json()["result"]["structuredContent"]["data"]
+    assert compact["comments_has_more"]
+    slim = {"id": 1, "plain_body": "plain", "metadata": {"custom": "keep"},
+            "attachments": [{"id": 2, "file_name": "example.txt"}]}
+    assert compact["comments"] == [slim, {"id": 2, "body": "fallback"}]
+    assert compact["conversation_log"] == {"events": [{"id": "e1", "content": slim}], "meta": {"has_more": True}}
+    full = _tool_call(client, "get_ticket_conversation_log", {
+        "ticket_id": 123, "compact": False,
+    }).json()["result"]["structuredContent"]["data"]
+    assert full == conversation and calls == [1]
+
+
+@pytest.mark.parametrize("headers,expected", [
+    ({"Authorization": "bEaReR " + "z" * 32}, 200), ({"X-API-Key": "z" * 32}, 200),
+    ({"Authorization": "Basic junk", "X-API-Key": "z" * 32}, 401),
+    ({"Authorization": "Bearer junk", "X-API-Key": "z" * 32}, 401),
+    ({"Authorization": "", "X-API-Key": "z" * 32}, 401),
+])
+def test_authorization_takes_precedence_over_api_key_header(monkeypatch, tmp_path, headers, expected):
+    client = _client(monkeypatch, tmp_path)
+    response = client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
+    assert response.status_code == expected
+
+
+@pytest.mark.parametrize("payload,code", [
+    ([], -32600), (42, -32600), ({"jsonrpc": "2.0", "method": []}, -32600),
+    ({"jsonrpc": "2.0", "id": {}, "method": "ping"}, -32600),
+    ({"jsonrpc": "2.0", "method": "tools/call", "params": []}, -32602),
+    ({"jsonrpc": "2.0", "method": "ping", "params": None}, -32602),
+    ({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": []}}, -32602),
+    ({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "get_ticket", "arguments": []}}, -32602),
+])
+def test_rpc_rejects_invalid_request_and_param_types(monkeypatch, tmp_path, payload, code):
+    response = _mcp(_client(monkeypatch, tmp_path), payload)
+    assert response.json()["error"]["code"] == code
+
+
+@pytest.mark.parametrize("newline", ["\r", "\n"])
+def test_sse_endpoint_rejects_newlines(monkeypatch, tmp_path, newline):
+    response = _client(monkeypatch, tmp_path).get("/sse", headers={
+        "Authorization": "Bearer " + "z" * 32, "X-MCP-Endpoint": f"/mcp{newline}event: unwanted",
+    })
+    assert response.status_code == 400
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("list_tickets", {"page": True}), ("get_ticket_comments", {"ticket_id": 123, "per_page": True}),
+    ("download_attachment", {"content_url": "https://example.zendesk.com/attachments/token/abc", "max_text_chars": True}),
+])
+def test_integer_limits_reject_bool(monkeypatch, tmp_path, tool, args):
+    result = _tool_call(_client(monkeypatch, tmp_path), tool, args).json()["result"]
+    assert result["structuredContent"]["code"] == "BAD_ARGUMENTS"
+
+
+def test_audit_failure_preserves_successful_write(monkeypatch, tmp_path, caplog):
+    client = _client(monkeypatch, tmp_path)
+    (tmp_path / "audit.jsonl").mkdir()
+    updates = []
+
+    class FakeZendesk:
+        def get_ticket(self, ticket_id):
+            return {"ticket": {"id": ticket_id, "status": "open", "updated_at": "u1"}}
+
+        def update_ticket(self, ticket_id, fields):
+            updates.append(fields)
+            return {"ticket": {"id": ticket_id, "status": "pending", "updated_at": "u2"}}
+
+    monkeypatch.setattr("zendesk_mcp.tools.ZendeskClient", lambda *args: FakeZendesk())
+    result = _tool_call(client, "update_ticket_status", {
+        "ticket_id": 123, "status": "pending", "dry_run": False, "confirm": True,
+        "explicit_user_status_request": "把 123 改成 pending",
+    }).json()["result"]
+    assert result["isError"] is False and result["structuredContent"]["audit_id"] is None
+    assert updates == [{"status": "pending", "safe_update": True, "updated_stamp": "u1"}]
+    assert "Could not write Zendesk audit record" in caplog.text

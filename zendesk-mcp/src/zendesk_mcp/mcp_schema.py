@@ -7,8 +7,12 @@ STATUS_VALUES = ["new", "open", "pending", "hold", "solved"]
 PRIORITY_VALUES = ["low", "normal", "high", "urgent"]
 TYPE_VALUES = ["question", "incident", "problem", "task"]
 
-# Single source of truth for which tools never change Zendesk or server state.
-# Used for MCP tool annotations and for retrying read-only calls on network errors.
+MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+MAX_TOTAL_ATTACHMENT_BYTES = 15 * 1024 * 1024
+DEFAULT_MAX_TEXT_CHARS = 50_000
+MAX_TEXT_CHARS = 500_000
+
+# Single source of truth for annotations on tools that never change Zendesk or server state.
 READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset(
     {
         "get_ticket",
@@ -19,6 +23,7 @@ READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset(
         "list_attachments",
         "download_attachment",
         "get_user",
+        "get_organization",
         "list_views",
         "get_view_tickets",
         "list_groups",
@@ -49,6 +54,10 @@ def _base_paging_properties() -> dict[str, Any]:
     }
 
 
+_COMPACT = {"type": "boolean", "default": True, "description": "Set false for full Zendesk fields."}
+_MAX_TEXT_CHARS = {"type": "integer", "minimum": 1, "maximum": MAX_TEXT_CHARS, "default": DEFAULT_MAX_TEXT_CHARS}
+
+
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "get_ticket",
@@ -60,14 +69,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "ticket_id": {"type": "integer", "minimum": 1},
+                "compact": _COMPACT,
+                "include_context": {"type": "boolean", "default": False},
                 "include_comments": {"type": "boolean", "default": False},
                 "include_conversation_log": {"type": "boolean", "default": False},
                 "include_attachment_files": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Download ticket attachments and emit them as MCP file/image content blocks.",
+                    "description": "Download attachment text and emit binary attachments as MCP content blocks.",
                 },
                 "max_attachment_files": {"type": "integer", "minimum": 1, "maximum": 20, "default": 8},
+                "max_total_attachment_bytes": {
+                    "type": "integer", "minimum": 1,
+                    "maximum": MAX_TOTAL_ATTACHMENT_BYTES, "default": MAX_TOTAL_ATTACHMENT_BYTES,
+                },
+                "max_text_chars": _MAX_TEXT_CHARS,
                 "conversation_page_size": {"type": "integer", "minimum": 1, "maximum": 100, "default": 100},
                 "conversation_after": {"type": "string"},
                 "force_refresh": {"type": "boolean", "default": False},
@@ -81,6 +97,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "compact": _COMPACT,
                 "status": {"type": "string", "enum": STATUS_VALUES},
                 "assignee_id": {"type": "integer", "minimum": 1},
                 "sort_by": {"type": "string", "default": "updated_at"},
@@ -95,6 +112,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "compact": _COMPACT,
                 "query": {"type": "string", "minLength": 1},
                 "sort_by": {"type": "string", "default": "updated_at"},
                 "sort_order": {"type": "string", "enum": ["asc", "desc"], "default": "desc"},
@@ -113,6 +131,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "ticket_id": {"type": "integer", "minimum": 1},
+                "compact": _COMPACT,
                 "include_conversation_log": {"type": "boolean", "default": False},
                 "conversation_page_size": {"type": "integer", "minimum": 1, "maximum": 100, "default": 100},
                 "conversation_after": {"type": "string"},
@@ -133,6 +152,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "ticket_id": {"type": "integer", "minimum": 1},
+                "compact": _COMPACT,
                 "conversation_page_size": {"type": "integer", "minimum": 1, "maximum": 100, "default": 100},
                 "conversation_after": {"type": "string"},
                 "ticket_updated_at": {"type": "string"},
@@ -162,8 +182,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "download_attachment",
         "description": (
-            "Download a Zendesk attachment content_url. The MCP result includes standard image/audio "
-            "content or an embedded binary resource, plus base64 metadata for backwards compatibility. "
+            "Download a Zendesk attachment content_url. Text files return UTF-8 text. Binary files "
+            "return an image, audio, or embedded resource block. Set include_base64_in_json for legacy binary JSON. "
             "Only same-subdomain Zendesk attachment URLs are allowed. Read-only."
         ),
         "inputSchema": {
@@ -171,10 +191,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "properties": {
                 "content_url": {"type": "string", "minLength": 1},
                 "file_name": {"type": "string"},
+                "include_base64_in_json": {"type": "boolean", "default": False},
+                "max_text_chars": _MAX_TEXT_CHARS,
                 "max_bytes": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 26214400,
+                    "maximum": MAX_ATTACHMENT_BYTES,
                     "default": 10485760,
                 },
             },
@@ -191,6 +213,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "get_organization",
+        "description": "Get a Zendesk organization by ID. Read-only.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"organization_id": {"type": "integer", "minimum": 1}},
+            "required": ["organization_id"],
+        },
+    },
+    {
         "name": "list_views",
         "description": "List Zendesk views. Read-only.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -201,6 +232,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "compact": _COMPACT,
                 "view_id": {"type": "integer", "minimum": 1},
                 **_base_paging_properties(),
             },
