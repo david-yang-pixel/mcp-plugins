@@ -4,11 +4,13 @@ import copy
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from functools import partial
 from typing import Any, Callable
 
-from .log_compact import compact_log_rows
+from .log_compact import compact_log_rows, compact_trace_rows
 from .settings import Settings, get_settings
+from .sz_query import services_sql
 from .timewindow import TimeWindow, resolve_window
 
 
@@ -33,6 +35,32 @@ _CHUNK_NOTE = (
     " Long windows are split into sub-window queries and merged "
     "(count, sum, min, max, avg; percentiles and count_distinct run as one query)."
 )
+
+
+_LOG_FILTER_PROPERTIES = {
+    "service": {"type": "string", "description": "Exact service.name resource value."},
+    "attributes": {
+        "type": "object", "additionalProperties": {"type": "string"},
+        "description": "Exact string attributes, e.g. app_id or workflow_run_id.",
+    },
+    "severity": {
+        "type": ["string", "array"], "items": {"type": "string"},
+        "description": "Case-insensitive severity names, as an array or comma-separated string.",
+    },
+    "searchText": {"type": "string", "description": "Body substring."},
+    "caseSensitive": {"type": "boolean", "default": False},
+}
+_TRACE_FILTER_PROPERTIES = {
+    "minDurationMs": {"type": ["number", "string"], "description": "Minimum duration in milliseconds."},
+    "maxDurationMs": {"type": ["number", "string"], "description": "Maximum duration in milliseconds."},
+    "httpStatus": {"type": ["string", "integer"], "description": "HTTP status or class, e.g. 502 or 5xx."},
+    "httpUrlContains": {"type": "string", "description": "HTTP URL substring."},
+    "attributes": _LOG_FILTER_PROPERTIES["attributes"],
+}
+_TRACE_COMPACT_PROPERTY = {
+    "type": "boolean", "default": True,
+    "description": "Remove noisy attributes and share repeated resource maps via compaction.resourceSets.",
+}
 
 
 _BASE_TOOLS: list[dict[str, Any]] = [
@@ -81,6 +109,7 @@ _BASE_TOOLS: list[dict[str, Any]] = [
                     "type": ["integer", "string"],
                     "description": "Maximum spans, from 1 to 1000. Default: 500.",
                 },
+                "compact": _TRACE_COMPACT_PROPERTY,
             },
             "required": ["traceId"],
         },
@@ -160,9 +189,8 @@ _BASE_TOOLS: list[dict[str, Any]] = [
                 "environment": {"type": "string"},
                 "deployment": {"type": "string"},
                 "tenant": {"type": "string"},
-                "severity": {"type": "string"},
+                **_LOG_FILTER_PROPERTIES,
                 "traceId": {"type": "string"},
-                "searchText": {"type": "string"},
                 "fields": {
                     "type": ["array", "string"],
                     "items": {"type": "string"},
@@ -210,8 +238,7 @@ _BASE_TOOLS: list[dict[str, Any]] = [
                 "environment": {"type": "string"},
                 "deployment": {"type": "string"},
                 "tenant": {"type": "string"},
-                "severity": {"type": "string"},
-                "searchText": {"type": "string"},
+                **_LOG_FILTER_PROPERTIES,
                 "limit": {"type": ["integer", "string"], "description": "Default: 100."},
             },
         },
@@ -235,6 +262,8 @@ _BASE_TOOLS: list[dict[str, Any]] = [
                 "error": {"type": "boolean"},
                 "minDuration": {"type": ["integer", "string"], "description": "Nanoseconds."},
                 "maxDuration": {"type": ["integer", "string"], "description": "Nanoseconds."},
+                **_TRACE_FILTER_PROPERTIES,
+                "compact": _TRACE_COMPACT_PROPERTY,
                 "limit": {"type": ["integer", "string"], "description": "Default: 100."},
                 "offset": {"type": ["integer", "string"], "description": "Default: 0."},
             },
@@ -266,6 +295,7 @@ _BASE_TOOLS: list[dict[str, Any]] = [
                 "error": {"type": "boolean"},
                 "minDuration": {"type": ["integer", "string"]},
                 "maxDuration": {"type": ["integer", "string"]},
+                **_TRACE_FILTER_PROPERTIES,
                 "limit": {"type": ["integer", "string"], "description": "Default: 100."},
             },
         },
@@ -348,6 +378,7 @@ _SIGNALS = {
             "name": "name",
             "operation": "name",
             "duration_nano": "duration_nano",
+            "duration_ms": "(duration_nano / 1000000)",
             "has_error": "has_error",
             "status_code_string": "status_code_string",
             "response_status_code": "response_status_code",
@@ -407,12 +438,22 @@ class ChunkSpec:
 
 
 @dataclass
+class ScanSpec:
+    build_sql: Callable[[bool, int], str]  # exclusive_end, remaining row limit
+    limit: int
+
+
+@dataclass
 class StructuredPlan:
     tool: str
     args: list[str]
     window: TimeWindow
     chunk: ChunkSpec | None = None
     chunk_unavailable_reason: str | None = None
+    scan: ScanSpec | None = None
+    time_series_limit: int | None = None
+    duration_divisor: int | None = None
+    response_budget: int | None = None
     postprocess: Callable[[Any], tuple[Any, dict[str, Any]]] | None = field(default=None, repr=False)
 
 
@@ -446,7 +487,8 @@ def _bool_arg(value: Any, field_name: str, default: bool) -> bool:
 def _sql_literal(value: str) -> str:
     if len(value) > 4096:
         raise ValueError("query value must not exceed 4096 characters")
-    return value.replace("\\", "\\\\").replace("'", "\\'")
+    # Keep literal braces separate from the query runner’s time placeholders.
+    return value.replace("\\", "\\\\").replace("'", "\\'").replace("{", "\\x7b").replace("\x00", "\\0")
 
 
 def _signal_config(value: Any) -> tuple[str, dict[str, Any]]:
@@ -524,6 +566,37 @@ def _validate_trace_id(value: Any) -> str:
     return trace_id.lower()
 
 
+def _attribute_filters(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, dict) or len(value) > 16:
+        raise ValueError("attributes must be an object with up to 16 string values")
+    filters = []
+    if not all(isinstance(name, str) and isinstance(match, str) for name, match in value.items()):
+        raise ValueError("attributes must have string keys and values")
+    for name, match in sorted(value.items()):
+        if not _FIELD_RE.fullmatch(name) or len(name) > 128:
+            raise ValueError("attribute keys must be safe field names up to 128 characters")
+        literal = _sql_literal(match)
+        if not literal:
+            filters.append(f"mapContains(attributes_string, '{name}')")
+        filters.append(f"attributes_string['{name}'] = '{literal}'")
+    return filters
+
+
+def _severity_filter(value: Any) -> str | None:
+    if value in (None, "", []):
+        return None
+    values = value.split(",") if isinstance(value, str) else value
+    if not isinstance(values, list) or len(values) > 32 or not all(isinstance(v, str) for v in values):
+        raise ValueError("severity must be a comma-separated string or an array of severity names")
+    names = sorted({v.strip().lower() for v in values if v.strip()})
+    if not names:
+        raise ValueError("severity must contain a severity name")
+    literals = ", ".join(f"'{_sql_literal(name)}'" for name in names)
+    return f"lower(severity_text) IN ({literals})"
+
+
 def _log_filters(
     arguments: dict[str, Any],
     *,
@@ -535,7 +608,7 @@ def _log_filters(
         ("environment", "resources_string['deployment.environment']"),
         ("deployment", "resources_string['k8s.deployment.name']"),
         ("tenant", "attributes_string['tenant_id']"),
-        ("severity", "severity_text"),
+        ("service", "resources_string['service.name']"),
     )
     for argument_name, expression in exact_filters:
         value = arguments.get(argument_name)
@@ -543,10 +616,42 @@ def _log_filters(
             where.append(f"{expression} = '{_sql_literal(str(value))}'")
     if arguments.get("traceId") not in (None, ""):
         where.append(f"trace_id = '{_validate_trace_id(arguments['traceId'])}'")
+    severity = _severity_filter(arguments.get("severity"))
+    if severity is not None:
+        where.append(severity)
+    where.extend(_attribute_filters(arguments.get("attributes")))
     search_text = arguments.get("searchText")
+    case_sensitive = _bool_arg(arguments.get("caseSensitive"), "caseSensitive", False)
     if search_text not in (None, ""):
-        where.append(f"body LIKE '%{_sql_literal(str(search_text))}%'")
+        position = "position" if case_sensitive else "positionCaseInsensitive"
+        where.append(f"{position}(body, '{_sql_literal(str(search_text))}') > 0")
     return where
+
+
+def _milliseconds_as_nanoseconds(value: Any, field_name: str, *, minimum: bool) -> int | None:
+    if value in (None, ""):
+        return None
+    try:
+        ms = Decimal(str(value))
+        if not ms.is_finite() or not 0 <= ms <= Decimal("18446744073709.551615"):
+            raise InvalidOperation
+        rounding = ROUND_CEILING if minimum else ROUND_FLOOR
+        return int((ms * 1_000_000).to_integral_value(rounding=rounding))
+    except InvalidOperation as exc:
+        raise ValueError(f"{field_name} must be a non-negative millisecond duration within UInt64 range") from exc
+
+
+def _http_status_filter(value: Any) -> str | None:
+    if value in (None, ""):
+        return None
+    status = str(value).strip().lower()
+    expression = "toUInt16OrNull(toString(response_status_code))"
+    if re.fullmatch(r"[1-5][0-9]{2}", status):
+        return f"{expression} = {status}"
+    if re.fullmatch(r"[1-5]xx", status):
+        first = int(status[0]) * 100
+        return f"{expression} BETWEEN {first} AND {first + 99}"
+    raise ValueError("httpStatus must be a three-digit HTTP status or a class such as 5xx")
 
 
 def _trace_filters(
@@ -573,12 +678,18 @@ def _trace_filters(
         if not isinstance(arguments["error"], bool):
             raise ValueError("error must be a boolean")
         where.append(f"has_error = {'true' if arguments['error'] else 'false'}")
-    minimum = _non_negative_int(arguments.get("minDuration"), "minDuration")
-    maximum = _non_negative_int(arguments.get("maxDuration"), "maxDuration")
-    if minimum is not None:
-        where.append(f"duration_nano >= {minimum}")
-    if maximum is not None:
-        where.append(f"duration_nano <= {maximum}")
+    for bound, operator, minimum in (("minDuration", ">=", True), ("maxDuration", "<=", False)):
+        ns = _non_negative_int(arguments.get(bound), bound)
+        ms_field = bound + "Ms"
+        ms = _milliseconds_as_nanoseconds(arguments.get(ms_field), ms_field, minimum=minimum)
+        where.extend(f"duration_nano {operator} {value}" for value in (ns, ms) if value is not None)
+    status = _http_status_filter(arguments.get("httpStatus"))
+    if status is not None:
+        where.append(status)
+    url = arguments.get("httpUrlContains")
+    if url not in (None, ""):
+        where.append(f"position(http_url, '{_sql_literal(str(url))}') > 0")
+    where.extend(_attribute_filters(arguments.get("attributes")))
     return where
 
 
@@ -674,7 +785,7 @@ def _aggregate_sql(
     limit = chunk_row_limit if chunk_row_limit is not None else _bounded_int(arguments.get("limit"), 100)
     group_clause = f" GROUP BY {', '.join(group_aliases)}" if group_aliases else ""
     order_clause = (
-        " ORDER BY bucket ASC" if request_type == "time_series" else f" ORDER BY {order_column} DESC"
+        " ORDER BY bucket DESC" if request_type == "time_series" else f" ORDER BY {order_column} DESC"
     )
     return (
         f"SELECT {', '.join(select_parts)} FROM {config['table']} "
@@ -710,7 +821,7 @@ def _aggregate_plan_chunk(
             merge_ops={"__sum": "sum", "__count": "sum"} if merge_op is None else {"value": merge_op},
             finalize="avg" if merge_op is None else None,
             sort_column="bucket" if request_type == "time_series" else "value",
-            sort_desc=request_type != "time_series",
+            sort_desc=True,
             limit=_bounded_int(arguments.get("limit"), 100),
             row_limit=row_limit,
         ),
@@ -801,7 +912,7 @@ def _metric_query_sql(
 
     group_clause = f" GROUP BY {', '.join(group_aliases)}" if group_aliases else ""
     order_clause = (
-        " ORDER BY bucket ASC" if request_type == "time_series" else f" ORDER BY {order_column} DESC"
+        " ORDER BY bucket DESC" if request_type == "time_series" else f" ORDER BY {order_column} DESC"
     )
     limit = chunk_row_limit if chunk_row_limit is not None else _bounded_int(arguments.get("limit"), 100)
     return (
@@ -838,7 +949,7 @@ def _metric_plan_chunk(arguments: dict[str, Any], row_limit: int) -> ChunkSpec:
         merge_ops=merge_ops,
         finalize=finalize,
         sort_column="bucket" if request_type == "time_series" else "value",
-        sort_desc=request_type != "time_series",
+        sort_desc=True,
         limit=_bounded_int(arguments.get("limit"), 100),
         row_limit=row_limit,
     )
@@ -895,6 +1006,44 @@ def _log_select_columns(value: Any) -> str:
     return ", ".join(columns)
 
 
+def _time_series_limit(arguments: dict[str, Any]) -> int | None:
+    if _request_type(arguments) == "time_series":
+        return _bounded_int(arguments.get("limit"), 100)
+    return None
+
+
+def _trace_postprocess(arguments: dict[str, Any], settings: Settings):
+    if _bool_arg(arguments.get("compact"), "compact", True):
+        return partial(
+            compact_trace_rows, denylist=settings.log_compact_denyset,
+            max_chars=max(200, settings.log_max_field_chars),
+        )
+    return None
+
+
+def _search_plan(
+    tool_name: str, arguments: dict[str, Any], win: TimeWindow, *,
+    signal: str, columns: str, filters: Callable[..., list[str]], pruning: bool,
+    postprocess: Callable[[Any], tuple[Any, dict[str, Any]]] | None,
+    response_budget: int | None = None,
+) -> StructuredPlan:
+    limit = _bounded_int(arguments.get("limit"), 100)
+    offset = _non_negative_int(arguments.get("offset"), "offset", 0, maximum=100000)
+
+    def build_sql(exclusive_end: bool, row_limit: int) -> str:
+        where = filters(arguments, pruning=pruning, exclusive_end=exclusive_end)
+        return (
+            f"SELECT {columns} FROM {_SIGNALS[signal]['table']} "
+            f"WHERE {' AND '.join(where)} ORDER BY timestamp DESC LIMIT {row_limit} OFFSET {offset}"
+        )
+
+    return StructuredPlan(
+        tool_name, ["query", build_sql(False, limit), *win.sz_args()], win,
+        scan=ScanSpec(build_sql, limit) if offset == 0 and win.hours > 24 else None,
+        postprocess=postprocess, response_budget=response_budget,
+    )
+
+
 def _settings(settings: Settings | None) -> Settings:
     return settings if settings is not None else get_settings()
 
@@ -925,24 +1074,16 @@ def build_structured_plan(
         if environment:
             args.extend(["--env", str(environment)])
 
-        def services_sql(exclusive_end: bool) -> str:
+        def chunk_sql(exclusive_end: bool) -> str:
             where = [_time_filter("logs", pruning=pruning, exclusive_end=exclusive_end)]
             if environment:
                 where.append(
                     f"resources_string['deployment.environment'] = '{_sql_literal(str(environment))}'"
                 )
-            return (
-                "SELECT resources_string['k8s.deployment.name'] AS deployment, "
-                "resources_string['service.name'] AS service, "
-                "resources_string['deployment.environment'] AS environment, "
-                "count(*) AS log_count "
-                f"FROM signoz_logs.distributed_logs_v2 WHERE {' AND '.join(where)} "
-                "GROUP BY deployment, service, environment ORDER BY log_count DESC "
-                f"LIMIT {row_limit}"
-            )
+            return services_sql(where, row_limit)
 
         chunk = ChunkSpec(
-            build_sql=services_sql,
+            build_sql=chunk_sql,
             key_columns=("deployment", "service", "environment"),
             merge_ops={"log_count": "sum"},
             finalize=None,
@@ -962,14 +1103,18 @@ def build_structured_plan(
         sql = (
             "SELECT toString(timestamp) AS timestamp_utc, trace_id, span_id, parent_span_id, "
             "serviceName AS service, name AS operation, kind_string AS span_kind, "
-            "duration_nano, has_error, status_code_string, status_message, "
+            "duration_nano, duration_nano / 1000000 AS duration_ms, "
+            "has_error, status_code_string, status_message, "
             "http_method, http_url, response_status_code, attributes_string, resources_string "
             "FROM signoz_traces.distributed_signoz_index_v3 "
             f"WHERE {_time_filter('traces', pruning=pruning)} "
             f"AND trace_id = '{trace_id.lower()}' "
             f"ORDER BY timestamp ASC LIMIT {limit}"
         )
-        return StructuredPlan(tool_name, ["query", sql, *win.sz_args()], win)
+        return StructuredPlan(
+            tool_name, ["query", sql, *win.sz_args()], win,
+            postprocess=_trace_postprocess(arguments, cfg),
+        )
 
     if tool_name == "signoz_list_metrics":
         win = window("1h")
@@ -1065,10 +1210,6 @@ def build_structured_plan(
         )
 
     if tool_name == "signoz_search_logs":
-        win = window("1h")
-        limit = _bounded_int(arguments.get("limit"), 100)
-        offset = _non_negative_int(arguments.get("offset"), "offset", 0, maximum=100000)
-        columns = _log_select_columns(arguments.get("fields"))
         compact = _bool_arg(arguments.get("compact"), "compact", True)
         max_chars = _bounded_int(
             arguments.get("maxFieldChars"),
@@ -1077,19 +1218,17 @@ def build_structured_plan(
             maximum=100000,
             field_name="maxFieldChars",
         )
-        sql = (
-            f"SELECT {columns} "
-            "FROM signoz_logs.distributed_logs_v2 "
-            f"WHERE {' AND '.join(_log_filters(arguments, pruning=pruning))} "
-            f"ORDER BY timestamp DESC LIMIT {limit} OFFSET {offset}"
-        )
         postprocess = (
-            partial(compact_log_rows, denylist=cfg.log_compact_denyset, max_chars=max_chars)
-            if compact
-            else None
+            partial(
+                compact_log_rows, denylist=cfg.log_compact_denyset, max_chars=max_chars,
+            )
+            if compact else None
         )
-        return StructuredPlan(
-            tool_name, ["query", sql, *win.sz_args()], win, postprocess=postprocess
+        return _search_plan(
+            tool_name, arguments, window("1h"), signal="logs",
+            columns=_log_select_columns(arguments.get("fields")),
+            filters=_log_filters, pruning=pruning, postprocess=postprocess,
+            response_budget=cfg.log_max_response_chars if compact else None,
         )
 
     if tool_name == "signoz_aggregate_logs":
@@ -1101,21 +1240,20 @@ def build_structured_plan(
         return StructuredPlan(
             tool_name, ["query", sql, *win.sz_args()], win,
             chunk=chunk, chunk_unavailable_reason=reason,
+            time_series_limit=_time_series_limit(arguments),
         )
 
     if tool_name == "signoz_search_traces":
-        win = window("1h")
-        limit = _bounded_int(arguments.get("limit"), 100)
-        offset = _non_negative_int(arguments.get("offset"), "offset", 0, maximum=100000)
-        sql = (
-            "SELECT toString(timestamp) AS timestamp_utc, trace_id, span_id, parent_span_id, "
-            "serviceName AS service, name AS operation, duration_nano, has_error, "
-            "status_code_string, response_status_code, attributes_string, resources_string "
-            "FROM signoz_traces.distributed_signoz_index_v3 "
-            f"WHERE {' AND '.join(_trace_filters(arguments, pruning=pruning))} "
-            f"ORDER BY timestamp DESC LIMIT {limit} OFFSET {offset}"
+        columns = (
+            "toString(timestamp) AS timestamp_utc, trace_id, span_id, parent_span_id, "
+            "serviceName AS service, name AS operation, duration_nano, "
+            "duration_nano / 1000000 AS duration_ms, has_error, status_code_string, "
+            "http_method, http_url, response_status_code, attributes_string, resources_string"
         )
-        return StructuredPlan(tool_name, ["query", sql, *win.sz_args()], win)
+        return _search_plan(
+            tool_name, arguments, window("1h"), signal="traces", columns=columns,
+            filters=_trace_filters, pruning=pruning, postprocess=_trace_postprocess(arguments, cfg),
+        )
 
     if tool_name == "signoz_aggregate_traces":
         win = window("1h")
@@ -1123,9 +1261,17 @@ def build_structured_plan(
         chunk, reason = _aggregate_plan_chunk(
             "traces", arguments, _trace_filters, pruning=pruning, row_limit=row_limit
         )
+        aggregation, _, operand = _aggregation_expression("traces", arguments)
+        duration_divisor = None
+        if aggregation != "count_distinct":
+            if operand == "duration_nano":
+                duration_divisor = 1_000_000
+            elif operand == _SIGNALS["traces"]["intrinsic"]["duration_ms"]:
+                duration_divisor = 1
         return StructuredPlan(
             tool_name, ["query", sql, *win.sz_args()], win,
             chunk=chunk, chunk_unavailable_reason=reason,
+            time_series_limit=_time_series_limit(arguments), duration_divisor=duration_divisor,
         )
 
     if tool_name == "signoz_query_metrics":
@@ -1134,6 +1280,7 @@ def build_structured_plan(
         return StructuredPlan(
             tool_name, ["query", sql, *win.sz_args()], win,
             chunk=_metric_plan_chunk(arguments, row_limit),
+            time_series_limit=_time_series_limit(arguments),
         )
 
     raise ValueError(f"unknown structured tool: {tool_name}")

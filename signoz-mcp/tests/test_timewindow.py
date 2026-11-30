@@ -124,3 +124,23 @@ def test_split_window_exact_boundaries():
 
     assert len(pieces) == 2
     assert pieces[-1][1] == _utc(2026, 10, 3)
+
+
+def test_windows_payload_reports_total_when_truncated():
+    from signoz_mcp.timewindow import windows_payload
+
+    pieces = split_window(_utc(2026, 10, 1), _utc(2026, 10, 4), 24)
+    assert windows_payload(pieces, 1) == {
+        "windows": [{"start": "2026-10-01T00:00:00Z", "end": "2026-10-02T00:00:00Z"}],
+        "windowsTruncated": True, "totalWindows": 3,
+    }
+    assert set(windows_payload(pieces, 3)) == {"windows"}
+
+
+def test_only_full_utc_days_over_five_minutes_old_are_historical():
+    from signoz_mcp.timewindow import is_historical_day
+
+    start, end = _utc(2026, 10, 1), _utc(2026, 10, 2)
+    assert is_historical_day(start, end, _utc(2026, 10, 2, 0, 6))
+    assert not is_historical_day(start, end, _utc(2026, 10, 2, 0, 5))
+    assert not is_historical_day(_utc(2026, 10, 1, 1), end, _utc(2026, 10, 3))

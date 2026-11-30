@@ -5,6 +5,7 @@ description = "Read-only SigNoz MCP with structured diagnostics and a raw sz esc
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
+    "httpx>=0.27",
     "pydantic-settings>=2.11,<2.14; python_version < '3.10'",
     "pydantic-settings>=2.14.2; python_version >= '3.10'",
     "uvicorn[standard]>=0.30",
@@ -12,7 +13,6 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "httpx>=0.27",
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
 ]

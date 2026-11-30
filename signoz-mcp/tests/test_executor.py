@@ -43,7 +43,7 @@ async def test_thirty_day_count_is_split_into_daily_queries_and_summed():
     )
     calls = []
 
-    async def run_chunk(args, _settings):
+    async def run_chunk(args, _settings, **kwargs):
         calls.append(args)
         return {"success": True, "data": [{"value": "10"}]}
 
@@ -88,7 +88,7 @@ async def test_relative_long_window_is_chunked_from_now():
     plan = build_structured_plan("signoz_list_services", {"timeRange": "3d"}, settings=settings)
     calls = []
 
-    async def run_chunk(args, _settings):
+    async def run_chunk(args, _settings, **kwargs):
         calls.append(args)
         return {
             "success": True,
@@ -158,7 +158,7 @@ async def test_grouped_merge_sorts_and_applies_user_limit_and_flags_row_cap():
         settings=settings,
     )
 
-    async def run_chunk(args, _settings):
+    async def run_chunk(args, _settings, **kwargs):
         return {
             "success": True,
             "data": [{"k8s.deployment.name": "a", "value": 1}, {"k8s.deployment.name": "b", "value": 2}],
@@ -178,7 +178,7 @@ async def test_chunk_timeout_returns_partial_result_and_smaller_windows():
     )
     calls = []
 
-    async def run_chunk(args, _settings):
+    async def run_chunk(args, _settings, **kwargs):
         calls.append(args)
         if _start_of(args) == "2026-10-03T00:00:00Z":
             return {"success": False, "code": "SZ_TIMEOUT", "error": "sz timed out after 60s"}
@@ -189,13 +189,14 @@ async def test_chunk_timeout_returns_partial_result_and_smaller_windows():
     assert payload["success"] is False
     assert payload["code"] == "SZ_TIMEOUT"
     assert "2026-10-03T00:00:00Z" in payload["error"]
-    assert len(calls) == 3  # stops scheduling after the first failure
-    assert payload["partial"]["data"] == [{"value": 8}]
+    assert len(calls) == 30
+    assert payload["partial"]["data"] == [{"value": 116}]
     assert payload["partial"]["completedWindows"] == [
-        {"start": "2026-10-01T00:00:00Z", "end": "2026-10-03T00:00:00Z"}
+        {"start": "2026-10-01T00:00:00Z", "end": "2026-10-03T00:00:00Z"},
+        {"start": "2026-10-04T00:00:00Z", "end": "2026-10-31T00:00:00Z"},
     ]
     assert payload["partial"]["remainingWindows"] == [
-        {"start": "2026-10-03T00:00:00Z", "end": "2026-10-31T00:00:00Z"}
+        {"start": "2026-10-03T00:00:00Z", "end": "2026-10-04T00:00:00Z"}
     ]
     suggestion = payload["suggestion"]
     assert suggestion["maxHours"] == 12
@@ -211,9 +212,9 @@ async def test_total_budget_timeout_cancels_remaining_chunks():
     )
     cancelled = 0
 
-    async def run_chunk(args, _settings):
+    async def run_chunk(args, _settings, **kwargs):
         nonlocal cancelled
-        if _start_of(args) in {"2026-10-01T00:00:00Z", "2026-10-02T00:00:00Z"}:
+        if _start_of(args) in {"2026-10-29T00:00:00Z", "2026-10-30T00:00:00Z"}:
             return {"success": True, "data": [{"value": 1}]}
         try:
             await asyncio.sleep(10)
@@ -229,7 +230,7 @@ async def test_total_budget_timeout_cancels_remaining_chunks():
     assert payload["partial"]["data"] == [{"value": 2}]
     assert payload["chunking"]["completed"] == 2
     assert cancelled == 2
-    assert payload["suggestion"]["windows"][0]["start"] == "2026-10-03T00:00:00Z"
+    assert payload["suggestion"]["windows"][0]["start"] == "2026-10-01T00:00:00Z"
     assert re.search(r"at most \d+h", payload["suggestion"]["message"])
 
 
@@ -238,7 +239,7 @@ async def test_non_timeout_chunk_failure_has_no_suggestion():
     settings = _settings()
     plan = build_structured_plan("signoz_aggregate_logs", THIRTY_DAYS, settings=settings)
 
-    async def run_chunk(args, _settings):
+    async def run_chunk(args, _settings, **kwargs):
         return {"success": False, "code": "SZ_NONZERO", "error": "SigNoz query error: bad"}
 
     payload = await execute_plan(plan, settings, run_single=_never, run_chunk=run_chunk, now=NOW)
@@ -253,7 +254,7 @@ async def test_single_query_timeout_includes_window_and_suggestion():
     settings = _settings()
     plan = build_structured_plan(
         "signoz_search_logs",
-        {"start": "2026-10-01T00:00:00Z", "end": "2026-10-08T00:00:00Z"},
+        {"start": "2026-10-01T00:00:00Z", "end": "2026-10-08T00:00:00Z", "offset": 1},
         settings=settings,
     )
 
@@ -320,13 +321,13 @@ async def test_chunk_runner_exception_is_reported_not_treated_as_budget_timeout(
     settings = _settings(SIGNOZ_MCP_CHUNK_CONCURRENCY=1)
     plan = build_structured_plan("signoz_aggregate_logs", THIRTY_DAYS, settings=settings)
 
-    async def run_chunk(args, _settings):
-        raise RuntimeError("spawn exploded")
+    async def run_chunk(args, _settings, **kwargs):
+        raise RuntimeError("query exploded")
 
     payload = await execute_plan(plan, settings, run_single=_never, run_chunk=run_chunk, now=NOW)
 
     assert payload["code"] == "SZ_FAILED"
-    assert "spawn exploded" in payload["error"]
+    assert "query exploded" in payload["error"]
 
 
 def test_deployed_budgets_return_before_a_60s_proxy_timeout():
@@ -338,7 +339,119 @@ def test_deployed_budgets_return_before_a_60s_proxy_timeout():
         "environment"
     ]
     settings = Settings(SIGNOZ_MCP_API_KEY="x" * 32, **env)
-    kill_grace = 5  # sz_runner._kill_process waits up to 5s after cancelling sz
-    assert settings.total_timeout_seconds + kill_grace < 60
-    assert settings.timeout_seconds + kill_grace < 60
-    assert settings.timeout_seconds <= settings.total_timeout_seconds
+    assert settings.timeout_seconds <= settings.total_timeout_seconds < 60
+
+
+@pytest.mark.parametrize("tool", ["signoz_search_logs", "signoz_search_traces"])
+async def test_search_scans_newest_windows_sequentially_and_stops_at_limit(tool):
+    settings = _settings()
+    args = {"timeRange": "4d", "limit": 2, "compact": False}
+    plan = build_structured_plan(tool, args, settings=settings)
+    calls = []
+
+    async def run_chunk(argv, _settings, *, remaining, historical):
+        calls.append((_start_of(argv), argv[1], remaining, historical))
+        return {"success": True, "data": [{"id": len(calls)}]}
+
+    payload = await execute_plan(plan, settings, run_single=_never, run_chunk=run_chunk, now=NOW)
+    assert payload["success"] is True
+    assert payload["data"] == [{"id": 1}, {"id": 2}]
+    assert payload["chunking"]["stoppedEarly"] is True
+    recent, previous = calls
+    assert recent[0] == "2026-11-02T00:00:00Z" and previous[0] == "2026-11-01T00:00:00Z"
+    assert "timestamp <=" in recent[1] and "LIMIT 2 OFFSET 0" in recent[1]
+    assert "timestamp < " in previous[1] and "LIMIT 1 OFFSET 0" in previous[1]
+    assert 0 < previous[2] <= recent[2] <= settings.total_timeout_seconds
+    assert (recent[3], previous[3]) == (False, True)
+    for single_args in ({"offset": 1}, {"timeRange": "24h"}):
+        assert build_structured_plan(tool, {**args, **single_args}, settings=settings).scan is None
+
+
+async def test_search_keeps_partial_rows_and_failed_window_after_early_stop():
+    settings = _settings()
+    plan = build_structured_plan("signoz_search_logs", {"timeRange": "4d", "limit": 1}, settings=settings)
+
+    async def run_chunk(argv, _settings, **kwargs):
+        if _start_of(argv) == "2026-11-02T00:00:00Z":
+            return {"success": False, "code": "SZ_NONZERO", "error": "failed"}
+        return {"success": True, "data": [{"body": "previous day"}]}
+
+    payload = await execute_plan(plan, settings, run_single=_never, run_chunk=run_chunk, now=NOW)
+    assert payload["success"] is False
+    assert payload["partial"]["compaction"]["compact"] is True
+    assert payload["partial"]["data"] == [{"body": "previous day"}]
+    assert payload["partial"]["remainingWindows"] == [
+        {"start": "2026-11-02T00:00:00Z", "end": "2026-11-02T12:00:00Z"},
+    ]
+
+
+async def test_transient_chunk_error_retries_once_with_less_time():
+    settings = _settings(SIGNOZ_MCP_CHUNK_CONCURRENCY=1)
+    plan = build_structured_plan("signoz_aggregate_logs", {"timeRange": "3d"}, settings=settings)
+    attempts = []
+
+    async def run_chunk(argv, _settings, *, remaining, historical):
+        attempts.append((_start_of(argv), remaining))
+        if len(attempts) <= 2:
+            return {"success": False, "code": "SZ_NONZERO", "error": "HTTP 503", "retryable": True}
+        return {"success": True, "data": [{"value": 1}]}
+
+    payload = await execute_plan(plan, settings, run_single=_never, run_chunk=run_chunk, now=NOW)
+    assert attempts[0][0] == attempts[1][0] == "2026-11-02T00:00:00Z"
+    assert 0 < attempts[1][1] < attempts[0][1]
+    assert len(attempts) == 5
+    assert payload["partial"]["data"] == [{"value": 3}]
+
+
+@pytest.mark.parametrize("tool, extra", [
+    ("signoz_aggregate_logs", {}), ("signoz_aggregate_traces", {}),
+    ("signoz_query_metrics", {"metricName": "requests"}),
+])
+async def test_single_time_series_preserves_latest_buckets_and_returns_ascending(tool, extra):
+    settings = _settings()
+    plan = build_structured_plan(tool, {**extra, "timeRange": "24h", "requestType": "time_series"}, settings=settings)
+
+    async def run_single(argv, _settings):
+        assert "ORDER BY bucket DESC LIMIT 100" in argv[1]
+        return {"success": True, "data": [{"bucket": str(i), "value": 1} for i in range(287, 187, -1)]}
+
+    payload = await execute_plan(plan, settings, run_single=run_single, run_chunk=_never, now=NOW)
+    assert payload["truncated"] is True
+    assert [row["bucket"] for row in payload["data"]] == [str(i) for i in range(188, 288)]
+
+
+async def test_merged_time_series_keeps_latest_buckets_and_adds_duration_ms():
+    settings = _settings()
+    plan = build_structured_plan(
+        "signoz_aggregate_traces",
+        {"timeRange": "3d", "requestType": "time_series", "aggregation": "avg",
+         "aggregateOn": "duration_nano", "limit": 2},
+        settings=settings,
+    )
+
+    async def run_chunk(argv, _settings, **kwargs):
+        assert "ORDER BY bucket DESC" in argv[1]
+        return {"success": True, "data": [{"bucket": _start_of(argv), "__sum": 5_000_000, "__count": 2}]}
+
+    payload = await execute_plan(plan, settings, run_single=_never, run_chunk=run_chunk, now=NOW)
+    assert payload["truncated"] is True
+    assert payload["data"] == [
+        {"bucket": "2026-11-01T00:00:00Z", "value": 2_500_000, "duration_ms": 2.5},
+        {"bucket": "2026-11-02T00:00:00Z", "value": 2_500_000, "duration_ms": 2.5},
+    ]
+
+
+async def test_log_budget_counts_full_structured_result():
+    import json
+
+    settings = _settings(SIGNOZ_MCP_LOG_MAX_RESPONSE_CHARS=1024)
+    plan = build_structured_plan("signoz_search_logs", {}, settings=settings)
+
+    async def run_single(argv, _settings):
+        return {"success": True, "data": [{"body": '测"\n' * 60, "id": i} for i in range(10)]}
+
+    payload = await execute_plan(plan, settings, run_single=run_single, run_chunk=_never, now=NOW)
+    assert 0 < len(payload["data"]) < 10
+    assert payload["data"][0]["id"] == 0
+    assert payload["compaction"]["truncatedRows"] == 10 - len(payload["data"])
+    assert len(json.dumps(payload, ensure_ascii=False)) <= 1024

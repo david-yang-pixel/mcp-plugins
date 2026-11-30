@@ -16,11 +16,13 @@ class Settings(BaseSettings):
     api_key: str = Field(default="", validation_alias="SIGNOZ_MCP_API_KEY")
     host: str = Field(default="127.0.0.1", validation_alias="SIGNOZ_MCP_HOST")
     port: int = Field(default=8098, validation_alias="SIGNOZ_MCP_PORT")
-    sz_path: str = Field(default="sz", validation_alias="SIGNOZ_MCP_SZ_PATH")
     timeout_seconds: float = Field(default=35.0, validation_alias="SIGNOZ_MCP_TIMEOUT_SECONDS")
     max_concurrent_runs: int = Field(default=4, validation_alias="SIGNOZ_MCP_MAX_CONCURRENT_RUNS")
     cache_ttl_seconds: float = Field(default=300.0, validation_alias="SIGNOZ_MCP_CACHE_TTL_SECONDS")
     cache_max_entries: int = Field(default=128, validation_alias="SIGNOZ_MCP_CACHE_MAX_ENTRIES")
+    history_cache_ttl_seconds: float = Field(
+        default=120.0, validation_alias="SIGNOZ_MCP_HISTORY_CACHE_TTL_SECONDS",
+    )
     cacheable_commands: str = Field(
         default="services,schema",
         validation_alias="SIGNOZ_MCP_CACHEABLE_COMMANDS",
@@ -62,6 +64,9 @@ class Settings(BaseSettings):
         validation_alias="SIGNOZ_MCP_LOG_COMPACT_DENYLIST",
     )
     log_max_field_chars: int = Field(default=4000, validation_alias="SIGNOZ_MCP_LOG_MAX_FIELD_CHARS")
+    log_max_response_chars: int = Field(
+        default=50_000, validation_alias="SIGNOZ_MCP_LOG_MAX_RESPONSE_CHARS", ge=1024,
+    )
     signoz_url: str = Field(default="", validation_alias="SIGNOZ_URL")
     signoz_api_key: str = Field(default="", validation_alias="SIGNOZ_API_KEY")
 

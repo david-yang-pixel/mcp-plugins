@@ -41,14 +41,20 @@ def _audit_lines(caplog) -> list[dict]:
 
 @pytest.fixture
 def audit_caplog(caplog):
-    caplog.set_level(logging.INFO, logger=AUDIT_LOGGER)
-    return caplog
+    logger = logging.getLogger(AUDIT_LOGGER)
+    previous = logger.propagate
+    try:
+        logger.propagate = True
+        caplog.set_level(logging.INFO, logger=AUDIT_LOGGER)
+        yield caplog
+    finally:
+        logger.propagate = previous
 
 
 def test_successful_sz_run_emits_one_audit_line(monkeypatch, audit_caplog):
     client = TestClient(_app(monkeypatch))
 
-    async def fake_run_sz(args, settings):
+    async def fake_run_sz(args, settings, **kwargs):
         return {"success": True, "data": [{"body": "secret log body"}]}
 
     monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run_sz)
@@ -72,7 +78,7 @@ def test_successful_sz_run_emits_one_audit_line(monkeypatch, audit_caplog):
 def test_structured_tool_logs_only_allowlisted_values(monkeypatch, audit_caplog):
     client = TestClient(_app(monkeypatch))
 
-    async def fake_run_sz(args, settings):
+    async def fake_run_sz(args, settings, **kwargs):
         return {"success": True, "data": []}
 
     monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run_sz)
@@ -106,7 +112,7 @@ def test_structured_tool_logs_only_allowlisted_values(monkeypatch, audit_caplog)
 def test_service_value_is_logged_for_traces(monkeypatch, audit_caplog):
     client = TestClient(_app(monkeypatch))
 
-    async def fake_run_sz(args, settings):
+    async def fake_run_sz(args, settings, **kwargs):
         return {"success": True, "data": []}
 
     monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run_sz)
@@ -132,7 +138,7 @@ def test_bad_arguments_are_logged_as_failed_with_code(monkeypatch, audit_caplog)
 def test_sz_failure_code_is_logged(monkeypatch, audit_caplog):
     client = TestClient(_app(monkeypatch))
 
-    async def fake_run_sz(args, settings):
+    async def fake_run_sz(args, settings, **kwargs):
         return {"success": False, "code": "SZ_NONZERO", "error": "upstream said tenant-xyz"}
 
     monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run_sz)
@@ -164,7 +170,7 @@ def test_non_tool_methods_do_not_emit_audit(monkeypatch, audit_caplog):
 def test_unexpected_exception_is_logged_and_still_raised(monkeypatch, audit_caplog):
     client = TestClient(_app(monkeypatch))
 
-    async def broken_run_sz(args, settings):
+    async def broken_run_sz(args, settings, **kwargs):
         raise RuntimeError("boom with secret detail")
 
     monkeypatch.setattr("signoz_mcp.app.run_sz", broken_run_sz)
@@ -178,7 +184,7 @@ def test_unexpected_exception_is_logged_and_still_raised(monkeypatch, audit_capl
 def test_audit_failure_never_breaks_tool_call(monkeypatch):
     client = TestClient(_app(monkeypatch))
 
-    async def fake_run_sz(args, settings):
+    async def fake_run_sz(args, settings, **kwargs):
         return {"success": True, "data": [{"ok": True}]}
 
     def exploding_info(*args, **kwargs):
@@ -202,9 +208,10 @@ def test_configure_audit_logging_writes_json_to_stdout(capsys):
 
     saved = (list(audit_logger.handlers), audit_logger.level, audit_logger.propagate)
     try:
+        audit_logger.handlers.clear()
         configure_audit_logging()
         configure_audit_logging()  # idempotent: still exactly one stdout handler
-        assert len(audit_logger.handlers) == len(saved[0]) + 1
+        assert len(audit_logger.handlers) == 1
         emit_tool_audit(
             tool="sz_run",
             known_tools={"sz_run"},
@@ -238,7 +245,6 @@ def test_real_server_startup_emits_audit_line_on_stdout(tmp_path: Path):
         "SIGNOZ_MCP_API_KEY": key,
         "SIGNOZ_MCP_HOST": "127.0.0.1",
         "SIGNOZ_MCP_PORT": str(port),
-        "SIGNOZ_MCP_SZ_PATH": "/nonexistent/sz",
         "SIGNOZ_URL": "https://signoz.example.invalid",
         "SIGNOZ_API_KEY": "sn_synthetic",
     })

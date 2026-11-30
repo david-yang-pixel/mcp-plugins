@@ -198,8 +198,24 @@ def split_window(start: datetime, end: datetime, chunk_hours: float) -> list[tup
         boundary_s += chunk_seconds
 
 
-def windows_payload(pieces: list[tuple[datetime, datetime]], max_items: int = 12) -> list[dict[str, str]]:
-    return [
-        {"start": format_utc(piece_start), "end": format_utc(piece_end)}
-        for piece_start, piece_end in pieces[:max_items]
-    ]
+def is_historical_day(start: datetime, end: datetime, now: datetime) -> bool:
+    return (
+        start == start.replace(hour=0, minute=0, second=0, microsecond=0)
+        and end - start == timedelta(days=1)
+        and end < now - timedelta(minutes=5)
+    )
+
+
+def windows_payload(
+    pieces: list[tuple[datetime, datetime]], max_items: int = 12, *, field: str = "windows",
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        field: [
+            {"start": format_utc(piece_start), "end": format_utc(piece_end)}
+            for piece_start, piece_end in pieces[:max_items]
+        ],
+    }
+    if len(pieces) > max_items:
+        payload[f"{field}Truncated"] = True
+        payload[f"total{field[0].upper()}{field[1:]}"] = len(pieces)
+    return payload

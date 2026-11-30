@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -19,7 +20,6 @@ def _app(
     singleflight_enabled: str = "true",
 ):
     monkeypatch.setenv("SIGNOZ_MCP_API_KEY", "x" * 32)
-    monkeypatch.setenv("SIGNOZ_MCP_SZ_PATH", "sz")
     monkeypatch.setenv("SIGNOZ_MCP_MAX_CONCURRENT_RUNS", max_concurrent_runs)
     monkeypatch.setenv("SIGNOZ_MCP_CACHE_TTL_SECONDS", cache_ttl_seconds)
     monkeypatch.setenv("SIGNOZ_MCP_CACHE_MAX_ENTRIES", cache_max_entries)
@@ -31,9 +31,8 @@ def _app(
     from signoz_mcp.settings import get_settings
 
     get_settings.cache_clear()
-    from signoz_mcp.app import _reset_runtime_state, create_app
+    from signoz_mcp.app import create_app
 
-    _reset_runtime_state()
     return create_app()
 
 
@@ -137,7 +136,7 @@ def test_mcp_structured_read_tools_build_safe_sz_calls(
     client = _client(monkeypatch)
     captured = []
 
-    async def fake_run_sz(args, settings):
+    async def fake_run_sz(args, settings, **kwargs):
         captured.append(args)
         return {"success": True, "data": [{"ok": True}]}
 
@@ -176,7 +175,7 @@ def test_mcp_structured_read_tools_build_safe_sz_calls(
 def test_mcp_trace_details_rejects_invalid_trace_id_before_query(monkeypatch):
     client = _client(monkeypatch)
 
-    async def fake_run_sz(args, settings):
+    async def fake_run_sz(args, settings, **kwargs):
         raise AssertionError("run_sz should not be called for invalid trace id")
 
     monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run_sz)
@@ -248,7 +247,7 @@ def test_mcp_unknown_method_returns_jsonrpc_error(monkeypatch):
 def test_mcp_tool_call_runs_sz(monkeypatch):
     client = _client(monkeypatch)
 
-    async def fake_run_sz(args, settings):
+    async def fake_run_sz(args, settings, **kwargs):
         assert args == ["errors", "--env", "production"]
         assert settings.signoz_api_key == "sn_test"
         return {"success": True, "data": [{"body": "boom"}]}
@@ -318,7 +317,7 @@ async def test_mcp_services_call_uses_cache(monkeypatch):
     app = _app(monkeypatch, cache_ttl_seconds="60")
     calls = 0
 
-    async def fake_run_sz(args, settings):
+    async def fake_run_sz(args, settings, **kwargs):
         nonlocal calls
         calls += 1
         return {"success": True, "data": {"args": args, "call": calls}}
@@ -339,7 +338,7 @@ async def test_mcp_does_not_cache_failed_results(monkeypatch):
     app = _app(monkeypatch, cache_ttl_seconds="60")
     calls = 0
 
-    async def fake_run_sz(args, settings):
+    async def fake_run_sz(args, settings, **kwargs):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -363,7 +362,7 @@ async def test_mcp_cache_is_bounded(monkeypatch):
     app = _app(monkeypatch, cache_ttl_seconds="60", cache_max_entries="2")
     calls = 0
 
-    async def fake_run_sz(args, settings):
+    async def fake_run_sz(args, settings, **kwargs):
         nonlocal calls
         calls += 1
         return {"success": True, "data": {"args": args, "call": calls}}
@@ -385,7 +384,7 @@ async def test_mcp_singleflights_identical_concurrent_calls(monkeypatch):
     app = _app(monkeypatch, cache_ttl_seconds="0")
     calls = 0
 
-    async def fake_run_sz(args, settings):
+    async def fake_run_sz(args, settings, **kwargs):
         nonlocal calls
         calls += 1
         await asyncio.sleep(0.05)
@@ -411,7 +410,7 @@ async def test_mcp_limits_concurrent_sz_runs(monkeypatch):
     max_active = 0
     lock = asyncio.Lock()
 
-    async def fake_run_sz(args, settings):
+    async def fake_run_sz(args, settings, **kwargs):
         nonlocal active, max_active
         async with lock:
             active += 1
@@ -438,9 +437,6 @@ async def test_mcp_limits_concurrent_sz_runs(monkeypatch):
 
 # ---- compatibility, help, absolute windows, chunking -------------------------
 
-import json  # noqa: E402
-
-
 SOURCE_MCP_SQL = (
     "SELECT resources_string['container.image.tag'] AS image_tag, count() AS log_count "
     "FROM signoz_logs.distributed_logs_v2 WHERE timestamp >= {start_ns} "
@@ -463,82 +459,46 @@ def _tools_call(client, name, arguments, request_id=1):
     return response.json()["result"]
 
 
-def test_source_mcp_sz_run_query_contract_is_unchanged(monkeypatch, tmp_path):
-    """source-mcp calls sz_run ["query", <sql>, "--hours", "3"] and parses
-    content[0].text as {"success": true, "data": [rows...]}. Keep it byte-stable."""
-    argv_file = tmp_path / "argv.json"
-    script = tmp_path / "fake_sz.py"
-    script.write_text(
-        "import json, sys\n"
-        f"open({str(argv_file)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
-        "print(json.dumps([{'image_tag': '1.2.3', 'log_count': 42}]))\n"
-    )
-    app = _app(monkeypatch)
-    monkeypatch.setenv("SIGNOZ_MCP_SZ_PATH", str(script))
-    from signoz_mcp.settings import get_settings
+def test_source_mcp_query_contract_and_lifespan_pool(monkeypatch):
+    from signoz_mcp import sz_query
 
-    get_settings.cache_clear()
-    client = TestClient(app)
+    requests = []
+    created = []
 
-    result = _tools_call(client, "sz_run", {"args": ["query", SOURCE_MCP_SQL, "--hours", "3"]})
+    def query_range(request):
+        requests.append(request)
+        rows = [{"data": {"image_tag": "1.2.3", "log_count": 42}}]
+        return httpx.Response(200, json={"data": {"result": [{"list": rows}]}})
 
-    assert json.loads(argv_file.read_text()) == ["query", SOURCE_MCP_SQL, "--hours", "3", "--json", "-q"]
+    def create_client(max_connections):
+        assert max_connections == 4
+        client = httpx.AsyncClient(transport=httpx.MockTransport(query_range))
+        created.append(client)
+        return client
+
+    monkeypatch.setattr("signoz_mcp.app.create_http_client", create_client)
+    monkeypatch.setattr(sz_query.time, "time", lambda: 1_790_000_000)
+    with TestClient(_app(monkeypatch)) as client:
+        result = _tools_call(client, "sz_run", {"args": ["query", SOURCE_MCP_SQL, "--hours", "3"]})
+        _tools_call(client, "sz_run", {"args": ["schema"]})
+        assert len(created) == 1 and not created[0].is_closed
+
+    assert len(requests) == 2 and created[0].is_closed
     assert result["isError"] is False
-    assert len(result["content"]) == 1
-    assert result["content"][0]["type"] == "text"
     expected = {"success": True, "data": [{"image_tag": "1.2.3", "log_count": 42}]}
     assert result["content"][0]["text"] == json.dumps(expected, ensure_ascii=False)
     assert result["structuredContent"] == expected
-
-
-def test_source_mcp_query_runs_through_real_sz_script_with_hours(monkeypatch):
-    """End-to-end through scripts/sz (HTTP replaced) to pin the --hours window."""
-    from pathlib import Path
-
-    sz_path = Path(__file__).resolve().parents[1] / "scripts" / "sz"
-    app = _app(monkeypatch)
-    monkeypatch.setenv("SIGNOZ_MCP_SZ_PATH", str(sz_path))
-    from signoz_mcp.settings import get_settings
-
-    get_settings.cache_clear()
-    captured = {}
-
-    async def fake_run_sz(args, settings):
-        import importlib.machinery
-        import importlib.util
-        import io
-        from contextlib import redirect_stdout
-
-        loader = importlib.machinery.SourceFileLoader("sz_compat", str(sz_path))
-        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-        loader.exec_module(module)
-        monkeypatch.setattr(module.time, "time", lambda: 1_790_000_000)
-
-        def fake_post(sql, start_ms, end_ms, panel_type="list"):
-            captured.update(sql=sql, start_ms=start_ms, end_ms=end_ms)
-            return {"data": {"result": [{"list": [{"data": {"image_tag": "1.2.3"}}]}]}}
-
-        module.post_query = fake_post
-        out = io.StringIO()
-        with redirect_stdout(out):
-            module.main([*args, "--json", "-q"])
-        return {"success": True, "data": json.loads(out.getvalue())}
-
-    monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run_sz)
-    client = TestClient(app)
-
-    result = _tools_call(client, "sz_run", {"args": ["query", SOURCE_MCP_SQL, "--hours", "3"]})
-
-    assert json.loads(result["content"][0]["text"]) == {"success": True, "data": [{"image_tag": "1.2.3"}]}
-    assert f"timestamp >= {(1_790_000_000 - 3 * 3600) * 1_000_000_000} " in captured["sql"]
-    assert captured["end_ms"] == 1_790_000_000 * 1000
+    body = json.loads(requests[0].content)
+    sql = body["compositeQuery"]["chQueries"]["A"]["query"]
+    assert f"timestamp >= {(1_790_000_000 - 3 * 3600) * 1_000_000_000} " in sql
+    assert body["end"] == 1_790_000_000 * 1000
 
 
 @pytest.mark.parametrize("args", [["--help"], ["help"], ["services", "--help"]])
 def test_sz_run_help_returns_command_list_without_running_sz(monkeypatch, args):
     client = _client(monkeypatch)
 
-    async def fake_run_sz(args, settings):
+    async def fake_run_sz(args, settings, **kwargs):
         raise AssertionError("help must not spawn sz")
 
     monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run_sz)
@@ -577,7 +537,7 @@ def test_structured_tool_accepts_absolute_window_and_echoes_utc(monkeypatch):
     client = _client(monkeypatch)
     captured = []
 
-    async def fake_run_sz(args, settings):
+    async def fake_run_sz(args, settings, **kwargs):
         captured.append(args)
         return {"success": True, "data": [{"value": 3}]}
 
@@ -611,7 +571,7 @@ def test_long_aggregate_is_chunked_through_the_app(monkeypatch):
     client = _client(monkeypatch)
     calls = []
 
-    async def fake_run_sz(args, settings):
+    async def fake_run_sz(args, settings, **kwargs):
         calls.append(args)
         return {"success": True, "data": [{"value": 1}]}
 
@@ -629,35 +589,6 @@ def test_long_aggregate_is_chunked_through_the_app(monkeypatch):
     assert result["structuredContent"]["chunking"]["chunks"] == 30
 
 
-@pytest.mark.asyncio
-async def test_run_sz_kills_process_when_cancelled(tmp_path, monkeypatch):
-    from signoz_mcp.settings import Settings
-    from signoz_mcp.sz_runner import run_sz
-
-    marker = tmp_path / "marker.txt"
-    script = tmp_path / "slow_sz.py"
-    script.write_text(
-        "import os, pathlib, time\n"
-        "time.sleep(0.5)\n"
-        "pathlib.Path(os.environ['MARKER']).write_text('still-running')\n"
-    )
-    monkeypatch.setenv("MARKER", str(marker))
-    settings = Settings(
-        SIGNOZ_MCP_API_KEY="x" * 32,
-        SIGNOZ_MCP_SZ_PATH=str(script),
-        SIGNOZ_MCP_TIMEOUT_SECONDS=5,
-    )
-
-    task = asyncio.create_task(run_sz(["services"], settings))
-    await asyncio.sleep(0.15)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    await asyncio.sleep(0.6)
-
-    assert not marker.exists()
-
-
 def test_every_signoz_tool_is_annotated_read_only(monkeypatch):
     client = _client(monkeypatch)
 
@@ -672,3 +603,106 @@ def test_every_signoz_tool_is_annotated_read_only(monkeypatch):
     for tool in tools:
         assert tool["annotations"]["readOnlyHint"] is True, tool["name"]
         assert tool["annotations"]["destructiveHint"] is False, tool["name"]
+
+
+@pytest.mark.parametrize("content", [b'{', b'"\xff"'])
+def test_mcp_returns_jsonrpc_parse_error(monkeypatch, content):
+    response = _client(monkeypatch).post("/mcp", headers=AUTH_HEADER, content=content)
+    assert response.status_code == 200
+    assert response.json()["id"] is None
+    assert response.json()["error"]["code"] == -32700
+
+
+@pytest.mark.parametrize("endpoint", ["/mcp\nevent: injected", "/mcp\rdata: injected"])
+def test_sse_rejects_header_injection(monkeypatch, endpoint):
+    response = _client(monkeypatch).get("/sse", headers={**AUTH_HEADER, "X-MCP-Endpoint": endpoint})
+    assert response.status_code == 400
+
+
+def test_mcp_uses_constant_time_bearer_comparison(monkeypatch):
+    import hmac
+
+    real_compare = hmac.compare_digest
+    captured = []
+
+    def compare(actual, expected):
+        captured.append((actual, expected))
+        return real_compare(actual, expected)
+
+    monkeypatch.setattr("signoz_mcp.app.hmac.compare_digest", compare)
+    response = _client(monkeypatch).post("/mcp", headers={"Authorization": "Bearer wrong"})
+    assert response.status_code == 401
+    assert captured == [(b"Bearer wrong", AUTH_HEADER["Authorization"].encode())]
+
+
+async def test_chunk_history_is_singleflight_cached_and_expires(monkeypatch):
+    from collections import Counter
+    from datetime import datetime, timezone
+
+    monkeypatch.setenv("SIGNOZ_MCP_HISTORY_CACHE_TTL_SECONDS", "0.3")
+    fake_now = datetime(2026, 11, 2, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr("signoz_mcp.executor.utc_now", lambda: fake_now)
+    cfg = _app(monkeypatch)
+    calls = Counter()
+    clients = []
+
+    async def query_range(request):
+        body = json.loads(request.content)
+        calls[body["start"]] += 1
+        assert 0 < request.extensions["timeout"]["read"] <= 35
+        await asyncio.sleep(0.01)
+        return httpx.Response(200, json={"data": {"result": [{"list": [{"data": {"value": 1}}]}]}})
+
+    def create_client(max_connections):
+        client = httpx.AsyncClient(transport=httpx.MockTransport(query_range))
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr("signoz_mcp.app.create_http_client", create_client)
+    request = {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "signoz_aggregate_logs", "arguments": {"timeRange": "3d"}},
+    }
+    async with cfg.router.lifespan_context(cfg):
+        transport = httpx.ASGITransport(app=cfg)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            async def call():
+                result = await client.post("/mcp", headers=AUTH_HEADER, json=request)
+                assert result.json()["result"]["structuredContent"]["data"] == [{"value": 4}]
+
+            await asyncio.gather(call(), call())
+            assert [count for _, count in sorted(calls.items())] == [2, 1, 1, 2]
+            await call()
+            assert [count for _, count in sorted(calls.items())] == [3, 1, 1, 3]
+            await asyncio.sleep(0.31)
+            await call()
+            assert [count for _, count in sorted(calls.items())] == [4, 2, 2, 4]
+    assert len(clients) == 1 and clients[0].is_closed
+
+
+async def test_global_limiter_charges_queue_time_to_chunk_budget(monkeypatch):
+    from signoz_mcp.app import _QueryRuntime
+    from signoz_mcp.settings import Settings
+
+    runtime = _QueryRuntime()
+    settings = Settings(SIGNOZ_MCP_MAX_CONCURRENT_RUNS=1, SIGNOZ_MCP_TIMEOUT_SECONDS=35)
+    started = asyncio.Event()
+    unblock = asyncio.Event()
+    observed = []
+
+    async def fake_run(args, settings, *, client, timeout):
+        observed.append(timeout)
+        if args == ["services"]:
+            started.set()
+            await unblock.wait()
+        return {"success": True, "data": []}
+
+    monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run)
+    first = asyncio.create_task(runtime.run(["services"], settings))
+    await started.wait()
+    second = asyncio.create_task(runtime.run(["query", "SELECT 1"], settings, remaining=1))
+    await asyncio.sleep(0.05)
+    unblock.set()
+    await asyncio.gather(first, second)
+    assert observed[0] == 35
+    assert 0 < observed[1] <= 0.97

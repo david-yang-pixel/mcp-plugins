@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from signoz_mcp import sz_cli, sz_query
+
 
 SZ_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "sz"
 NOW = 1_790_000_000  # fixed epoch seconds
@@ -20,7 +22,7 @@ def sz(monkeypatch):
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
-    monkeypatch.setattr(module.time, "time", lambda: NOW + 0.75)
+    monkeypatch.setattr(sz_query.time, "time", lambda: NOW + 0.75)
     monkeypatch.setenv("SIGNOZ_API_KEY", "sn_test")
     monkeypatch.delenv("SZ_MAX_WINDOW_DAYS", raising=False)
     return module
@@ -30,11 +32,11 @@ def sz(monkeypatch):
 def captured(sz, monkeypatch):
     calls = []
 
-    def fake_post_query(sql, start_ms, end_ms, panel_type="list"):
-        calls.append({"sql": sql, "start_ms": start_ms, "end_ms": end_ms, "panel": panel_type})
-        return {"data": {"result": [{"list": [{"data": {"n": 1}}]}]}}
+    async def fake_request(query):
+        calls.append({"sql": query.sql, "start_ms": query.start_ms, "end_ms": query.end_ms})
+        return {"success": True, "data": [{"n": 1}]}
 
-    monkeypatch.setattr(sz, "post_query", fake_post_query)
+    monkeypatch.setattr(sz_cli, "_request", fake_request)
     return calls
 
 
@@ -113,3 +115,19 @@ def test_max_window_days_is_configurable(sz, captured, capsys, monkeypatch):
     ])
 
     assert len(captured) == 1
+
+
+@pytest.mark.parametrize("command", ["errors", "traceback", "services"])
+def test_cli_prunes_buckets_and_documents_exact_tenant_match(command, sz, captured, capsys):
+    opts = [] if command == "services" else ["--tenant", "test"]
+    sz.main([command, *opts, "--json", "-q"])
+    sql = captured[0]["sql"]
+    expected_hours = 24 if command == "traceback" else 1
+    assert f"ts_bucket_start >= {NOW - expected_hours * 3600 - 1800}" in sql
+    assert f"ts_bucket_start <= {NOW}" in sql
+    if opts:
+        assert "attributes_string['tenant_id'] = 'test'" in sql
+        with pytest.raises(SystemExit) as info:
+            sz.main(["help", command])
+        assert info.value.code == 0
+        assert "exact match on attributes_string['tenant_id']" in capsys.readouterr().out

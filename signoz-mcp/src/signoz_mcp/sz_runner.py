@@ -1,34 +1,77 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import os
 import re
-import sys
-from contextlib import suppress
-from pathlib import Path
+from collections.abc import Iterator
 from typing import Any
 
+import httpx
+
 from .settings import Settings
-from .sz_commands import ALLOWED_COMMANDS
+from .sz_commands import ALLOWED_COMMANDS, help_payload
+from .sz_query import DEFAULT_URL, Query, build_parser, build_query
 
 
 _ALLOWED_COMMANDS = ALLOWED_COMMANDS
-_READ_ONLY_SQL_START_RE = re.compile(r"^(SELECT|WITH|SHOW|DESCRIBE|EXPLAIN)\b", re.IGNORECASE)
-_SCHEMA_TABLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+_READ_ONLY_SQL_START = {"select", "with", "show", "describe", "explain"}
+_SCHEMA_TABLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?$")
+_SQL_TOKEN = re.compile(
+    r"\s+|(?:--|#)[^\r\n]*|'(?:\\.|''|[^'\\])*'"
+    r'|`(?:\\.|``|[^`\\])*`|"(?:\\.|""|[^"\\])*"|[a-zA-Z_][\w$]*|.',
+    re.DOTALL,
+)
+_BLOCK_DELIMITER = re.compile(r"/\*|\*/")
+_EXTERNAL_TABLE_FUNCTIONS = {
+    "url", "urlcluster", "remote", "remotesecure", "s3", "s3cluster", "file", "filecluster",
+    "hdfs", "hdfscluster", "azureblobstorage", "azureblobstoragecluster", "gcs",
+    "mysql", "postgresql", "mongodb", "sqlite", "jdbc", "odbc", "cluster", "clusterallreplicas",
+    "executable", "iceberg", "deltalake", "input", "tablefunction",
+}
 
 
-def _base_command(sz_path: str) -> list[str]:
-    path = Path(sz_path)
-    if path.exists():
-        return [sys.executable, str(path)]
-    return [sz_path]
+def _sql_tokens(sql: str) -> Iterator[str]:
+    pos = 0
+    while pos < len(sql):
+        if sql.startswith("/*", pos):
+            depth = 1
+            for delimiter in _BLOCK_DELIMITER.finditer(sql, pos + 2):
+                depth += 1 if delimiter[0] == "/*" else -1
+                if depth == 0:
+                    pos = delimiter.end()
+                    break
+            else:
+                raise ValueError("raw SQL contains an unterminated comment")
+            continue
+        match = _SQL_TOKEN.match(sql, pos)
+        assert match is not None
+        pos = match.end()
+        token = match[0]
+        if token.isspace() or token.startswith(("--", "#")):
+            continue
+        if token[0] in "'`\"" and len(token) == 1:
+            raise ValueError("raw SQL contains an unterminated string or identifier")
+        yield token.lower()
+
+
+def validate_sql(sql: str) -> None:
+    tokens = list(_sql_tokens(sql))
+    if not tokens or tokens[0] not in _READ_ONLY_SQL_START or ";" in tokens:
+        raise ValueError("raw SQL must be a single read-only query")
+    for token, following in zip(tokens, tokens[1:]):
+        if (token, following) in {("into", "outfile"), ("insert", "into")}:
+            raise ValueError("raw SQL must be a single read-only query")
+        if following != "(":
+            continue
+        name = token
+        if name.startswith(('`', '"')):
+            name = re.sub(r"\\(.)", r"\1", name[1:-1])
+        if name in _EXTERNAL_TABLE_FUNCTIONS:
+            raise ValueError(f"raw SQL cannot use the {name} table function")
 
 
 def _validate_args(args: Any) -> list[str]:
     if not isinstance(args, list) or not args:
         raise ValueError("args must be a non-empty string array")
-    validated: list[str] = []
     for arg in args:
         if not isinstance(arg, str):
             raise ValueError("args must contain only strings")
@@ -36,91 +79,108 @@ def _validate_args(args: Any) -> list[str]:
             raise ValueError("args must not contain null bytes")
         if len(arg) > 65536:
             raise ValueError("individual args must not exceed 65536 characters")
-        validated.append(arg)
 
-    command = validated[0]
+    command = args[0]
     if command not in _ALLOWED_COMMANDS:
         raise ValueError(
             f"unsupported sz command: {command}; supported: "
             f"{', '.join(sorted(_ALLOWED_COMMANDS))}; pass [\"help\"] for usage"
         )
     if command == "query":
-        if len(validated) < 2:
+        if len(args) < 2:
             raise ValueError("query requires SQL")
-        sql = validated[1].strip()
-        if (
-            not _READ_ONLY_SQL_START_RE.match(sql)
-            or ";" in sql
-            or re.search(r"\bINTO\s+OUTFILE\b", sql, re.IGNORECASE)
-        ):
-            raise ValueError("raw SQL must be a single read-only query")
-    if command == "schema" and len(validated) >= 2:
-        if not _SCHEMA_TABLE_RE.fullmatch(validated[1]):
-            raise ValueError("schema table name is invalid")
-    return validated
+        validate_sql(args[1])
+    if command == "schema" and len(args) >= 2 and not _SCHEMA_TABLE_RE.fullmatch(args[1]):
+        raise ValueError("schema table name is invalid")
+    return args
 
 
-async def _kill_process(proc: asyncio.subprocess.Process) -> None:
-    with suppress(ProcessLookupError):
-        proc.kill()
-    with suppress(Exception):
-        await asyncio.wait_for(proc.communicate(), timeout=5)
+def create_http_client(max_connections: int = 4) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        limits=httpx.Limits(
+            max_connections=max_connections, max_keepalive_connections=max_connections,
+        ),
+        headers={"User-Agent": "sz-cli/1.0 (curl-compatible)", "Accept": "application/json"},
+    )
 
 
-async def run_sz(args: Any, settings: Settings) -> dict[str, Any]:
-    validated_args = _validate_args(args)
-    env = dict(os.environ)
-    if settings.signoz_url:
-        env["SIGNOZ_URL"] = settings.signoz_url
-    if settings.signoz_api_key:
-        env["SIGNOZ_API_KEY"] = settings.signoz_api_key
-    env["SZ_MAX_WINDOW_DAYS"] = str(settings.max_window_days)
+def _failure(code: str, error: str, *, retryable: bool = False) -> dict[str, Any]:
+    result = {"success": False, "code": code, "error": error}
+    if retryable:
+        result["retryable"] = True
+    return result
 
-    cmd = [*_base_command(settings.sz_path), *validated_args, "--json", "-q"]
-    proc: asyncio.subprocess.Process | None = None
+
+async def query_sig_noz(
+    query: Query, *, client: httpx.AsyncClient, url: str, api_key: str, timeout: float,
+) -> dict[str, Any]:
+    if not api_key:
+        return _failure("SZ_NONZERO", "SIGNOZ_API_KEY env is required")
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
+        async with asyncio.timeout(timeout):
+            response = await client.post(
+                f"{url.rstrip('/')}/api/v4/query_range",
+                headers={"SIGNOZ-API-KEY": api_key},
+                json={
+                    "start": query.start_ms,
+                    "end": query.end_ms,
+                    "step": 60,
+                    "compositeQuery": {
+                        "queryType": "clickhouse_sql",
+                        "panelType": query.panel_type,
+                        "chQueries": {"A": {"name": "A", "query": query.sql, "disabled": False}},
+                    },
+                },
+                timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
+            )
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        return _failure(
+            "SZ_TIMEOUT", f"sz timed out after {timeout:g}s",
+            retryable=isinstance(exc, httpx.ConnectTimeout),
         )
-        stdout_b, stderr_b = await asyncio.wait_for(
-            proc.communicate(),
-            timeout=settings.timeout_seconds,
+    except httpx.RequestError as exc:
+        return _failure(
+            "SZ_NONZERO", f"Cannot reach SigNoz: {type(exc).__name__}",
+            retryable=isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError)),
         )
-    except asyncio.CancelledError:
-        # A cancelled caller (e.g. an aborted chunked query) must not leave sz running.
-        if proc is not None:
-            await _kill_process(proc)
-        raise
-    except asyncio.TimeoutError:
-        if proc is not None:
-            await _kill_process(proc)
-        return {
-            "success": False,
-            "code": "SZ_TIMEOUT",
-            "error": f"sz timed out after {settings.timeout_seconds}s",
-        }
-    except Exception as e:
-        return {"success": False, "code": "SZ_SPAWN_FAILED", "error": str(e)}
+    except httpx.InvalidURL:
+        return _failure("SZ_NONZERO", "SIGNOZ_URL is invalid")
 
-    stderr = stderr_b.decode("utf-8", errors="replace").strip()
-    stdout = stdout_b.decode("utf-8", errors="replace").strip()
-    if proc.returncode != 0:
-        return {
-            "success": False,
-            "code": "SZ_NONZERO",
-            "error": stderr[:1500] or f"sz exited with {proc.returncode}",
-        }
-    if not stdout:
-        return {"success": False, "code": "SZ_EMPTY_OUTPUT", "error": "sz returned no output"}
+    if not response.is_success:
+        return _failure(
+            "SZ_NONZERO", f"HTTP {response.status_code} from SigNoz: {response.text[:1500]}",
+            retryable=response.is_server_error,
+        )
     try:
-        data = json.loads(stdout)
-    except json.JSONDecodeError as e:
-        return {
-            "success": False,
-            "code": "SZ_BAD_JSON",
-            "error": f"sz returned invalid JSON: {e}",
-        }
-    return {"success": True, "data": data}
+        data = response.json()
+        if data.get("status") == "error":
+            message = data.get("error") or data.get("data") or data
+            return _failure("SZ_NONZERO", f"SigNoz query error: {str(message)[:1500]}")
+        results = (data.get("data") or {}).get("result") or []
+        rows = (results[0].get("list") or []) if results else []
+        return {"success": True, "data": [row.get("data", {}) for row in rows]}
+    except (ValueError, AttributeError, TypeError, KeyError):
+        return _failure("SZ_BAD_JSON", "SigNoz returned an invalid query response")
+
+
+async def run_sz(
+    args: Any, settings: Settings, *, client: httpx.AsyncClient | None, timeout: float | None = None,
+) -> dict[str, Any]:
+    help_result = help_payload(args)
+    if help_result is not None:
+        return help_result
+    argv = _validate_args(args)
+    if argv[0] == "query":
+        # Treat SQL beginning with a line comment as the positional argument.
+        argv = [argv[0], *argv[2:], "--", argv[1]]
+    parsed = build_parser(cli_help=False).parse_args(argv)
+    query = build_query(parsed, settings.max_window_days)
+    if client is None:
+        raise RuntimeError("SigNoz HTTP client is outside its application lifespan")
+    return await query_sig_noz(
+        query,
+        client=client,
+        url=settings.signoz_url or DEFAULT_URL,
+        api_key=settings.signoz_api_key.strip(),
+        timeout=settings.timeout_seconds if timeout is None else timeout,
+    )
