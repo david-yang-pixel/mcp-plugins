@@ -456,10 +456,25 @@ async def _gitops_overlays(
     return overlays
 
 
-# Kubernetes image tags are strings even when written as an unquoted number in YAML.
+class _KustomizationLoader(yaml.SafeLoader):
+    # Image tags are text. Keep SafeLoader semantics for other fields, including replica counts.
+    _IMAGE_SCALAR_TAGS = {f"tag:yaml.org,2002:{kind}" for kind in ("bool", "int", "float", "timestamp")}
+
+    def compose_node(self, parent, index):
+        node = super().compose_node(parent, index)
+        if (
+            isinstance(index, yaml.ScalarNode)
+            and index.value == "newTag"
+            and isinstance(node, yaml.ScalarNode)
+            and node.tag in self._IMAGE_SCALAR_TAGS
+        ):
+            return yaml.ScalarNode(self.DEFAULT_SCALAR_TAG, node.value, node.start_mark, node.end_mark)
+        return node
+
+
 def _load_kustomization(text: str) -> dict[str, Any]:
     try:
-        data = yaml.safe_load(text)
+        data = yaml.load(text, Loader=_KustomizationLoader)
     except yaml.YAMLError:
         return {}
     return data if isinstance(data, dict) else {}
@@ -474,9 +489,9 @@ def _kustomize_items(data: dict[str, Any], key: str) -> list[dict[str, Any]]:
 
 def _kustomize_images(data: dict[str, Any]) -> dict[str, str]:
     return {
-        item["name"]: str(item["newTag"])
+        item["name"]: item["newTag"]
         for item in _kustomize_items(data, "images")
-        if isinstance(item.get("newTag"), (str, int, float)) and not isinstance(item["newTag"], bool)
+        if isinstance(item.get("newTag"), str)
     }
 
 

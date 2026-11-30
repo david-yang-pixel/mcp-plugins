@@ -6,13 +6,15 @@ import os
 import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
 import pytest
 from fastapi.testclient import TestClient
 
-from source_mcp import git_ops
+from source_mcp import git_ops, runtime
+from source_mcp.errors import SourceError
 from source_mcp.settings import Settings
 
 
@@ -114,6 +116,47 @@ def test_refresh_unknown_repo_in_list_is_reported_per_repo(env):
     assert by_repo["dify"]["ok"] is True
     assert by_repo["rbac"]["code"] == "UNKNOWN_REPO"
     assert "Configured repos: dify, other, missing" in by_repo["rbac"]["error"]
+
+
+def test_refresh_rejects_oversized_list_before_dispatch(env, monkeypatch):
+    from source_mcp import app
+
+    async def unexpected(*_args, **_kwargs):
+        pytest.fail("oversized repo list reached refresh dispatch")
+
+    monkeypatch.setattr(app, "refresh_repos", unexpected)
+    monkeypatch.setattr(git_ops, "_run_repo_tasks", unexpected)
+    client = _client()
+    listed = client.post(
+        "/mcp", headers={"Authorization": "Bearer " + "x" * 32},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+    ).json()["result"]["tools"]
+    refresh_tool = next(tool for tool in listed if tool["name"] == "refresh_repos")
+    assert refresh_tool["inputSchema"]["properties"]["repos"]["maxItems"] == 64
+
+    repos = ["dify"] * 65
+    payload = _call(client, "refresh_repos", repos=repos)
+    assert payload["code"] == "BAD_ARGUMENT"
+    assert payload["error"] == "repos accepts at most 64 items"
+
+    with pytest.raises(SourceError, match="repos accepts at most 64 items") as error:
+        anyio.run(git_ops.refresh_repos, Settings(_env_file=None), repos)
+    assert error.value.code == "BAD_ARGUMENT"
+
+
+def test_refresh_deduplicates_repos_in_request_order(env, monkeypatch):
+    refreshed = []
+
+    async def refresh(repo, _settings):
+        refreshed.append(repo)
+        return {"repo": repo}
+
+    monkeypatch.setattr(git_ops, "refresh_repo", refresh)
+    payload = _call(_client(), "refresh_repos", repos=["other", "dify", "other"] + ["dify"] * 61)
+
+    assert payload["success"] is True
+    assert [item["repo"] for item in payload["data"]] == ["other", "dify"]
+    assert refreshed == ["other", "dify"]
 
 
 def test_repo_status_isolates_broken_repo(env):
@@ -488,6 +531,70 @@ def test_runtime_git_candidates_try_all_local_before_batching_remote_refs(env, m
     assert set(calls[0][3:]) == {
         "refs/heads/not-found", "refs/tags/not-found", "refs/heads/remote-release", "refs/tags/remote-release"
     }
+
+
+def test_runtime_hotfix_branch_refreshes_after_cache_and_fetch_ttls(monkeypatch, tmp_path):
+    source = _make_origin(tmp_path / "source")
+    branch = "hotfix/1.18.0-fix.4"
+    tag = "1.18.0"
+    _git("branch", branch, cwd=source)
+    _git("tag", tag, cwd=source)
+    origin = tmp_path / "origin.git"
+    base = tmp_path / "repos"
+    base.mkdir()
+    path = base / "dify"
+    _git("clone", "-q", "--bare", str(source), str(origin), cwd=tmp_path)
+    _git("clone", "-q", "--single-branch", origin.as_uri(), str(path), cwd=tmp_path)
+    _git("branch", branch, cwd=path)  # Only a local head exists before the first resolution.
+    first = _git("rev-parse", "HEAD", cwd=path)
+    settings = Settings(
+        _env_file=None, SOURCE_MCP_REPOS="dify", SOURCE_MCP_REPOS_BASE_DIR=str(base),
+        SOURCE_MCP_REPO_URLS=json.dumps({"dify": origin.as_uri()}), SOURCE_MCP_GITHUB_TOKEN="",
+        SOURCE_MCP_FETCH_ALL_BRANCHES=False, SOURCE_MCP_FETCH_TTL_SECONDS=60,
+        SOURCE_MCP_RUNTIME_CACHE_TTL_SECONDS=10, SOURCE_MCP_RUNTIME_REF_OVERRIDES="{}",
+    )
+    now = 100
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(git_ops, "time", clock)
+    monkeypatch.setattr(runtime, "time", clock)
+
+    calls = []
+    original = git_ops.run_git
+
+    async def record(cwd, *args, **kwargs):
+        if args[0] in ("ls-remote", "fetch"):
+            calls.append(args[0])
+        return await original(cwd, *args, **kwargs)
+
+    async def runtime_image(*_args):
+        return "dify-api", {"image_tag": "hotfix-1.18.0-fix.4"}, False
+
+    async def resolve():
+        return await runtime.resolve_runtime_ref(repo="dify", deployment="dify-api", settings=settings)
+
+    monkeypatch.setattr(git_ops, "run_git", record)
+    monkeypatch.setattr(runtime, "_first_runtime_image", runtime_image)
+    with runtime.use_runtime_cache(runtime.RuntimeCache()):
+        initial = anyio.run(resolve)
+        assert (initial["ref"], initial["commit"]) == (branch, first)
+        assert calls == ["ls-remote", "fetch"]
+        calls.clear()
+
+        moved = _advance_branch(source, branch, "hotfix moved\n")
+        _git("push", "-q", origin.as_uri(), branch, cwd=source)
+        now += 11  # The runtime cache has expired, but the branch fetch TTL has not.
+        assert anyio.run(resolve)["commit"] == first
+        assert not calls
+
+        now += 50
+        for ref in (tag, first):
+            assert anyio.run(
+                git_ops.resolve_ref_candidates, "dify", ["missing-ref", ref], settings
+            ) == (ref, first, "")
+        assert not calls
+
+        assert anyio.run(resolve)["commit"] == moved
+        assert calls == ["ls-remote", "fetch"]
 
 
 def test_repo_status_summary_skips_details(env, monkeypatch):
