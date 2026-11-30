@@ -8,8 +8,9 @@ import httpx
 import pytest
 
 from docs_tool_service import tools
+from docs_tool_service.settings import Settings
 
-SETTINGS = SimpleNamespace(docs_timeout_seconds=5.0, docs_cache_ttl_seconds=900.0)
+SETTINGS = Settings()
 ENT = "https://enterprise-docs.dify.ai"
 COM = "https://docs.dify.ai"
 
@@ -50,21 +51,29 @@ def _routes() -> dict[str, tuple[int, str, str]]:
     return {
         f"{ENT}/llms-full.txt": (200, ENTERPRISE_FULL, txt),
         f"{ENT}/llms.txt": (200, ENTERPRISE_LLMS_TXT, txt),
-        f"{ENT}/_llms/zh/3-12-x.md": (
+        f"{ENT}/_llms/zh/3-13-x.md": (
             200,
-            f"- [升级指南]({ENT}/zh/3.12.x/deploy/upgrade.md)\n",
+            f"- [升级指南]({ENT}/zh/3.13.x/deploy/upgrade.md)\n",
             md,
         ),
-        f"{ENT}/_llms/ja/3-12-x.md": (
+        f"{ENT}/_llms/ja/3-13-x.md": (
             200,
-            f"- [アップグレード]({ENT}/ja/3.12.x/deploy/upgrade.md)\n",
+            f"- [アップグレード]({ENT}/ja/3.13.x/deploy/upgrade.md)\n",
             md,
         ),
-        f"{ENT}/zh/3.12.x/deploy/upgrade.md": (200, _page("升级指南", "升级 Dify 企业版。"), md),
-        f"{ENT}/ja/3.12.x/deploy/upgrade.md": (
+        f"{ENT}/zh/3.13.x/deploy/upgrade.md": (200, _page("升级指南", "升级 Dify 企业版。"), md),
+        f"{ENT}/ja/3.13.x/deploy/upgrade.md": (
             200,
             _page("アップグレード", "Upgrade Dify Enterprise の手順。upgrade"),
             md,
+        ),
+        f"{ENT}/_llms/en/3-13-x.txt": (
+            200,
+            f"- [Environment Variables]({ENT}/en/3.13.x/deploy/environment-variables.md)\n",
+            txt,
+        ),
+        f"{ENT}/en/3.13.x/deploy/environment-variables.md": (
+            200, "WORKFLOW_MAX_EXECUTION_TIME controls the workflow timeout.", md,
         ),
         f"{ENT}/_llms/en/3-5-x.txt": (
             200,
@@ -133,13 +142,8 @@ def mock_http(monkeypatch):
         return httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
 
     monkeypatch.setattr(tools, "_http_client", client)
-    tools._DOCS_CACHE.clear()
-    tools._VERSION_CORPUS_CACHE.clear()
-    monkeypatch.setattr(tools, "_ENTERPRISE_VERSIONS_CACHE", None)
-    tools._document_fields.cache_clear()
-    yield SimpleNamespace(routes=routes, requested=requested)
-    tools._DOCS_CACHE.clear()
-    tools._VERSION_CORPUS_CACHE.clear()
+    with tools.use_content_state(tools.ContentState()):
+        yield SimpleNamespace(routes=routes, requested=requested)
 
 
 def _search(**arguments: Any) -> dict[str, Any]:
@@ -192,7 +196,11 @@ def test_explicit_version_loads_that_version_index_and_filters_results(mock_http
         f"{ENT}/en/3.5.x/develop/admin-api",
     }
     assert data["available_versions"] == ["3.13.x", "3.12.x", "3.5.x", "2.5.x"]
-    assert f"{ENT}/_llms/en/3-5-x.txt" in mock_http.requested
+    assert mock_http.requested == [
+        f"{ENT}/llms.txt", f"{ENT}/_llms/en/3-5-x.txt",
+        f"{ENT}/_llms/en/3-5-x/developer-resources.txt",
+        f"{ENT}/en/3.5.x/deploy/upgrade.md", f"{ENT}/en/3.5.x/develop/admin-api.md",
+    ]
 
 
 def test_version_in_query_is_detected_and_removed_from_ranking(mock_http) -> None:
@@ -206,11 +214,12 @@ def test_version_in_query_is_detected_and_removed_from_ranking(mock_http) -> Non
     assert any("unversioned" in notice for notice in data["notices"])
 
 
-def test_version_already_in_default_corpus_needs_no_extra_fetch(mock_http) -> None:
-    data = _search(query="workflow timeout", source="enterprise", version="3.13.x")
+def test_latest_filter_uses_only_the_published_version_index(mock_http) -> None:
+    data = _search(query="workflow timeout", source="enterprise", version="latest")
 
     assert [result["version"] for result in data["results"]] == ["3.13.x"]
-    assert f"{ENT}/_llms/en/3-13-x.txt" not in mock_http.requested
+    assert f"{ENT}/_llms/en/3-13-x.txt" in mock_http.requested
+    assert all(not url.endswith("llms-full.txt") for url in mock_http.requested)
 
 
 def test_unpublished_version_returns_empty_results_with_reason(mock_http) -> None:
@@ -246,6 +255,31 @@ def test_language_auto_follows_query_script(mock_http) -> None:
     chinese = _search(query="升级", source="enterprise")
     assert chinese["filters"]["language"] == "zh"
     assert {result["language"] for result in chinese["results"]} == {"zh"}
+
+
+def test_default_enterprise_uses_current_indexes_and_tolerates_missing_japanese(mock_http) -> None:
+    del mock_http.routes[f"{ENT}/_llms/ja/3-13-x.md"]
+    data = _search(query="升级", source="enterprise")
+
+    assert [(row["language"], row["version"]) for row in data["results"]] == [("zh", "3.13.x")]
+    assert f"{ENT}/_llms/ja/3-13-x.md" in mock_http.requested
+    assert all("3-12-x.md" not in url for url in mock_http.requested)
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_version_auto_falls_back_to_english_when_chinese_is_missing_or_unmatched(mock_http, published) -> None:
+    if published:
+        page = f"{ENT}/zh/3.5.x/deploy/network.md"
+        mock_http.routes[f"{ENT}/_llms/zh/3-5-x.txt"] = (
+            200, f"- [网络]({page})", "text/plain; charset=utf-8",
+        )
+        mock_http.routes[page] = (200, "# 网络\n\n调整防火墙设置。", "text/markdown; charset=utf-8")
+    data = _search(query="如何使用Helm升级", source="auto", version="3.5.x")
+
+    assert data["filters"]["language"] == "en"
+    assert [row["url"] for row in data["results"]] == [f"{ENT}/en/3.5.x/deploy/upgrade"]
+    assert any("English results" in notice for notice in data["notices"])
+    assert all(url.startswith(ENT) and "llms-full" not in url for url in mock_http.requested)
 
 
 def test_language_explicit_and_all(mock_http) -> None:
@@ -317,6 +351,22 @@ def test_ranking_weights_title_and_heading_over_body() -> None:
     results = tools._search_documents(documents, query="retry policy", limit=3)
 
     assert [result.title for result in results] == ["Retry Policy", "Nodes", "Overview"]
+
+
+def test_cjk_bigrams_recall_mixed_query_and_prefer_intact_phrase() -> None:
+    docs = [
+        _doc("Dify 知识库", "learn/knowledge-base", "在工作空间中管理资料。"),
+        _doc("Dify", "learn/other", "知识更新以及常见识库设置。"),
+        _doc("Rapid", "learn/rapid", "Unrelated."),
+    ]
+    snapshot = tools._build_corpus(docs)
+    assert tools._query_terms("请问如何使用dify知识库吗") == ["使用", "dify", "知识", "识库"]
+
+    results, count = tools._search_corpora([snapshot], query="请问如何Dify知识库呢", limit=5, edition="all")
+    assert count == 3
+    assert [result.title for result in results] == ["Dify 知识库", "Dify"]
+    assert results[0].matched_terms == ("dify", "知识", "识库")
+    assert not tools._search_documents(docs, query="api", limit=5)
 
 
 def test_stopwords_do_not_count_as_matches() -> None:

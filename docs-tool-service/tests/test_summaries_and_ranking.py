@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
 from docs_tool_service import tools
+from docs_tool_service.settings import Settings
 
-SETTINGS = SimpleNamespace(docs_timeout_seconds=5.0, docs_cache_ttl_seconds=900.0)
+SETTINGS = Settings()
 COM = "https://docs.dify.ai"
 ENT = "https://enterprise-docs.dify.ai"
 
@@ -153,10 +153,8 @@ def mock_docs(monkeypatch):
         "_http_client",
         lambda settings: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
-    tools._DOCS_CACHE.clear()
-    tools._document_fields.cache_clear()
-    yield routes
-    tools._DOCS_CACHE.clear()
+    with tools.use_content_state(tools.ContentState()):
+        yield routes
 
 
 def _search(**arguments: Any) -> dict[str, Any]:

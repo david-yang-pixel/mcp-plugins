@@ -2,22 +2,30 @@ from __future__ import annotations
 
 import asyncio
 import html as html_lib
+import logging
 import math
 import re
-import time
 import xml.etree.ElementTree as ET
-from collections import OrderedDict
-from dataclasses import dataclass
-from functools import lru_cache
+from bisect import bisect_left
+from collections import Counter, defaultdict
+from collections.abc import AsyncIterator, Iterable, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
-from typing import Any, Iterable
+from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import httpx
 import yaml
 
+from .cache import Cached, Loaded, RefreshCache
 from .mcp import failure, optional_int, optional_str, required_str, success
 from .settings import Settings
+
+logger = logging.getLogger(__name__)
 
 DOCS_FULL_URLS = {
     "official_docs_community": "https://docs.dify.ai/llms-full.txt",
@@ -32,21 +40,13 @@ DOCS_TRANSLATED_INDEXES = {
         "https://docs.dify.ai/_llms/zh.md",
         "https://docs.dify.ai/_llms/ja.md",
     ),
-    "official_docs_enterprise": (
-        "https://enterprise-docs.dify.ai/_llms/zh/3-12-x.md",
-        "https://enterprise-docs.dify.ai/_llms/ja/3-12-x.md",
-    ),
 }
 
 COMMUNITY_SOURCE = "official_docs_community"
 ENTERPRISE_SOURCE = "official_docs_enterprise"
 
-# Enterprise docs publish one llms index per version family and language, e.g.
-# https://enterprise-docs.dify.ai/_llms/en/3-5-x.txt. The root llms.txt lists the
-# published version families. Page URLs carry the family as a path segment
-# (/en/3.5.x/...), which is what search results are filtered on.
 ENTERPRISE_VERSIONS_INDEX_URL = "https://enterprise-docs.dify.ai/llms.txt"
-ENTERPRISE_VERSION_INDEX_TEMPLATE = "https://enterprise-docs.dify.ai/_llms/{language}/{slug}.txt"
+ENTERPRISE_VERSION_INDEX_TEMPLATE = "https://enterprise-docs.dify.ai/_llms/{language}/{slug}.{extension}"
 MAX_VERSION_CORPORA = 8
 
 DOC_LANGUAGES = ("en", "zh", "ja")
@@ -54,14 +54,16 @@ DOC_EDITIONS = ("all", "cloud", "self-hosted")
 
 # With edition=cloud, shared pages (API reference, plugin development, learn, ...)
 # stay in the results but Cloud-specific pages are preferred. A Cloud page scores
-# as if every query word it matches also hit one more field of this weight
-# (compare title 12, heading 8, URL path 6, body 2-5), scaled by the word's
-# rarity like any other field hit. Ranking still puts pages matching more query
-# words first, so the boost only reorders pages with the same number of matched
-# words. 0 disables it; edition=all and edition=self-hosted are unaffected.
+# an IDF-weighted bonus for each matched token. Complete query groups still
+# take priority. A value of 0 disables the bonus.
 CLOUD_EDITION_BOOST = 5.0
 
 SUMMARY_CHARS = 420
+READ_OPTIONS = {
+    "refresh": {"type": "boolean", "default": False, "description": "Fetch a new copy of the page"},
+    "section": {"type": "string", "default": "", "description": "Start at a matching heading when offset is zero"},
+    "query": {"type": "string", "default": "", "description": "Start at the first text match when offset is zero"},
+}
 
 SITE_SITEMAP_INDEX_URL = "https://dify.ai/sitemap-index.xml"
 DOCS_HOSTS = {"enterprise-docs.dify.ai", "docs.dify.ai"}
@@ -69,6 +71,8 @@ SITE_HOSTS = {"dify.ai", "www.dify.ai"}
 
 DEFAULT_READ_CHARS = 18_000
 MAX_READ_CHARS = 50_000
+MAX_READ_HEADINGS = 100
+MAX_READ_HEADING_CHARS = 160
 MAX_DOWNLOAD_BYTES = 12_000_000
 MAX_REDIRECTS = 5
 PAGE_FETCH_CONCURRENCY = 20
@@ -99,8 +103,9 @@ TOOLS = [
                     "default": "auto",
                     "description": (
                         "auto, all, en, zh, or ja. auto infers the language from the query "
-                        "(kana: ja, Han characters: zh, otherwise en) and falls back to all "
-                        "languages when nothing matches"
+                        "(kana: ja, Han characters: zh, otherwise en). With no matches, "
+                        "versioned searches try English in the same version, and unversioned "
+                        "searches try all languages"
                     ),
                 },
                 "version": {
@@ -140,7 +145,7 @@ TOOLS = [
         "description": (
             "Read a Dify official documentation page. Use offset and max_chars to read "
             "long pages completely without permanent truncation. Returns the page title, "
-            "language, version family, and edition; image links and the llms "
+            "language, version family, edition, and heading offsets; image links and the llms "
             "Documentation Index notice are removed from the content."
         ),
         "inputSchema": {
@@ -154,6 +159,7 @@ TOOLS = [
                     "minimum": 1,
                     "maximum": MAX_READ_CHARS,
                 },
+                **READ_OPTIONS,
             },
             "required": ["url"],
         },
@@ -218,6 +224,7 @@ TOOLS = [
                     "minimum": 1,
                     "maximum": MAX_READ_CHARS,
                 },
+                **READ_OPTIONS,
             },
             "required": ["url"],
         },
@@ -270,13 +277,82 @@ class SearchResult:
         }
 
 
-_DOCS_CACHE: dict[str, tuple[float, float, list[Document]]] = {}
-_SITEMAP_CACHE: tuple[float, float, list[str]] | None = None
-_ENTERPRISE_VERSIONS_CACHE: tuple[float, list[str]] | None = None
-# (version family, language) -> (expires_at, documents or None when not published)
-_VERSION_CORPUS_CACHE: "OrderedDict[tuple[str, str], tuple[float, list[Document] | None]]" = (
-    OrderedDict()
-)
+class OfficialContentError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass
+class ContentState:
+    client: httpx.AsyncClient | None = None
+    docs: RefreshCache[str, CorpusSnapshot] = field(default_factory=lambda: RefreshCache(2))
+    versions: RefreshCache[str, list[str]] = field(default_factory=lambda: RefreshCache(1))
+    version_corpora: RefreshCache[tuple[str, str], CorpusSnapshot] = field(
+        default_factory=lambda: RefreshCache(MAX_VERSION_CORPORA)
+    )
+    sitemap: RefreshCache[str, list[str]] = field(default_factory=lambda: RefreshCache(1))
+    pages: RefreshCache[str, ReadPage] = field(default_factory=lambda: RefreshCache(128))
+
+
+_DEFAULT_STATE = ContentState()
+_CONTENT_STATE = ContextVar("official_content", default=_DEFAULT_STATE)
+
+
+@contextmanager
+def use_content_state(state: ContentState | None) -> Iterator[None]:
+    token = _CONTENT_STATE.set(state or _DEFAULT_STATE)
+    try:
+        yield
+    finally:
+        _CONTENT_STATE.reset(token)
+
+
+@asynccontextmanager
+async def content_lifespan(settings: Settings) -> AsyncIterator[ContentState]:
+    async with _http_client(settings) as client:
+        state = ContentState(client=client)
+        warmup = asyncio.create_task(_prewarm(state, settings)) if settings.docs_prewarm else None
+        try:
+            yield state
+        finally:
+            if warmup is not None:
+                warmup.cancel()
+                await asyncio.gather(warmup, return_exceptions=True)
+            await asyncio.gather(*(
+                cache.aclose()
+                for cache in (state.docs, state.versions, state.version_corpora, state.sitemap, state.pages)
+            ))
+
+
+async def _prewarm(state: ContentState, settings: Settings) -> None:
+    with use_content_state(state):
+        outcomes = await asyncio.gather(
+            *(_load_docs_corpus(source, settings) for source in DOCS_FULL_URLS),
+            _load_site_urls(settings),
+            return_exceptions=True,
+        )
+    for result in outcomes:
+        if isinstance(result, Exception):
+            logger.warning("Official content prewarm failed: %s", result)
+
+
+@asynccontextmanager
+async def _client_for(settings: Settings) -> AsyncIterator[httpx.AsyncClient]:
+    client = _CONTENT_STATE.get().client
+    if client is not None:
+        yield client
+    else:
+        async with _http_client(settings) as client:
+            yield client
+
+
+@contextmanager
+def _refresh_errors() -> Iterator[None]:
+    try:
+        yield
+    except (httpx.HTTPError, ValueError) as exc:
+        raise OfficialContentError("OFFICIAL_CONTENT_REFRESH_ERROR", str(exc)) from exc
 
 
 async def handle(name: str, arguments: dict[str, Any], settings: Settings) -> dict[str, Any]:
@@ -295,7 +371,7 @@ async def handle(name: str, arguments: dict[str, Any], settings: Settings) -> di
             language = optional_str(arguments, "language", "auto") or "auto"
             section = optional_str(arguments, "section", "")
             urls, refreshed_at = await _load_site_urls(settings)
-            filtered = _filter_site_urls(urls, language=language, section=section)
+            filtered = await asyncio.to_thread(_filter_site_urls, urls, language=language, section=section)
             page = filtered[cursor : cursor + limit]
             next_cursor = cursor + len(page)
             if next_cursor >= len(filtered):
@@ -315,10 +391,11 @@ async def handle(name: str, arguments: dict[str, Any], settings: Settings) -> di
             language = optional_str(arguments, "language", "auto") or "auto"
             limit = optional_int(arguments, "limit", 10, minimum=1, maximum=50)
             urls, refreshed_at = await _load_site_urls(settings)
-            filtered = _filter_site_urls(urls, language=language, section="")
+            filtered = await asyncio.to_thread(_filter_site_urls, urls, language=language, section="")
+            results = await asyncio.to_thread(_search_site_urls, filtered, query=query, limit=limit)
             return success(
                 {
-                    "results": _search_site_urls(filtered, query=query, limit=limit),
+                    "results": results,
                     "indexed_pages": len(filtered),
                     "refreshed_at_unix": refreshed_at,
                 }
@@ -330,6 +407,8 @@ async def handle(name: str, arguments: dict[str, Any], settings: Settings) -> di
             return success(await _read_content(url, arguments, settings, prefer_markdown=False))
 
         return failure("UNKNOWN_TOOL", f"unknown tool: {name}")
+    except OfficialContentError as exc:
+        return failure(exc.code, str(exc))
     except ValueError as exc:
         return failure("BAD_ARGUMENT", str(exc))
     except httpx.HTTPStatusError as exc:
@@ -365,69 +444,71 @@ async def _docs_search(arguments: dict[str, Any], settings: Settings) -> dict[st
     else:
         languages = [language_arg]
 
-    documents: list[Document] = []
-    refreshed_at: list[float] = []
-    for item in sources:
-        source_documents, source_refreshed_at = await _load_docs_corpus(item, settings)
-        documents.extend(source_documents)
-        refreshed_at.append(source_refreshed_at)
-    indexed_pages = len(documents)
-
+    corpora: list[Cached[CorpusSnapshot]] = []
     notices: list[str] = []
     available_versions: list[str] | None = None
-    if version:
-        if ENTERPRISE_SOURCE not in sources:
-            documents = []
-            notices.append(
-                "official_docs_community is unversioned (it only publishes the latest "
-                "docs), so a version filter matches nothing there. Use "
-                "source=official_docs_enterprise for versioned docs or omit version."
-            )
-        else:
-            available_versions = await _load_enterprise_versions(settings, documents)
-            if version == "latest":
-                version = available_versions[0] if available_versions else ""
-            if version not in available_versions:
-                notices.append(
-                    f"Enterprise docs version {version or 'latest'} is not published. "
-                    f"Available versions: {', '.join(available_versions) or 'none'}."
-                )
-                documents = []
-            else:
-                documents = await _enterprise_version_documents(
-                    version, languages, documents, settings, notices
-                )
-                if COMMUNITY_SOURCE in sources:
-                    notices.append(
-                        "official_docs_community is unversioned and was excluded because a "
-                        "version filter is active."
-                    )
-
-    edition_pool = [document for document in documents if _matches_edition(document, edition)]
-    pool = [document for document in edition_pool if document.language in languages]
-    results = _search_documents(pool, query=search_query, limit=limit, edition=edition)
-    applied_language = language_arg if language_arg != "auto" else languages[0]
-    if not results and language_arg == "auto" and len(pool) != len(edition_pool):
-        fallback = _search_documents(
-            edition_pool, query=search_query, limit=limit, edition=edition
+    if not version:
+        corpora = list(await asyncio.gather(*(_load_docs_corpus(item, settings) for item in sources)))
+    elif ENTERPRISE_SOURCE not in sources:
+        notices.append(
+            "official_docs_community is unversioned (it only publishes the latest "
+            "docs), so a version filter matches nothing there. Use "
+            "source=official_docs_enterprise for versioned docs or omit version."
         )
-        if fallback:
+    else:
+        available_versions = await _load_enterprise_versions(settings)
+        if version == "latest":
+            version = available_versions[0] if available_versions else ""
+        if COMMUNITY_SOURCE in sources:
             notices.append(
-                f"No {languages[0]} results for this query; showing results from all languages."
+                "official_docs_community is unversioned and was excluded because a "
+                "version filter is active."
             )
-            results, pool, applied_language = fallback, edition_pool, "all"
-    if version and not results and available_versions is not None:
-        if pool:
-            notices.append(f"No pages in Enterprise docs {version} match this query.")
-        elif version in available_versions:
+        if version in available_versions:
+            corpora = await _enterprise_version_corpora(version, languages, settings, notices)
+        else:
             notices.append(
-                f"Enterprise docs {version} has no pages for language {applied_language}."
+                f"Enterprise docs version {version or 'latest'} is not published. "
+                f"Available versions: {', '.join(available_versions) or 'none'}."
             )
+
+    async def search(
+        selected: list[Cached[CorpusSnapshot]], in_languages: list[str]
+    ) -> tuple[list[SearchResult], int]:
+        if not selected:
+            return [], 0
+        return await asyncio.to_thread(
+            _search_corpora, [entry.value for entry in selected], query=search_query,
+            limit=limit, edition=edition, languages=in_languages,
+        )
+
+    results, searched_pages = await search(corpora, languages)
+    applied_language = language_arg if language_arg != "auto" else languages[0]
+    if not results and language_arg == "auto":
+        if version and available_versions is not None and version in available_versions and languages != ["en"]:
+            english = await _enterprise_version_corpora(version, ["en"], settings, notices)
+            corpora.extend(english)
+            fallback, english_pages = await search(english, ["en"])
+            if fallback:
+                notices.append(
+                    f"No {languages[0]} results; showing English results for Enterprise docs {version}."
+                )
+                results, searched_pages, applied_language = fallback, english_pages, "en"
+        elif not version:
+            fallback, fallback_pages = await search(corpora, list(DOC_LANGUAGES))
+            if fallback:
+                notices.append(
+                    f"No {languages[0]} results for this query; showing results from all languages."
+                )
+                results, searched_pages, applied_language = fallback, fallback_pages, "all"
+    notices.extend(notice for entry in corpora for notice in entry.value.notices)
+    if version and not results and available_versions is not None and version in available_versions:
+        notices.append(f"No pages in Enterprise docs {version} match this query and its filters.")
 
     payload: dict[str, Any] = {
         "results": [result.as_dict() for result in results],
-        "indexed_pages": indexed_pages,
-        "searched_pages": len(pool),
+        "indexed_pages": sum(len(entry.value.documents) for entry in corpora),
+        "searched_pages": searched_pages,
         "sources": sources,
         "languages": list(DOC_LANGUAGES),
         "filters": {
@@ -437,7 +518,7 @@ async def _docs_search(arguments: dict[str, Any], settings: Settings) -> dict[st
             "edition": edition,
         },
         "notices": notices,
-        "refreshed_at_unix": min(refreshed_at) if refreshed_at else None,
+        "refreshed_at_unix": min((entry.updated_at for entry in corpora), default=None),
     }
     if version_origin == "query":
         payload["filters"]["query_without_version"] = search_query
@@ -745,32 +826,23 @@ def _truncate(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-async def _load_enterprise_versions(
-    settings: Settings,
-    documents: list[Document] | None = None,
-) -> list[str]:
-    global _ENTERPRISE_VERSIONS_CACHE
+async def _load_enterprise_versions(settings: Settings) -> list[str]:
+    async def load() -> Loaded[list[str]]:
+        with _refresh_errors():
+            async with _client_for(settings) as client:
+                text, _, _ = await _fetch_text_with_client(
+                    client, ENTERPRISE_VERSIONS_INDEX_URL,
+                    allowed_hosts=DOCS_HOSTS, max_bytes=MAX_DOWNLOAD_BYTES,
+                )
+            versions = await asyncio.to_thread(_parse_enterprise_versions, text)
+            if not versions:
+                raise ValueError("official Enterprise version index is empty")
+            return Loaded(versions)
 
-    now = time.monotonic()
-    if _ENTERPRISE_VERSIONS_CACHE and _ENTERPRISE_VERSIONS_CACHE[0] > now:
-        versions = list(_ENTERPRISE_VERSIONS_CACHE[1])
-    else:
-        async with _http_client(settings) as client:
-            text, _, _ = await _fetch_text_with_client(
-                client,
-                ENTERPRISE_VERSIONS_INDEX_URL,
-                allowed_hosts=DOCS_HOSTS,
-                max_bytes=MAX_DOWNLOAD_BYTES,
-            )
-        versions = _parse_enterprise_versions(text)
-        _ENTERPRISE_VERSIONS_CACHE = (
-            now + max(21_600.0, settings.docs_cache_ttl_seconds),
-            versions,
-        )
-    for document in documents or []:
-        if document.source == ENTERPRISE_SOURCE and document.version:
-            versions.append(document.version)
-    return sorted(set(versions), key=_version_key, reverse=True)
+    cached = await _CONTENT_STATE.get().versions.get(
+        "versions", load, ttl=settings.docs_corpus_ttl_seconds, stale=settings.docs_stale_ttl_seconds
+    )
+    return cached.value
 
 
 def _parse_enterprise_versions(text: str) -> list[str]:
@@ -781,118 +853,105 @@ def _parse_enterprise_versions(text: str) -> list[str]:
     return sorted(versions, key=_version_key, reverse=True)
 
 
-async def _enterprise_version_documents(
+def _enterprise_index_url(version: str, language: str, *, extension: str) -> str:
+    return ENTERPRISE_VERSION_INDEX_TEMPLATE.format(
+        language=language, slug=version.replace(".", "-"), extension=extension,
+    )
+
+
+async def _enterprise_version_corpora(
     version: str,
     languages: list[str],
-    documents: list[Document],
     settings: Settings,
     notices: list[str],
-) -> list[Document]:
-    """Return Enterprise documents of one version family for the given languages.
-
-    The default corpus only holds the current version (plus one translated
-    version); missing (version, language) pairs are fetched from that version's
-    own llms index and cached.
-    """
-    selected = [
-        document
-        for document in documents
-        if document.source == ENTERPRISE_SOURCE and document.version == version
-    ]
-    present = {document.language for document in selected}
-    for language in languages:
-        if language in present:
-            continue
-        extra = await _load_enterprise_version_corpus(version, language, settings)
-        if extra is None:
+) -> list[Cached[CorpusSnapshot]]:
+    corpora = await asyncio.gather(*(
+        _load_enterprise_version_corpus(version, language, settings) for language in languages
+    ))
+    selected: list[Cached[CorpusSnapshot]] = []
+    for language, entry in zip(languages, corpora, strict=True):
+        if not entry.value.documents:
             notices.append(f"Enterprise docs {version} is not published in language {language}.")
             continue
-        selected.extend(document for document in extra if document.version == version)
-    return _dedupe_documents(selected)
+        selected.append(entry)
+    return selected
 
 
 async def _load_enterprise_version_corpus(
     version: str,
     language: str,
     settings: Settings,
-) -> list[Document] | None:
-    key = (version, language)
-    now = time.monotonic()
-    cached = _VERSION_CORPUS_CACHE.get(key)
-    if cached and cached[0] > now:
-        _VERSION_CORPUS_CACHE.move_to_end(key)
-        return cached[1]
+) -> Cached[CorpusSnapshot]:
+    async def load() -> Loaded[CorpusSnapshot]:
+        with _refresh_errors():
+            async with _client_for(settings) as client:
+                index_url = _enterprise_index_url(version, language, extension="txt")
+                references = await _load_page_references(client, index_url, optional_root=True)
+                if references is None and language != "en":
+                    index_url = _enterprise_index_url(version, language, extension="md")
+                    references = await _load_page_references(client, index_url, optional_root=True)
+                documents, notice = await _fetch_documents(client, references or [], source=ENTERPRISE_SOURCE)
+            selected = [
+                document for document in documents
+                if document.version == version and document.language == language
+            ]
+            snapshot = await asyncio.to_thread(_build_corpus, selected, notices=(notice,) if notice else ())
+            return Loaded(snapshot, partial=bool(notice))
 
-    index_url = ENTERPRISE_VERSION_INDEX_TEMPLATE.format(
-        language=language, slug=version.replace(".", "-")
+    return await _CONTENT_STATE.get().version_corpora.get(
+        (version, language), load,
+        ttl=settings.docs_corpus_ttl_seconds, stale=settings.docs_stale_ttl_seconds,
     )
-    documents: list[Document] | None
-    async with _http_client(settings) as client:
-        try:
-            references = await _load_page_references(
-                client, index_url, allowed_hosts=DOCS_HOSTS
-            )
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code != 404:
-                raise
-            documents = None
-        else:
-            documents = _dedupe_documents(
-                await _fetch_documents(client, references, source=ENTERPRISE_SOURCE)
-            )
-
-    ttl = max(21_600.0, settings.docs_cache_ttl_seconds)
-    _VERSION_CORPUS_CACHE[key] = (now + ttl, documents)
-    _VERSION_CORPUS_CACHE.move_to_end(key)
-    while len(_VERSION_CORPUS_CACHE) > MAX_VERSION_CORPORA:
-        _VERSION_CORPUS_CACHE.popitem(last=False)
-    return documents
 
 
-async def _load_docs_corpus(source: str, settings: Settings) -> tuple[list[Document], float]:
-    now = time.monotonic()
-    cached = _DOCS_CACHE.get(source)
-    if cached and cached[0] > now:
-        return cached[2], cached[1]
+async def _load_docs_corpus(source: str, settings: Settings) -> Cached[CorpusSnapshot]:
+    async def load() -> Loaded[CorpusSnapshot]:
+        with _refresh_errors():
+            snapshot = await _refresh_docs_corpus(source, settings)
+        return Loaded(snapshot, partial=bool(snapshot.notices))
 
-    async with _http_client(settings) as client:
+    return await _CONTENT_STATE.get().docs.get(
+        source, load, ttl=settings.docs_corpus_ttl_seconds, stale=settings.docs_stale_ttl_seconds
+    )
+
+
+async def _refresh_docs_corpus(source: str, settings: Settings) -> CorpusSnapshot:
+    if source == ENTERPRISE_SOURCE:
+        latest, *_ = await _load_enterprise_versions(settings)
+        indexes = [_enterprise_index_url(latest, lang, extension="md") for lang in ("zh", "ja")]
+    else:
+        indexes = DOCS_TRANSLATED_INDEXES[source]
+
+    async with _client_for(settings) as client:
         full_text, _, _ = await _fetch_text_with_client(
-            client,
-            DOCS_FULL_URLS[source],
-            allowed_hosts=DOCS_HOSTS,
-            max_bytes=MAX_DOWNLOAD_BYTES,
+            client, DOCS_FULL_URLS[source], allowed_hosts=DOCS_HOSTS, max_bytes=MAX_DOWNLOAD_BYTES,
         )
-        documents = _parse_llms_full(full_text, source=source)
-        references: list[PageReference] = []
-        for index_url in DOCS_TRANSLATED_INDEXES[source]:
-            references.extend(
-                await _load_page_references(client, index_url, allowed_hosts=DOCS_HOSTS)
-            )
-        existing_urls = {document.url for document in documents}
-        references = [
-            reference
-            for reference in references
-            if _without_markdown_suffix(reference.url) not in existing_urls
+        documents = await asyncio.to_thread(_parse_llms_full, full_text, source=source)
+        translated = [
+            await _load_page_references(client, index, optional_root=source == ENTERPRISE_SOURCE)
+            for index in indexes
         ]
-        documents.extend(await _fetch_documents(client, references, source=source))
+        existing_urls = {document.url for document in documents}
+        references = _dedupe_references([
+            reference
+            for group in translated if group is not None
+            for reference in group
+            if _without_markdown_suffix(reference.url) not in existing_urls
+        ])
+        extra, notice = await _fetch_documents(client, references, source=source)
+        documents.extend(extra)
 
-    documents = _dedupe_documents(documents)
     if not documents:
         raise ValueError(f"official docs corpus is empty: {source}")
-    refreshed_at = time.time()
-    # Full multilingual corpora are expensive to rebuild. Keep them for at least
-    # six hours while still honoring a larger configured TTL.
-    ttl = max(21_600.0, settings.docs_cache_ttl_seconds)
-    _DOCS_CACHE[source] = (now + ttl, refreshed_at, documents)
-    return documents, refreshed_at
+    return await asyncio.to_thread(_build_corpus, documents, notices=(notice,) if notice else ())
 
 
 async def _load_page_references(
     client: httpx.AsyncClient,
     root_index_url: str,
     *,
-    allowed_hosts: set[str],
-) -> list[PageReference]:
+    optional_root: bool = False,
+) -> list[PageReference] | None:
     pending = [root_index_url]
     seen_indexes: set[str] = set()
     references: list[PageReference] = []
@@ -901,13 +960,15 @@ async def _load_page_references(
         if index_url in seen_indexes:
             continue
         seen_indexes.add(index_url)
-        text, _, _ = await _fetch_text_with_client(
-            client,
-            index_url,
-            allowed_hosts=allowed_hosts,
-            max_bytes=MAX_DOWNLOAD_BYTES,
-        )
-        for reference in _parse_llms_index(text):
+        try:
+            text, _, _ = await _fetch_text_with_client(
+                client, index_url, allowed_hosts=DOCS_HOSTS, max_bytes=MAX_DOWNLOAD_BYTES,
+            )
+        except httpx.HTTPStatusError as exc:
+            if optional_root and index_url == root_index_url and exc.response.status_code == 404:
+                return None
+            raise
+        for reference in await asyncio.to_thread(_parse_llms_index, text):
             if "/_llms/" in reference.url:
                 if reference.url not in seen_indexes:
                     pending.append(reference.url)
@@ -921,74 +982,68 @@ async def _fetch_documents(
     references: list[PageReference],
     *,
     source: str,
-) -> list[Document]:
+) -> tuple[list[Document], str]:
     semaphore = asyncio.Semaphore(PAGE_FETCH_CONCURRENCY)
 
-    async def fetch(reference: PageReference) -> tuple[Document | None, str | None]:
+    async def fetch(reference: PageReference) -> Document:
         async with semaphore:
-            try:
-                content, _, final_url = await _fetch_text_with_client(
-                    client,
-                    reference.url,
-                    allowed_hosts=DOCS_HOSTS,
-                    max_bytes=MAX_DOWNLOAD_BYTES,
-                )
-                return (
-                    _make_document(
-                        title=reference.title or _extract_title(content),
-                        url=_without_markdown_suffix(final_url),
-                        content=content,
-                        source=source,
-                    ),
-                    None,
-                )
-            except (httpx.HTTPError, ValueError) as exc:
-                return None, f"{reference.url}: {exc}"
+            content, _, final_url = await _fetch_text_with_client(
+                client, reference.url, allowed_hosts=DOCS_HOSTS, max_bytes=MAX_DOWNLOAD_BYTES,
+            )
+            return await asyncio.to_thread(_document_from_page, reference, final_url, content, source)
 
-    results = await asyncio.gather(*(fetch(reference) for reference in references))
-    documents = [document for document, _ in results if document is not None]
-    errors = [error for _, error in results if error is not None]
-    if errors:
-        raise ValueError(
-            f"failed to refresh {len(errors)} official docs pages; first failure: {errors[0]}"
-        )
-    return documents
+    outcomes = await asyncio.gather(*(fetch(reference) for reference in references), return_exceptions=True)
+    documents: list[Document] = []
+    errors: list[Exception] = []
+    for outcome in outcomes:
+        if isinstance(outcome, Document):
+            documents.append(outcome)
+        elif isinstance(outcome, (httpx.HTTPError, OfficialContentError, ValueError)):
+            errors.append(outcome)
+        else:
+            raise outcome
+    if not errors:
+        return documents, ""
+    notice = f"Partial official docs corpus for {source}: {len(errors)} of {len(references)} pages failed."
+    if not documents or len(errors) * 5 > len(references):
+        first = errors[0]
+        code = first.code if isinstance(first, OfficialContentError) else "OFFICIAL_CONTENT_REFRESH_ERROR"
+        raise OfficialContentError(code, f"{notice} First failure: {first}") from first
+    logger.warning("%s First failure: %s", notice, errors[0])
+    return documents, notice
+
+
+def _document_from_page(
+    reference: PageReference, final_url: str, content: str, source: str,
+) -> Document:
+    return _make_document(
+        title=reference.title or _extract_title(content),
+        url=_without_markdown_suffix(final_url),
+        content=content,
+        source=source,
+    )
 
 
 async def _load_site_urls(settings: Settings) -> tuple[list[str], float]:
-    global _SITEMAP_CACHE
+    async def load() -> Loaded[list[str]]:
+        with _refresh_errors():
+            async with _client_for(settings) as client:
+                index_text, _, _ = await _fetch_text_with_client(
+                    client, SITE_SITEMAP_INDEX_URL, allowed_hosts=SITE_HOSTS, max_bytes=MAX_DOWNLOAD_BYTES,
+                )
+                sitemap_urls = await asyncio.to_thread(_parse_sitemap, index_text)
+                page_urls: list[str] = []
+                for sitemap_url in sitemap_urls:
+                    sitemap_text, _, _ = await _fetch_text_with_client(
+                        client, sitemap_url, allowed_hosts=SITE_HOSTS, max_bytes=MAX_DOWNLOAD_BYTES,
+                    )
+                    page_urls.extend(await asyncio.to_thread(_parse_sitemap, sitemap_text))
+            return Loaded(_dedupe_urls(url for url in page_urls if _is_allowed(url, SITE_HOSTS)))
 
-    now = time.monotonic()
-    if _SITEMAP_CACHE and _SITEMAP_CACHE[0] > now:
-        return _SITEMAP_CACHE[2], _SITEMAP_CACHE[1]
-
-    async with _http_client(settings) as client:
-        index_text, _, _ = await _fetch_text_with_client(
-            client,
-            SITE_SITEMAP_INDEX_URL,
-            allowed_hosts=SITE_HOSTS,
-            max_bytes=MAX_DOWNLOAD_BYTES,
-        )
-        sitemap_urls = _parse_sitemap(index_text)
-        page_urls: list[str] = []
-        for sitemap_url in sitemap_urls:
-            _validate_url(sitemap_url, SITE_HOSTS)
-            sitemap_text, _, _ = await _fetch_text_with_client(
-                client,
-                sitemap_url,
-                allowed_hosts=SITE_HOSTS,
-                max_bytes=MAX_DOWNLOAD_BYTES,
-            )
-            page_urls.extend(_parse_sitemap(sitemap_text))
-
-    page_urls = _dedupe_urls(url for url in page_urls if _is_allowed(url, SITE_HOSTS))
-    refreshed_at = time.time()
-    _SITEMAP_CACHE = (
-        now + max(0.0, settings.docs_cache_ttl_seconds),
-        refreshed_at,
-        page_urls,
+    entry = await _CONTENT_STATE.get().sitemap.get(
+        "site", load, ttl=settings.docs_cache_ttl_seconds, stale=settings.docs_stale_ttl_seconds,
     )
-    return page_urls, refreshed_at
+    return entry.value, entry.updated_at
 
 
 def _parse_llms_full(content: str, *, source: str) -> list[Document]:
@@ -1051,125 +1106,199 @@ def _parse_sitemap(content: str) -> list[str]:
 _STOPWORDS = frozenset(
     """a an and are as at be by can could do does for from get how i if in into is it its
     me my not of on or should that the this to use using via was what when where which
-    who why will with you your 如何 怎么 怎样 什么 为什么 的 是 吗 呢""".split()
+    who why will with you your 的 是 吗 呢 啊 在 于 和 与 了""".split()
 )
+_CJK_QUESTIONS = re.compile(r"为什么|怎么(?:样)?|怎样|什么|如何|请问|请帮我|能否|是否|可不可以")
+_TOKEN_RUNS = re.compile(r"[a-z0-9]+|[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f\U00020000-\U000323af]+")
+_FIELD_WEIGHTS = (12.0, 8.0, 6.0, 3.0)  # title, headings, URL path, body
+_FIELD_LENGTH_NORMALIZATION = (0.25, 0.35, 0.25, 0.65)
+_HEADING_LINE = re.compile(r"(?m)^ {0,3}(?P<marker>#{1,6})[ \t]+(?P<title>[^\n]+)")
 
 
-@dataclass
-class _TermMatch:
-    title: bool = False
-    heading: bool = False
-    path: bool = False
-    body_count: int = 0
-
-    @property
-    def any(self) -> bool:
-        return self.title or self.heading or self.path or self.body_count > 0
+def _tokens(normalized: str, *, for_index: bool = False, strip_questions: bool = False) -> list[str]:
+    tokens: list[str] = []
+    for match in _TOKEN_RUNS.finditer(normalized):
+        run = match.group()
+        if run.isascii():
+            tokens.append(run)
+            continue
+        for span in _CJK_QUESTIONS.split(run) if strip_questions else (run,):
+            if strip_questions:
+                span = span.rstrip("的吗呢啊")
+            if len(span) == 1 or for_index:
+                tokens.extend(span)
+            tokens.extend(span[i : i + 2] for i in range(len(span) - 1))
+    return tokens
 
 
 def _query_terms(normalized: str) -> list[str]:
-    tokens = list(dict.fromkeys(_tokens(normalized)))
+    tokens = _tokens(normalized, strip_questions=True)
     meaningful = [token for token in tokens if token not in _STOPWORDS]
-    return meaningful or tokens
+    return list(dict.fromkeys(meaningful or tokens or _tokens(normalized)))
 
 
 def _term_pattern(term: str) -> re.Pattern[str]:
     escaped = re.escape(term)
-    if re.fullmatch(r"[0-9a-z]+", term):
-        # Word-prefix match: "timeout" matches "timeouts" but "api" not "rapid".
+    if term.isascii():
         return re.compile(rf"(?<![0-9a-z]){escaped}")
     return re.compile(escaped)
 
 
-@lru_cache(maxsize=32_768)
-def _document_fields(document: Document) -> dict[str, str]:
-    return {
-        "title": _normalize(document.title),
-        "path": _normalize(re.sub(r"[-_/.]+", " ", urlparse(document.url).path)),
-        "heading": _normalize(" ".join(re.findall(r"(?m)^#{1,6}[ \t]+(.+)$", document.content))),
-        "body": _normalize(document.content),
-    }
+@dataclass(frozen=True)
+class CorpusSnapshot:
+    documents: tuple[Document, ...]
+    fields: tuple[tuple[str, ...], ...]
+    field_lengths: tuple[tuple[int, ...], ...]
+    postings: dict[str, dict[int, tuple[int, ...]]]
+    ascii_vocabulary: tuple[str, ...]
+    notices: tuple[str, ...]
+
+
+def _build_corpus(documents: list[Document], *, notices: tuple[str, ...] = ()) -> CorpusSnapshot:
+    unique = _dedupe_documents(documents)
+    fields: list[tuple[str, ...]] = []
+    lengths: list[tuple[int, ...]] = []
+    postings: dict[str, dict[int, tuple[int, ...]]] = defaultdict(dict)
+    for doc_id, document in enumerate(unique):
+        headings = " ".join(
+            match.group("title") for _, prose in _prose_chunks(document.content)
+            for match in _HEADING_LINE.finditer(prose)
+        )
+        parts = tuple(map(_normalize, (document.title, headings, urlparse(document.url).path, document.content)))
+        fields.append(parts)
+        counts = tuple(Counter(_tokens(part, for_index=True)) for part in parts)
+        lengths.append(tuple(count.total() for count in counts))
+        for term in set().union(*counts):
+            postings[term][doc_id] = tuple(count[term] for count in counts)
+    return CorpusSnapshot(
+        tuple(unique), tuple(fields), tuple(lengths), dict(postings),
+        tuple(sorted(term for term in postings if term.isascii())), notices,
+    )
+
+
+def _term_postings(
+    corpus: CorpusSnapshot, term: str, eligible: set[int]
+) -> dict[int, tuple[int, ...]]:
+    if not term.isascii():
+        return {doc_id: tf for doc_id, tf in corpus.postings.get(term, {}).items() if doc_id in eligible}
+
+    # Word-prefix matches keep "timeout" discoverable in "timeouts" while
+    # excluding words such as "rapid" from searches for "api".
+    vocabulary = corpus.ascii_vocabulary
+    posting: dict[int, tuple[int, ...]] = {}
+    index = bisect_left(vocabulary, term)
+    while index < len(vocabulary) and vocabulary[index].startswith(term):
+        for doc_id, counts in corpus.postings[vocabulary[index]].items():
+            if doc_id not in eligible:
+                continue
+            previous = posting.get(doc_id)
+            posting[doc_id] = counts if previous is None else tuple(
+                left + right for left, right in zip(previous, counts)
+            )
+        index += 1
+    return posting
+
+
+def _bm25f(
+    frequencies: tuple[int, ...], lengths: tuple[int, ...], averages: tuple[float, ...]
+) -> float:
+    weighted_frequency = sum(
+        weight * frequency / (1 - b + b * length / average)
+        for frequency, length, average, weight, b in zip(
+            frequencies, lengths, averages, _FIELD_WEIGHTS, _FIELD_LENGTH_NORMALIZATION
+        )
+        if frequency
+    )
+    k1 = 12.0
+    return (k1 + 1) * weighted_frequency / (k1 + weighted_frequency)
 
 
 def _search_documents(
-    documents: list[Document],
-    *,
-    query: str,
-    limit: int,
-    edition: str = "all",
+    documents: list[Document], *, query: str, limit: int, edition: str = "all",
 ) -> list[SearchResult]:
+    results, _ = _search_corpora([_build_corpus(documents)], query=query, limit=limit, edition=edition)
+    return results
+
+
+def _search_corpora(
+    corpora: list[CorpusSnapshot], *, query: str, limit: int, edition: str,
+    languages: list[str] | None = None,
+) -> tuple[list[SearchResult], int]:
     normalized = _normalize(query)
     terms = _query_terms(normalized)
-    if not terms:
-        return []
-    patterns = {term: _term_pattern(term) for term in terms}
+    eligible = [
+        {doc_id for doc_id, document in enumerate(corpus.documents)
+         if (languages is None or document.language in languages) and _matches_edition(document, edition)}
+        for corpus in corpora
+    ]
+    total = sum(map(len, eligible))
+    if not terms or not total:
+        return [], total
+
     phrase = normalized if len(terms) > 1 else ""
-
-    matches: list[tuple[Document, dict[str, _TermMatch], dict[str, str]]] = []
-    document_frequency = dict.fromkeys(terms, 0)
-    for document in documents:
-        fields = _document_fields(document)
-        term_matches: dict[str, _TermMatch] = {}
-        for term, pattern in patterns.items():
-            match = _TermMatch(
-                title=bool(pattern.search(fields["title"])),
-                heading=bool(pattern.search(fields["heading"])),
-                path=bool(pattern.search(fields["path"])),
-                body_count=sum(1 for _ in zip(range(10), pattern.finditer(fields["body"]))),
-            )
-            if match.any:
-                term_matches[term] = match
-                document_frequency[term] += 1
-        if term_matches:
-            matches.append((document, term_matches, fields))
-
-    total = max(1, len(documents))
-    idf = {
-        term: 1.0 + math.log((total + 1) / (frequency + 1))
-        for term, frequency in document_frequency.items()
+    cjk_phrases = {
+        part: set(_tokens(part))
+        for run in _TOKEN_RUNS.findall(normalized) if not run.isascii()
+        for span in _CJK_QUESTIONS.split(run)
+        if len(part := span.rstrip("的吗呢啊")) > 2
     }
+    standalone_terms = set(terms).difference(*cjk_phrases.values())
+    field_lengths = (corpus.field_lengths[doc_id] for corpus, ids in zip(corpora, eligible) for doc_id in ids)
+    totals = [0] * len(_FIELD_WEIGHTS)
+    for lengths in field_lengths:
+        for field_id, length in enumerate(lengths):
+            totals[field_id] += length
+    averages = tuple(max(length / total, 1) for length in totals)
+
+    idf: dict[str, float] = {}
+    candidates: dict[tuple[int, int], list[tuple[str, float]]] = defaultdict(list)
+    for term in terms:
+        postings = [_term_postings(corpus, term, ids) for corpus, ids in zip(corpora, eligible)]
+        frequency = sum(map(len, postings))
+        idf[term] = math.log1p((total - frequency + 0.5) / (frequency + 0.5))
+        for corpus_id, (corpus, posting) in enumerate(zip(corpora, postings)):
+            for doc_id, counts in posting.items():
+                score = _bm25f(counts, corpus.field_lengths[doc_id], averages)
+                candidates[corpus_id, doc_id].append((term, score))
 
     scored: list[tuple[int, float, Document, tuple[str, ...]]] = []
-    for document, term_matches, fields in matches:
-        score = 0.0
-        for term, match in term_matches.items():
-            field_score = (
-                12.0 * match.title
-                + 8.0 * match.heading
-                + 6.0 * match.path
-                + (2.0 + 3.0 * min(match.body_count, 5) / 5 if match.body_count else 0.0)
-            )
-            score += idf[term] * field_score
+    for (corpus_id, doc_id), matches in candidates.items():
+        corpus = corpora[corpus_id]
+        document = corpus.documents[doc_id]
+        boost = CLOUD_EDITION_BOOST if edition == document.edition == "cloud" else 0.0
+        score = sum(idf[term] * (weight + boost) for term, weight in matches)
+        title, headings, path, body = corpus.fields[doc_id]
         if phrase:
-            score += 30.0 * (phrase in fields["title"])
-            score += 20.0 * (phrase in fields["heading"])
-            score += 10.0 * (phrase in fields["body"])
-        if edition == "cloud" and document.edition == "cloud":
-            score += CLOUD_EDITION_BOOST * sum(idf[term] for term in term_matches)
-        matched = tuple(term for term in terms if term in term_matches)
-        scored.append((len(matched), score, document, matched))
+            score += 30.0 * (phrase in title) + 20.0 * (phrase in headings) + 10.0 * (phrase in body)
+        matched = tuple(term for term, _ in matches)
+        coverage = len(standalone_terms.intersection(matched))
+        for part, bigrams in cjk_phrases.items():
+            if bigrams.issubset(matched):
+                title_hit, heading_hit, path_hit, body_hit = (part in value for value in (title, headings, path, body))
+                if title_hit or heading_hit or path_hit or body_hit:
+                    coverage += 1
+                    if part != phrase:
+                        score += 16.0 * title_hit + 14.0 * heading_hit + 2.0 * body_hit
+        scored.append((coverage, score, document, matched))
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2].title.casefold(), item[2].url))
 
-    # All query words first, then by number of matched words, then weighted score.
-    scored.sort(
-        key=lambda item: (-item[0], -item[1], item[2].title.casefold(), item[2].url)
-    )
-    results: list[SearchResult] = []
-    for _, _, document, matched in scored[:limit]:
-        snippet_terms = sorted(matched, key=lambda term: -idf[term])
-        results.append(
-            SearchResult(
-                title=document.title,
-                url=document.url,
-                description=document.summary
-                or _make_snippet(document.content, phrase, snippet_terms, patterns=patterns),
-                source=document.source,
-                language=document.language,
-                version=document.version or None,
-                edition=document.edition,
-                matched_terms=matched,
-            )
+    patterns = {term: _term_pattern(term) for term in terms}
+    results = [
+        SearchResult(
+            title=document.title,
+            url=document.url,
+            description=document.summary or _make_snippet(
+                document.content, phrase, sorted(matched, key=lambda term: -idf[term]), patterns=patterns,
+            ),
+            source=document.source,
+            language=document.language,
+            version=document.version or None,
+            edition=document.edition,
+            matched_terms=matched,
         )
-    return results
+        for _, _, document, matched in scored[:limit]
+    ]
+    return results, total
 
 
 def _search_site_urls(urls: list[str], *, query: str, limit: int) -> list[dict[str, str]]:
@@ -1192,6 +1321,24 @@ def _search_site_urls(urls: list[str], *, query: str, limit: int) -> list[dict[s
     return [{"title": title, "url": url} for _, title, url in scored[:limit]]
 
 
+@dataclass(frozen=True)
+class Heading:
+    title: str
+    offset: int
+    level: int
+
+
+@dataclass(frozen=True)
+class ReadPage:
+    title: str
+    content: str
+    url: str
+    headings: tuple[Heading, ...]
+    language: str = ""
+    version: str = ""
+    edition: str = ""
+
+
 async def _read_content(
     url: str,
     arguments: dict[str, Any],
@@ -1200,62 +1347,138 @@ async def _read_content(
     prefer_markdown: bool,
 ) -> dict[str, Any]:
     offset = optional_int(arguments, "offset", 0, minimum=0, maximum=2_147_483_647)
-    max_chars = optional_int(
-        arguments,
-        "max_chars",
-        DEFAULT_READ_CHARS,
-        minimum=1,
-        maximum=MAX_READ_CHARS,
-    )
-    allowed_hosts = DOCS_HOSTS if prefer_markdown else SITE_HOSTS
-    fetch_url = _markdown_url(url) if prefer_markdown else url
-    async with _http_client(settings) as client:
-        try:
-            text, content_type, final_url = await _fetch_text_with_client(
-                client,
-                fetch_url,
-                allowed_hosts=allowed_hosts,
-                max_bytes=MAX_DOWNLOAD_BYTES,
-            )
-        except httpx.HTTPStatusError as exc:
-            if not prefer_markdown or fetch_url == url or exc.response.status_code != 404:
-                raise
-            text, content_type, final_url = await _fetch_text_with_client(
-                client,
-                url,
-                allowed_hosts=allowed_hosts,
-                max_bytes=MAX_DOWNLOAD_BYTES,
-            )
+    max_chars = optional_int(arguments, "max_chars", DEFAULT_READ_CHARS, minimum=1, maximum=MAX_READ_CHARS)
+    section = optional_str(arguments, "section")
+    query = optional_str(arguments, "query")
+    refresh = arguments.get("refresh", False)
+    if not isinstance(refresh, bool):
+        raise ValueError("refresh must be a boolean")
+    cache_url = urlparse(url)._replace(fragment="").geturl()
 
-    if "html" in content_type.casefold():
-        title, text = _strip_html(text)
-    else:
-        title = _extract_title(text)
-    text = _clean_content(text)
-    if not title:
-        title = _extract_title(text)
+    async def load() -> Loaded[ReadPage]:
+        return Loaded(await _load_read_page(cache_url, settings, prefer_markdown=prefer_markdown))
+
+    entry = await _CONTENT_STATE.get().pages.get(
+        cache_url, load, ttl=settings.docs_page_cache_ttl_seconds, refresh=refresh,
+    )
+    page = entry.value
+    text = page.content
     total_chars = len(text)
+    notices: list[str] = []
+    if not offset and (section or query):
+        offset, notices = await asyncio.to_thread(_locate_page_offset, page, section, query)
     safe_offset = min(offset, total_chars)
     end = min(safe_offset + max_chars, total_chars)
+    if end < total_chars:
+        end = _page_end(text, safe_offset, end)
     next_offset = end if end < total_chars else None
     payload: dict[str, Any] = {
         "url": url,
-        "fetched_url": final_url,
-        "title": title,
+        "fetched_url": page.url,
+        "title": page.title,
         "content": text[safe_offset:end],
         "offset": safe_offset,
         "next_offset": next_offset,
         "total_chars": total_chars,
         "truncated": next_offset is not None,
+        "headings": [
+            {"title": heading.title[:MAX_READ_HEADING_CHARS], "offset": heading.offset}
+            for heading in page.headings[:MAX_READ_HEADINGS]
+        ],
     }
+    if notices:
+        payload["notices"] = notices
     if prefer_markdown:
-        language, version, edition = _classify_document(_without_markdown_suffix(final_url), text)
-        payload.update({"language": language, "version": version or None, "edition": edition})
+        payload.update({"language": page.language, "version": page.version or None, "edition": page.edition})
     return payload
 
 
+def _page_end(text: str, start: int, end: int) -> int:
+    window_start = max(start + 1, end - 500)
+    for boundary in ("\n\n", "\n"):
+        position = text.rfind(boundary, window_start, end)
+        if position != -1:
+            return position + len(boundary)
+    return end
+
+
+def _locate_page_offset(page: ReadPage, section: str, query: str) -> tuple[int, list[str]]:
+    start, end = 0, len(page.content)
+    if section:
+        name = section.casefold()
+        titles = [heading.title.casefold() for heading in page.headings]
+        index = next((i for i, title in enumerate(titles) if title == name), None)
+        if index is None:
+            index = next((i for i, title in enumerate(titles) if name in title), None)
+        if index is None:
+            return 0, [f"Section not found: {section}"]
+        selected = page.headings[index]
+        start = selected.offset
+        end = next((heading.offset for heading in page.headings[index + 1:] if heading.level <= selected.level), end)
+    if query:
+        match = re.compile(re.escape(query), re.I).search(page.content, start, end)
+        if match is None:
+            return start, ["Query text not found in the requested content."]
+        start = match.start()
+    return start, []
+
+
+async def _load_read_page(url: str, settings: Settings, *, prefer_markdown: bool) -> ReadPage:
+    allowed_hosts = DOCS_HOSTS if prefer_markdown else SITE_HOSTS
+    fetch_url = _markdown_url(url) if prefer_markdown else url
+    async with _client_for(settings) as client:
+        try:
+            text, content_type, final_url = await _fetch_text_with_client(
+                client, fetch_url, allowed_hosts=allowed_hosts, max_bytes=MAX_DOWNLOAD_BYTES,
+            )
+        except httpx.HTTPStatusError as exc:
+            if not prefer_markdown or fetch_url == url or exc.response.status_code != 404:
+                raise
+            text, content_type, final_url = await _fetch_text_with_client(
+                client, url, allowed_hosts=allowed_hosts, max_bytes=MAX_DOWNLOAD_BYTES,
+            )
+    return await asyncio.to_thread(_prepare_read_page, text, content_type, final_url, prefer_markdown)
+
+
+def _prepare_read_page(text: str, content_type: str, url: str, prefer_markdown: bool) -> ReadPage:
+    if "html" in content_type.casefold():
+        title, text = _strip_html(text, base_url=url)
+    else:
+        title = _extract_title(text.replace("\r\n", "\n"))
+    text = _clean_content(text)
+    headings = tuple(
+        Heading(
+            _inline_html_text(re.sub(r"[ \t]+#+[ \t]*$", "", match.group("title"))),
+            start + match.start(),
+            len(match.group("marker")),
+        )
+        for start, prose in _prose_chunks(text)
+        for match in _HEADING_LINE.finditer(prose)
+    )
+    classification = _classify_document(_without_markdown_suffix(url), text) if prefer_markdown else ("", "", "")
+    return ReadPage(title or _extract_title(text), text, url, headings, *classification)
+
+
 _FRONTMATTER = re.compile(r"\A\ufeff?---[ \t]*\n(?P<body>.*?)\n---[ \t]*(?:\n|\Z)", re.S)
-_CODE_FENCE = re.compile(r"(?ms)^[ \t]*(```|~~~).*?^[ \t]*\1[^\n]*$")
+_FENCE_LINE = re.compile(r"(?m)^[ \t]*(?P<fence>`{3,}|~{3,})(?P<tail>[^\n]*)(?:\n|$)")
+
+
+def _prose_chunks(text: str) -> Iterable[tuple[int, str]]:
+    """Yield the text outside Markdown fences, with its original offsets."""
+    start = 0
+    opened = ""
+    for match in _FENCE_LINE.finditer(text):
+        fence, tail = match.group("fence", "tail")
+        if not opened:
+            if fence.startswith("`") and "`" in tail:
+                continue
+            yield start, text[start : match.start()]
+            opened = fence
+        elif fence.startswith(opened) and not tail.strip():
+            start = match.end()
+            opened = ""
+    if not opened:
+        yield start, text[start:]
 
 
 def _extract_title(text: str) -> str:
@@ -1269,10 +1492,10 @@ def _extract_title(text: str) -> str:
                 if value:
                     return value
         text = text[frontmatter.end() :]
-    match = re.search(r"<title\b[^>]*>(.*?)</title>", text, re.I | re.S)
+    without_code = "\n".join(prose for _, prose in _prose_chunks(text))
+    match = re.search(r"<title\b[^>]*>(.*?)</title>", without_code, re.I | re.S)
     if match and _inline_html_text(match.group(1)):
         return _inline_html_text(match.group(1))
-    without_code = _CODE_FENCE.sub("", text)
     match = re.search(r"(?m)^[ \t]{0,3}#[ \t]+(.+?)[ \t]*#*[ \t]*$", without_code)
     if match:
         return _inline_html_text(match.group(1))
@@ -1328,8 +1551,18 @@ _BARE_IMAGE_URL = re.compile(
 
 
 def _clean_content(text: str) -> str:
-    """Remove llms index notices, Mintlify footer and image noise from docs content."""
+    """Remove page chrome and images while preserving fenced examples."""
     text = text.replace("\r\n", "\n")
+    parts: list[str] = []
+    cursor = 0
+    for start, prose in _prose_chunks(text):
+        parts.extend((text[cursor:start], _clean_prose(prose)))
+        cursor = start + len(prose)
+    parts.append(text[cursor:])
+    return "".join(parts).strip()
+
+
+def _clean_prose(text: str) -> str:
     text = _DOC_INDEX_HEADING.sub("", text)
     text = _DOC_INDEX_LINES.sub("", text)
     text = _MINTLIFY_BOILERPLATE.sub("", text)
@@ -1341,8 +1574,7 @@ def _clean_content(text: str) -> str:
     text = _EMPTY_FRAME.sub("", text)
     text = _BARE_IMAGE_URL.sub("", text)
     text = re.sub(r"[ \t]+\n", "\n", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
+    return re.sub(r"\n{3,}", "\n\n", text)
 
 
 def _http_client(settings: Settings) -> httpx.AsyncClient:
@@ -1361,39 +1593,80 @@ async def _fetch_text_with_client(
     allowed_hosts: set[str],
     max_bytes: int,
 ) -> tuple[str, str, str]:
+    for attempt in range(3):
+        delay = 0.25 * 2 ** attempt
+        try:
+            return await _fetch_text_once(client, url, allowed_hosts=allowed_hosts, max_bytes=max_bytes)
+        except httpx.TransportError:
+            if attempt == 2:
+                raise
+        except httpx.HTTPStatusError as exc:
+            if attempt == 2 or exc.response.status_code not in {429, 502, 503, 504}:
+                raise
+            delay = max(delay, _retry_after_seconds(exc.response.headers.get("Retry-After")))
+        await asyncio.sleep(delay)
+    raise AssertionError("unreachable")
+
+
+def _retry_after_seconds(value: str | None) -> float:
+    if not value:
+        return 0.0
+    if value.isascii() and value.isdecimal():
+        try:
+            seconds = float(value)
+            return seconds if math.isfinite(seconds) else 0.0
+        except ValueError:
+            return 0.0
+    try:
+        retry_at = parsedate_to_datetime(value)
+    except (ValueError, OverflowError):
+        return 0.0
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=UTC)
+    return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
+
+
+async def _fetch_text_once(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    allowed_hosts: set[str],
+    max_bytes: int,
+) -> tuple[str, str, str]:
     current_url = url
     for _ in range(MAX_REDIRECTS + 1):
-        _validate_url(current_url, allowed_hosts)
+        try:
+            _validate_url(current_url, allowed_hosts)
+        except ValueError as exc:
+            raise OfficialContentError("OFFICIAL_CONTENT_UNSAFE_URL", str(exc)) from exc
         async with client.stream("GET", current_url) as response:
             if response.is_redirect:
                 location = response.headers.get("location")
                 if not location:
                     response.raise_for_status()
-                current_url = urljoin(str(response.url), location)
+                try:
+                    current_url = urljoin(str(response.url), location)
+                except ValueError as exc:
+                    raise OfficialContentError("OFFICIAL_CONTENT_UNSAFE_URL", "invalid redirect URL") from exc
                 continue
             response.raise_for_status()
-            content_length = response.headers.get("content-length")
-            if content_length:
-                try:
-                    if int(content_length) > max_bytes:
-                        raise ValueError("official content response exceeds size limit")
-                except ValueError as exc:
-                    if str(exc) == "official content response exceeds size limit":
-                        raise
-            chunks: list[bytes] = []
-            received = 0
-            async for chunk in response.aiter_bytes():
-                received += len(chunk)
-                if received > max_bytes:
-                    raise ValueError("official content response exceeds size limit")
-                chunks.append(chunk)
             content_type = response.headers.get("content-type", "")
             if not _is_text_content(content_type):
-                raise ValueError("official content URL did not return readable text")
-            encoding = response.encoding or "utf-8"
-            text = b"".join(chunks).decode(encoding, errors="replace")
+                raise OfficialContentError("OFFICIAL_CONTENT_UNREADABLE", "official content URL did not return readable text")
+            try:
+                content_length = int(response.headers.get("content-length", "0"))
+            except ValueError:
+                content_length = 0
+            if content_length > max_bytes:
+                raise OfficialContentError("OFFICIAL_CONTENT_TOO_LARGE", "official content response exceeds size limit")
+            buffer = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(buffer) + len(chunk) > max_bytes:
+                    raise OfficialContentError("OFFICIAL_CONTENT_TOO_LARGE", "official content response exceeds size limit")
+                buffer.extend(chunk)
+            text = buffer.decode(response.encoding or "utf-8", errors="replace")
             return text, content_type, str(response.url)
-    raise ValueError("too many redirects from official content URL")
+    raise OfficialContentError("OFFICIAL_CONTENT_REDIRECT_ERROR", "too many redirects from official content URL")
 
 
 def _resolve_sources(source: str) -> list[str]:
@@ -1486,10 +1759,6 @@ def _without_markdown_suffix(url: str) -> str:
 
 def _normalize(value: str) -> str:
     return re.sub(r"\s+", " ", value).casefold().strip()
-
-
-def _tokens(normalized: str) -> list[str]:
-    return [token for token in re.split(r"[\s/,_:.-]+", normalized) if token]
 
 
 def _make_snippet(
@@ -1588,87 +1857,132 @@ def _dedupe_urls(urls: Iterable[str]) -> list[str]:
 
 class _HTMLTextExtractor(HTMLParser):
     IGNORED_TAGS = {"script", "style", "noscript", "svg", "nav", "header", "footer"}
-    BLOCK_TAGS = {
-        "article",
-        "br",
-        "div",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "li",
-        "main",
-        "p",
-        "section",
-        "table",
-        "td",
-        "th",
-        "tr",
-    }
+    BLOCK_TAGS = {"article", "div", "li", "main", "p", "section", "table"}
+    HEADINGS = {f"h{level}": "#" * level for level in range(1, 7)}
 
-    def __init__(self) -> None:
+    def __init__(self, base_url: str) -> None:
         super().__init__()
+        self.base_url = base_url
         self.parts: list[str] = []
         self.main_parts: list[str] = []
         self.title_parts: list[str] = []
-        self.h1_parts: list[str] = []
         self._ignored_depth = 0
-        self._in_h1 = False
-        self._h1_done = False
         self._main_depth = 0
         self._in_title = False
+        self._code: list[str] | None = None
+        self._cell_count = 0
+        self._link: tuple[str, list[str]] | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in self.IGNORED_TAGS:
             self._ignored_depth += 1
-        if tag == "main":
-            self._main_depth += 1
-        if tag == "title" and not self._ignored_depth and not self.title_parts:
+        if self._ignored_depth:
+            return
+        if self._code is not None:
+            if tag == "br":
+                self._code.append("\n")
+            return
+        if tag == "title":
             self._in_title = True
-        if tag == "h1" and not self._ignored_depth and not self._h1_done:
-            self._in_h1 = True
-        if not self._ignored_depth and tag in self.BLOCK_TAGS:
+        elif tag == "pre":
+            self._code = []
+        elif tag == "a":
+            href = dict(attrs).get("href") or ""
+            url = self._link_url(href)
+            if url:
+                self._link = url, []
+        elif tag == "tr":
+            self._cell_count = 0
             self._append("\n")
+        elif tag in {"td", "th"}:
+            if self._cell_count:
+                self._append(" | ")
+            self._cell_count += 1
+        elif tag == "br":
+            self._append("\n")
+        elif tag in self.HEADINGS:
+            self._append(f"\n\n{self.HEADINGS[tag]} ")
+        elif tag in self.BLOCK_TAGS:
+            if tag == "main":
+                self._main_depth += 1
+            self._append("\n\n")
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "title" and self._in_title:
+        if self._ignored_depth:
+            if tag in self.IGNORED_TAGS:
+                self._ignored_depth -= 1
+            return
+        if self._code is not None:
+            if tag == "pre":
+                self._finish_code()
+            return
+        if tag == "title":
             self._in_title = False
-        if tag == "h1" and self._in_h1:
-            self._in_h1 = False
-            self._h1_done = bool(self.h1_parts)
-        if tag in self.IGNORED_TAGS and self._ignored_depth:
-            self._ignored_depth -= 1
-        if not self._ignored_depth and tag in self.BLOCK_TAGS:
-            self._append("\n")
-        if tag == "main" and self._main_depth:
-            self._main_depth -= 1
+        elif tag == "a" and self._link is not None:
+            self._finish_link()
+        elif tag in self.BLOCK_TAGS or tag in self.HEADINGS:
+            self._append("\n\n")
+            if tag == "main" and self._main_depth:
+                self._main_depth -= 1
 
     def handle_data(self, data: str) -> None:
-        value = re.sub(r"\s+", " ", data).strip()
-        if not value:
+        if self._ignored_depth:
             return
-        if self._in_title:
-            self.title_parts.append(value)
-        elif not self._ignored_depth:
-            if self._in_h1:
-                self.h1_parts.append(value)
-            self._append(value)
+        if self._code is not None:
+            self._code.append(data)
+        elif self._in_title:
+            self.title_parts.append(data)
+        else:
+            self._append(re.sub(r"\s+", " ", data))
 
     def _append(self, value: str) -> None:
+        if self._link is not None:
+            self._link[1].append(value)
+            return
         self.parts.append(value)
         if self._main_depth:
             self.main_parts.append(value)
 
+    def _finish_code(self) -> None:
+        assert self._code is not None
+        raw = "".join(self._code)
+        self._code = None
+        fence = "`" * max(3, max((len(run) + 1 for run in re.findall(r"`+", raw)), default=0))
+        if not raw.endswith("\n"):
+            raw += "\n"
+        self._append(f"\n\n{fence}\n{raw}{fence}\n\n")
 
-def _strip_html(html: str) -> tuple[str, str]:
-    parser = _HTMLTextExtractor()
+    def _finish_link(self) -> None:
+        assert self._link is not None
+        url, parts = self._link
+        self._link = None
+        label = re.sub(r"\s+", " ", "".join(parts)).strip()
+        if label:
+            self._append(f"[{label}]({url})")
+
+    def _link_url(self, href: str) -> str:
+        if not href or href.startswith("#"):
+            return ""
+        try:
+            url = urljoin(self.base_url, href.strip())
+            if urlparse(url).scheme not in {"", "http", "https"}:
+                return ""
+        except ValueError:
+            return ""
+        return url.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+
+    def close(self) -> None:
+        super().close()
+        if self._code is not None:
+            self._finish_code()
+        if self._link is not None:
+            self._finish_link()
+
+
+def _strip_html(html: str, *, base_url: str = "") -> tuple[str, str]:
+    parser = _HTMLTextExtractor(base_url)
     parser.feed(html)
-    title = " ".join(parser.title_parts).strip() or " ".join(parser.h1_parts).strip()
-    text = " ".join(parser.main_parts or parser.parts)
-    text = re.sub(r"[ \t]+\n", "\n", text)
-    text = re.sub(r"\n[ \t]+", "\n", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    text = re.sub(r"[ \t]{2,}", " ", text)
-    return title, text.strip()
+    parser.close()
+    text = "".join(parser.main_parts or parser.parts).strip()
+    title = re.sub(r"\s+", " ", "".join(parser.title_parts)).strip() or _extract_title(text)
+    return title, text

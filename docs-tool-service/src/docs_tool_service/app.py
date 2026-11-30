@@ -5,6 +5,7 @@ import json
 import logging
 import sys
 import time
+from contextlib import asynccontextmanager
 from typing import Any, Optional
 
 import uvicorn
@@ -54,7 +55,13 @@ SERVICE_DEFS = {
 
 def create_service_app(service_name: str) -> FastAPI:
     spec = _service(service_name)
-    app = FastAPI(title=spec["name"], version="0.1.0")
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        async with docs_tools.content_lifespan(get_settings()) as state:
+            yield {"official_content": state}
+
+    app = FastAPI(title=spec["name"], version="0.1.0", lifespan=lifespan)
 
     @app.get("/health")
     async def health(settings: Settings = Depends(get_settings)) -> dict[str, Any]:
@@ -105,6 +112,9 @@ def create_service_app(service_name: str) -> FastAPI:
         except Exception:
             return jsonrpc_error(None, -32700, "invalid JSON")
 
+        if not isinstance(body, dict):
+            return jsonrpc_error(None, -32600, "request must be an object")
+
         method = body.get("method")
         request_id = body.get("id")
         if request_id is None and isinstance(method, str) and method.startswith("notifications/"):
@@ -137,7 +147,8 @@ def create_service_app(service_name: str) -> FastAPI:
                     },
                 )
                 return response
-            payload = await spec["handler"](str(name), arguments, settings)
+            with docs_tools.use_content_state(getattr(request.state, "official_content", None)):
+                payload = await spec["handler"](str(name), arguments, settings)
             response = tool_result(request_id, payload)
             return response
         finally:
