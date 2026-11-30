@@ -73,7 +73,8 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
     resource TEXT NOT NULL,
     expires_at INTEGER NOT NULL,
     revoked_at INTEGER,
-    family TEXT NOT NULL
+    family TEXT NOT NULL,
+    rotated_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS refresh_family ON refresh_tokens(family, revoked_at);
 CREATE INDEX IF NOT EXISTS access_account ON access_tokens(account_id, client_id);
@@ -98,6 +99,7 @@ class TokenRow:
     expires_at: int
     revoked_at: int | None
     refresh_hash: str | None = None
+    rotated_at: int | None = None
 
 
 class Store:
@@ -111,6 +113,8 @@ class Store:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.executescript(SCHEMA)
+            if not any(row["name"] == "rotated_at" for row in self.db.execute("PRAGMA table_info(refresh_tokens)")):
+                self.db.execute("ALTER TABLE refresh_tokens ADD COLUMN rotated_at INTEGER")
 
     def _one(self, sql: str, args=()):
         with self.lock:
@@ -189,10 +193,11 @@ class Store:
         row = self._one("SELECT * FROM users WHERE email = ? ORDER BY updated_at DESC LIMIT 1", (email.lower(),))
         return dict(row) if row is not None else None
 
-    def end_session(self, account_id: str) -> None:
-        """Dify rejected the stored login: mark it expired so no token is accepted for it until a new approval."""
-        self._run("UPDATE users SET session_expires_at = ? WHERE account_id = ? AND session_expires_at > ?",
-                  (int(time.time()), account_id, int(time.time())))
+    def end_session(self, account_id: str, expected_config_dir: str) -> int:
+        """Expire only the login that Dify rejected."""
+        now = int(time.time())
+        return self._run("UPDATE users SET session_expires_at = ? WHERE account_id = ? AND config_dir = ? "
+                         "AND session_expires_at > ?", (now, account_id, expected_config_dir, now))
 
     def adopt_session(self, account_id: str, email: str, config_dir: str, expires_at: int) -> str | None:
         """Point the account at its newest Dify login and return the replaced directory."""
@@ -250,7 +255,8 @@ class Store:
             return None
         keys = row.keys()
         return TokenRow(row["client_id"], row["account_id"], row["scopes"].split(), row["resource"], row["expires_at"],
-                        row["revoked_at"], row["refresh_hash"] if "refresh_hash" in keys else None)
+                        row["revoked_at"], row["refresh_hash"] if "refresh_hash" in keys else None,
+                        row["rotated_at"] if "rotated_at" in keys else None)
 
     def access_token(self, token: str) -> TokenRow | None:
         return self._token(self._one("SELECT * FROM access_tokens WHERE token_hash = ?", (digest(token),)))
@@ -269,7 +275,8 @@ class Store:
             row = self._one("SELECT family FROM refresh_tokens WHERE token_hash = ? AND revoked_at IS NULL", (digest(token),))
             if row is None:
                 return None
-            self._run("UPDATE refresh_tokens SET revoked_at = ? WHERE token_hash = ?", (now, digest(token)))
+            self._run("UPDATE refresh_tokens SET revoked_at = ?, rotated_at = ? WHERE token_hash = ?",
+                      (now, now, digest(token)))
             self._run("DELETE FROM access_tokens WHERE refresh_hash = ?", (digest(token),))
             self._run("DELETE FROM refresh_tokens WHERE family = ? AND revoked_at IS NOT NULL AND token_hash NOT IN "
                       "(SELECT token_hash FROM refresh_tokens WHERE family = ? AND revoked_at IS NOT NULL "

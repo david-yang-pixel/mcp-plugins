@@ -141,6 +141,31 @@ def test_streaming_returns_task_id_for_stop_run(live):
     assert live.call(token, "difyctl_read", {"operation": "get.console_app", "stream": True})["error"]["code"] == "invalid_input"
 
 
+def test_raw_events_inline_limit_file_search_and_audit(live, caplog):
+    import json
+
+    _, tokens = live.tokens()
+    token = tokens["access_token"]
+    args = {"operation": "run.console_app.workflow", "stream": True}
+    compact = live.call(token, "difyctl_write", args)["result"]
+    assert compact["events"][1]["data"]["text"] == "hello world"
+    raw = live.call(token, "difyctl_write", {**args, "raw_events": True})["result"]
+    assert [e["data"]["text"] for e in raw["events"] if e["event"] == "text_chunk"] == ["hello ", "world"]
+    saved = live.call(token, "difyctl_write", {**args, "max_output_chars": 100})["result"]
+    assert len(saved["preview"]) == 100
+    with caplog.at_level("INFO", logger="difyctl_mcp.audit"):
+        match = live.call(token, "difyctl_get_file", {"path": saved["output_file"], "query": "hello world", "length": 32})
+        assert match["result"]["match_offset"] > 0 and "hello world" in match["result"]["content"]
+        saved_file = live.call(token, "difyctl_put_file", {"path": "uploads/audit.txt", "content": "synthetic-private-file"})
+        assert saved_file["outcome"] == "success"
+        missing = live.call(token, "difyctl_get_file", {"path": "uploads/missing.txt"})
+        assert missing["error"]["code"] == "file_not_found"
+    events = [json.loads(record.message) for record in caplog.records if record.name == "difyctl_mcp.audit"]
+    assert [(event["tool"], event["outcome"]) for event in events] == [
+        ("difyctl_get_file", "success"), ("difyctl_put_file", "success"), ("difyctl_get_file", "failed")]
+    assert "synthetic-private-file" not in caplog.text and "uploads/" not in caplog.text
+
+
 def test_outputs_are_redacted_and_large_results_saved(live):
     _, tokens = live.tokens()
     token = tokens["access_token"]
@@ -148,7 +173,9 @@ def test_outputs_are_redacted_and_large_results_saved(live):
     assert result["result"]["token"] == "dfoa_[REDACTED]"
     # The child environment is an allow-list: no DIFY_TOKEN or DIFY_WORKSPACE_ID, no server secrets.
     proxies = {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"}
-    assert set(result["result"]["env"]) <= {"PATH", "HOME", "DIFY_CONFIG_DIR", "DIFY_OUTPUT", "LC_CTYPE", "PWD", "SHLVL", "_"} | proxies
+    # macOS may inject its text-encoding variable after exec; Runner.environment() is tested separately.
+    system = {"LC_CTYPE", "PWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"}
+    assert set(result["result"]["env"]) <= {"PATH", "HOME", "DIFY_CONFIG_DIR", "DIFY_OUTPUT"} | system | proxies
     assert result["result"]["env"].count("DIFY_TOKEN") == 0 and "DIFYCTL_MCP_API_KEY" not in result["result"]["env"]
     big = live.call(token, "difyctl_read", {"operation": "describe.console_app", "input": {"app_id": "a", "big": 150000}})
     saved = big["result"]["output_file"]

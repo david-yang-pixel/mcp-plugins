@@ -92,8 +92,8 @@ class RateLimit:
 class LargeRequestLimit:
     """Bound concurrent large /mcp requests (uploads) before their body is read or decoded.
 
-    A request whose Content-Length exceeds LARGE_REQUEST_BYTES, or that has none, takes a global slot
-    and a per-account slot; when none is free it is refused at once with 503 instead of being buffered.
+    Requests with a known large body take a slot before reading. For chunked bodies, take a slot
+    only when the bytes read cross LARGE_REQUEST_BYTES.
     """
 
     def __init__(self, app: ASGIApp, provider, settings: Settings):
@@ -107,17 +107,25 @@ class LargeRequestLimit:
             await self.app(scope, receive, send)
             return
         headers = dict(scope.get("headers") or [])
-        length = headers.get(b"content-length", b"").decode()
-        if length.isdigit() and int(length) <= LARGE_REQUEST_BYTES:
+        try:
+            length = int(headers.get(b"content-length", b""))
+        except ValueError:
+            length = None
+        if length is not None and 0 <= length <= LARGE_REQUEST_BYTES:
             await self.app(scope, receive, send)
             return
-        authorization = headers.get(b"authorization", b"").decode()
+        authorization = headers.get(b"authorization", b"").decode("latin-1")
         token = await self.provider.load_access_token(authorization[7:]) if authorization.lower().startswith("bearer ") else None
         if token is None:
             await self.app(scope, receive, send)  # rejected with 401 by the auth middleware before the body is read
             return
+        if length is None or length < 0:
+            receive, large = await self._read_prefix(receive)
+            if not large:
+                await self.app(scope, receive, send)
+                return
         key = token.subject or token.client_id
-        if self.active >= self.settings.max_concurrent_uploads or self.per_account[key] >= self.settings.max_account_uploads:
+        if self.active >= self.settings.max_concurrent_uploads or self.per_account.get(key, 0) >= self.settings.max_account_uploads:
             await JSONResponse({"error": "busy", "error_description": "Too many large requests in progress; retry shortly"},
                                status_code=503, headers={"Retry-After": "5"})(scope, receive, send)
             return
@@ -130,6 +138,30 @@ class LargeRequestLimit:
             self.per_account[key] -= 1
             if not self.per_account[key]:
                 del self.per_account[key]
+
+    @staticmethod
+    async def _read_prefix(receive: Receive) -> tuple[Receive, bool]:
+        prefix = bytearray()
+        large = False
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                break
+            body = message.get("body", b"")
+            large = len(prefix) + len(body) > LARGE_REQUEST_BYTES
+            if large or not message.get("more_body", False):
+                break
+            prefix.extend(body)
+
+        buffered = deque()
+        if prefix:
+            buffered.append({"type": "http.request", "body": bytes(prefix), "more_body": True})
+        buffered.append(message)
+
+        async def replay():
+            return buffered.popleft() if buffered else await receive()
+
+        return replay, large
 
 
 def cors(app: ASGIApp, methods: list[str]) -> ASGIApp:
@@ -263,14 +295,19 @@ def register_tools(server: MCPServer, service: Service, settings: Settings) -> N
     Operation = Annotated[str, Field(description="Catalog operation id, dotted or spaced, e.g. describe.console_app")]
     Input = Annotated[dict[str, Any] | None, Field(description="Operation input as a JSON object (see the descriptor from difyctl_help)")]
     Timeout = Annotated[int | None, Field(description=f"Seconds before interrupting (default {settings.timeout_seconds}, max {settings.max_timeout_seconds})")]
-    Stream = Annotated[bool, Field(description="Streaming (sse) operations only: return every event, e.g. to get task_id for stop.run")]
+    Stream = Annotated[bool, Field(description="Streaming (sse) operations only: return events and combine consecutive text fragments")]
     Only = Annotated[list[str] | None, Field(description="With stream: keep only these event names, e.g. [\"workflow_started\"]")]
+    RawEvents = Annotated[bool, Field(description="Streaming (sse) operations only: return every event without combining text fragments")]
+    OutputLimit = Annotated[int | None, Field(ge=1, le=settings.max_output_chars,
+                                             description="Save longer results to a file once they exceed this many characters")]
 
     def operation_tool(level: int, name: str, annotations: ToolAnnotations, summary: str):
         async def tool(operation: Operation, input: Input = None, timeout_seconds: Timeout = None,
-                       stream: Stream = False, only: Only = None) -> CallToolResult:
+                       stream: Stream = False, only: Only = None, raw_events: RawEvents = False,
+                       max_output_chars: OutputLimit = None) -> CallToolResult:
             return tool_result(await service.execute(get_access_token(), level, operation, input,
-                                                     timeout_seconds=timeout_seconds, stream=stream, only=only, tool=name))
+                                                     timeout_seconds=timeout_seconds, stream=stream, only=only,
+                                                     raw_events=raw_events, max_output_chars=max_output_chars, tool=name))
         tool.__doc__ = summary
         server.tool(name=name, annotations=annotations)(tool)
 
@@ -300,25 +337,37 @@ def register_tools(server: MCPServer, service: Service, settings: Settings) -> N
         """Read the bundled difyctl skill (how to find, run and build Dify apps), with notes on how CLI usage maps to these MCP tools."""
         try:
             service.account(get_access_token(), LEVELS["read"])
-            return tool_result(guide(settings.skills_dir, document))
+            return tool_result(await asyncio.to_thread(guide, settings.skills_dir, document))
         except Failure as failure:
             return tool_result(failure.payload)
+
+    async def file_tool(tool: str, level: int, action, *args) -> CallToolResult:
+        started = time.monotonic()
+        token = get_access_token()
+        account, result = None, None
+        try:
+            account = service.account(token, level)
+            data = await asyncio.to_thread(action, account.workdir, *args)
+            result = {"outcome": "success", "result": data, "error": None, "next_step": None, "notices": [], "timed_out": False}
+        except Failure as failure:
+            result = failure.payload
+        except PolicyError as exc:
+            result = Failure(exc.code, exc.message, **exc.extra).payload
+        finally:
+            service.audit(tool, account, token, None, None, result, started)
+        return tool_result(result)
 
     @server.tool(name="difyctl_get_file", annotations=read)
     async def difyctl_get_file(path: Annotated[str, Field(description="Path relative to the work directory, e.g. outputs/...json")],
                                offset: Annotated[int, Field(ge=0)] = 0,
                                length: Annotated[int | None, Field(ge=1)] = None,
-                               encoding: Literal["text", "base64"] = "text") -> CallToolResult:
-        """Read part of a file in this account's work directory (uploads, saved large results, downloads). Use next_offset to continue."""
-        try:
-            account = service.account(get_access_token(), LEVELS["read"])
-            cap = settings.max_output_chars if encoding == "text" else settings.max_output_chars * 3 // 4
-            data = files.get_file(account.workdir, path, offset, min(length or cap, cap), encoding)
-            return tool_result({"outcome": "success", "result": data, "error": None, "next_step": None, "notices": [], "timed_out": False})
-        except Failure as failure:
-            return tool_result(failure.payload)
-        except PolicyError as exc:
-            return tool_result(Failure(exc.code, exc.message).payload)
+                               encoding: Literal["text", "base64"] = "text",
+                               query: Annotated[str | None, Field(min_length=1, max_length=256,
+                                                                   description="Case-sensitive text to find starting at offset")] = None) -> CallToolResult:
+        """Read part of a file in this account's work directory. Use query to find text in context, or next_offset to continue reading."""
+        cap = settings.max_output_chars if encoding == "text" else settings.max_output_chars * 3 // 4
+        return await file_tool("difyctl_get_file", LEVELS["read"], files.get_file, path, offset,
+                               min(length or cap, cap), encoding, query)
 
     if settings.max_level >= LEVELS["write"]:
         @server.tool(name="difyctl_put_file", annotations=write)
@@ -327,15 +376,8 @@ def register_tools(server: MCPServer, service: Service, settings: Settings) -> N
                                    encoding: Literal["text", "base64"] = "text",
                                    overwrite: bool = False) -> CallToolResult:
             """Store a file (max 25 MB, kept 24 hours, within the account storage quota) in this account's work directory so file fields can reference it."""
-            try:
-                account = service.account(get_access_token(), LEVELS["write"])
-                data = await asyncio.to_thread(files.put_file, account.workdir, path, content, encoding, overwrite,
-                                               settings.max_file_bytes, settings.file_retention_seconds, settings.quota)
-                return tool_result({"outcome": "success", "result": data, "error": None, "next_step": None, "notices": [], "timed_out": False})
-            except Failure as failure:
-                return tool_result(failure.payload)
-            except PolicyError as exc:
-                return tool_result(Failure(exc.code, exc.message).payload)
+            return await file_tool("difyctl_put_file", LEVELS["write"], files.put_file, path, content, encoding, overwrite,
+                                   settings.max_file_bytes, settings.file_retention_seconds, settings.quota)
 
         @server.tool(name="difyctl_use_workspace", annotations=write)
         async def difyctl_use_workspace(workspace_id: Annotated[str, Field(description="Workspace id from get.workspace")]) -> CallToolResult:

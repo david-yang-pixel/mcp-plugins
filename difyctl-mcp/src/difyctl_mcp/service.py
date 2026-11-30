@@ -7,15 +7,15 @@ import logging
 import re
 import secrets
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .files import STORAGE_LOCK, check_quota, remove_if_over_quota, remove_tree, save_output, workdir
+from .files import account_directory, prepare_download, remove_if_over_quota, remove_tree, save_output
 from .policy import (TOOL_FOR_LEVEL, PolicyError, check_files, check_input, classify, effect_name, tool_for, words)
 from .oauth import SERVICE_CLIENT
-from .runner import Run, Runner, RunnerBusy, redact_value
+from .runner import Run, Runner, RunnerBusy, redact, redact_value
 from .settings import LEVELS, SCOPES, Settings
 from .store import Store
 
@@ -27,7 +27,10 @@ HELP_WORD = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
 WORKSPACE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}")
 SESSION_ENDED = {"auth_expired", "not_logged_in"}
 PREVIEW_CHARS = 2000
+DESCRIPTOR_CAPACITY = 2048
 WARN_BEFORE_SECONDS = 3 * 24 * 3600
+UNPARSED = object()
+DescriptorKey = tuple[str, tuple[str, ...]]
 
 
 class RWLock:
@@ -42,6 +45,7 @@ class RWLock:
         self._writer = False
         self._writers_waiting = 0
         self._condition = asyncio.Condition()
+        self.catalog_revision = 0
 
     @asynccontextmanager
     async def read(self):
@@ -93,6 +97,9 @@ class Failure(Exception):
         self.payload = {"outcome": "failed", "exit_code": None, "result": None,
                         "error": {"code": code, "message": message}, "next_step": extra.pop("next_step", None),
                         "notices": [], "timed_out": False, **extra}
+        self.payload["outcome"] = "failed"
+        if not self.payload["error"]:
+            self.payload["error"] = {"code": code, "message": message}
 
 
 def token_level(scopes) -> int:
@@ -112,8 +119,45 @@ def has_hints(result, error) -> bool:
     return bool(isinstance(result, dict) and result.get("hints")) or bool(isinstance(server, dict) and server.get("hints"))
 
 
-def stream_summary(events: list) -> dict:
-    summary = {"status": "incomplete", "run_id": None, "task_id": None, "events": events}
+def compact_events(events: list) -> list:
+    compact = []
+    parts = []
+    template = None
+    text_field = None
+
+    def flush():
+        if template is not None:
+            text = "".join(parts)
+            if text_field == "text":
+                compact.append({**template, "data": {**template["data"], "text": text}})
+            else:
+                compact.append({**template, "answer": text})
+            parts.clear()
+
+    for event in events:
+        name = event.get("event") if isinstance(event, dict) else None
+        if name == "text_chunk" and isinstance(event.get("data"), dict) and isinstance(event["data"].get("text"), str):
+            field, text = "text", event["data"]["text"]
+            metadata = {**event, "data": {key: value for key, value in event["data"].items() if key != field}}
+        elif name == "message" and isinstance(event.get("answer"), str):
+            field, text = "answer", event["answer"]
+            metadata = {key: value for key, value in event.items() if key != field}
+        else:
+            flush()
+            template = None
+            compact.append(event)
+            continue
+        if metadata != template or field != text_field:
+            flush()
+            template, text_field = metadata, field
+        parts.append(text)
+    flush()
+    return compact
+
+
+def stream_summary(events: list, *, raw_events: bool = False) -> dict:
+    summary = {"status": "incomplete", "run_id": None, "task_id": None,
+               "events": events if raw_events else compact_events(events)}
     order = ["incomplete", "ended", "suspended", "failed"]
 
     def promote(status):
@@ -141,7 +185,8 @@ class Service:
         self.settings, self.store, self.runner = settings, store, runner
         self.locks: dict[str, RWLock] = defaultdict(RWLock)
         self.running: dict[str, int] = defaultdict(int)
-        self.descriptors: dict[tuple[str, tuple[str, ...]], tuple[float, dict]] = {}
+        self.descriptors: OrderedDict[DescriptorKey, tuple[float, dict]] = OrderedDict()
+        self.descriptor_flights: dict[DescriptorKey, asyncio.Future] = {}
 
     # Identity ------------------------------------------------------------------
     def renewal(self) -> Failure:
@@ -168,20 +213,28 @@ class Service:
             raise Failure("not_logged_in", "No Dify login is stored for this account.",
                           next_step="Reconnect this MCP server to authorize again.")
         return Account(token.subject, user["email"], token.client_id, Path(user["config_dir"]),
-                       workdir(self.settings.users_dir, token.subject), user["session_expires_at"], level)
+                       account_directory(self.settings.users_dir, token.subject) / "work", user["session_expires_at"], level)
 
-    def end_session(self, account: Account) -> None:
-        """Dify rejected the stored login: revoke all MCP tokens so the next request gets 401.
-
-        The login is also marked expired, so the service token reports the renewal link instead of retrying.
-        """
-        self.store.revoke_account(account.account_id)
-        self.store.end_session(account.account_id)
+    def end_session(self, account: Account) -> bool:
+        """Expire and revoke only if this is still the account's active Dify login."""
+        with self.store.lock:
+            if self.store.end_session(account.account_id, str(account.config_dir)) != 1:
+                return False
+            self.store.revoke_account(account.account_id)
         self.clear_descriptors(account.account_id)
+        return True
 
     def clear_descriptors(self, account_id: str) -> None:
-        for key in [k for k in self.descriptors if k[0] == account_id]:
-            self.descriptors.pop(key, None)
+        self.locks[account_id].catalog_revision += 1
+        for cache in (self.descriptors, self.descriptor_flights):
+            for key in [key for key in cache if key[0] == account_id]:
+                del cache[key]
+
+    def cache_descriptor(self, key: DescriptorKey, data: dict) -> None:
+        self.descriptors[key] = (time.monotonic() + self.settings.descriptor_ttl_seconds, data)
+        self.descriptors.move_to_end(key)
+        if len(self.descriptors) > DESCRIPTOR_CAPACITY:
+            self.descriptors.popitem(last=False)
 
     # Running -------------------------------------------------------------------
     async def _run(self, account: Account, args: list[str], *, stdin: bytes | None = None,
@@ -192,6 +245,7 @@ class Service:
                           retry_after_seconds=5, next_step="Wait for running calls to finish, then retry.")
         self.running[account.account_id] += 1
         try:
+            await asyncio.to_thread(account.workdir.mkdir, mode=0o700, parents=True, exist_ok=True)
             return await self.runner.run(args, config_dir=account.config_dir, cwd=account.workdir, stdin=stdin,
                                          timeout=timeout or self.settings.timeout_seconds)
         except RunnerBusy:
@@ -202,23 +256,57 @@ class Service:
 
     async def descriptor(self, account: Account, op_words: list[str]) -> dict:
         key = (account.account_id, tuple(op_words))
-        cached = self.descriptors.get(key)
-        if cached and cached[0] > time.monotonic():
-            return cached[1]
+        while True:
+            cached = self.descriptors.get(key)
+            if cached and cached[0] > time.monotonic():
+                self.descriptors.move_to_end(key)
+                return cached[1]
+            if cached:
+                del self.descriptors[key]
+            pending = self.descriptor_flights.get(key)
+            if pending is None:
+                break
+            # A cancelled caller must not cancel the lookup for other callers.
+            data, error = await asyncio.shield(pending)
+            if error is not None:
+                raise error
+            if data is not None:
+                return data
+            # The lookup's owner was cancelled; another caller can take over.
+        pending = asyncio.get_running_loop().create_future()
+        self.descriptor_flights[key] = pending
+        try:
+            data = await self._load_descriptor(account, op_words)
+            if self.descriptor_flights.get(key) is pending and key not in self.descriptors:
+                # A concurrent help call may already have seeded a descriptor or cleared this lookup.
+                self.cache_descriptor(key, data)
+            pending.set_result((data, None))
+            return data
+        except asyncio.CancelledError:
+            pending.set_result((None, None))
+            raise
+        except Exception as exc:
+            pending.set_result((None, exc))
+            raise
+        finally:
+            if self.descriptor_flights.get(key) is pending:
+                del self.descriptor_flights[key]
+
+    async def _load_descriptor(self, account: Account, op_words: list[str]) -> dict:
         run = await self._run(account, ["help", *op_words, "--json"], timeout=60)
-        data = run.json()
-        if run.exit_code != 0 or not isinstance(data, dict):
-            raise Failure("help_failed", "Could not read the operation descriptor.",
-                          **self.shape(account, "help", run, data))
+        data = run.json(UNPARSED)
+        if run.exit_code != 0 or run.timed_out or not isinstance(data, dict):
+            shaped = await self.shape(account, "help", run, parsed=data)
+            raise Failure("help_failed", "Could not read the operation descriptor.", **shaped)
         if "op" not in data:
             candidates = [e.get("id") for e in data.get("entries", []) if isinstance(e, dict)][:20]
             raise Failure("unknown_operation", "No single catalog operation matches; check difyctl_help.",
                           result={"candidates": candidates})
-        self.descriptors[key] = (time.monotonic() + self.settings.descriptor_ttl_seconds, data)
         return data
 
     async def execute(self, token, tool_level: int, operation: str, data, *, timeout_seconds=None,
-                      stream: bool = False, only=None, tool: str = "") -> dict:
+                      stream: bool = False, only=None, raw_events: bool = False, max_output_chars: int | None = None,
+                      tool: str = "") -> dict:
         started = time.monotonic()
         account = None
         op = operation
@@ -234,6 +322,9 @@ class Service:
                 timeout = self.settings.timeout_seconds if timeout_seconds is None else timeout_seconds
                 if type(timeout) is not int or not 1 <= timeout <= self.settings.max_timeout_seconds:
                     raise PolicyError("invalid_input", f"timeout_seconds must be 1-{self.settings.max_timeout_seconds}.")
+                output_limit = self.settings.max_output_chars if max_output_chars is None else max_output_chars
+                if type(output_limit) is not int or not 1 <= output_limit <= self.settings.max_output_chars:
+                    raise PolicyError("invalid_input", f"max_output_chars must be 1-{self.settings.max_output_chars}.")
                 async with self.locks[account.account_id].read():
                     # A login switch may have replaced the config directory while this call waited.
                     account = self.account(token, tool_level)
@@ -246,34 +337,40 @@ class Service:
                                           next_step=f"Call {TOOL_FOR_LEVEL[level]} after confirming with the user.")
                     if level > account.level:
                         raise PolicyError("insufficient_scope", f"{op} needs the {SCOPES[effect_name(level)]} scope.")
-                    payload = check_input(op, descriptor, data)
-                    check_files(descriptor, data, account.workdir)
+                    payload = check_input(op, descriptor, data, allow_include_secret=self.settings.allow_include_secret)
+                    await asyncio.to_thread(check_files, descriptor, data, account.workdir)
                     args = [*op.split("."), "--input", "@-", "--json"]
                     kind = descriptor.get("kind")
-                    if stream or only:
+                    streaming = bool(stream or only or raw_events)
+                    if streaming:
                         if kind != "sse":
-                            raise PolicyError("invalid_input", "stream and only apply to streaming (sse) operations.")
+                            raise PolicyError("invalid_input", "stream, only and raw_events apply to streaming (sse) operations.")
                         args.append("--stream")
                         for name in only or []:
                             args += ["--only", name]
                     download = None
                     if kind == "file":
-                        # Downloads count against the storage quota: refuse when no room is left.
-                        with STORAGE_LOCK:
-                            check_quota(self.settings.quota, account.workdir, 0)
-                        (account.workdir / "downloads").mkdir(exist_ok=True, mode=0o700)
                         # A unique name per call: concurrent downloads of the same op must not share a file.
                         name = f"{op}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{secrets.token_hex(6)}"
                         download = account.workdir / "downloads" / name
+                        await asyncio.to_thread(prepare_download, self.settings.quota, account.workdir, download)
                         args += ["--output", str(download)]
-                    run = await self._run(account, args, stdin=payload, timeout=timeout)
+                    try:
+                        run = await self._run(account, args, stdin=payload, timeout=timeout)
+                    except (Exception, asyncio.CancelledError):
+                        if download is not None:
+                            await asyncio.to_thread(download.unlink, missing_ok=True)
+                        raise
+                    if download is not None:
+                        if run.exit_code != 0 or run.timed_out:
+                            await asyncio.to_thread(download.unlink, missing_ok=True)
+                        elif await asyncio.to_thread(remove_if_over_quota, self.settings.quota, account.workdir, download):
+                            raise Failure("quota_exceeded", "The downloaded file exceeded the storage quota and was deleted.",
+                                          next_step="Free space by waiting for files to expire (24 hours), then retry.")
+                    result = await self.shape(account, op, run, stream=streaming, raw_events=raw_events, data=data,
+                                              max_output_chars=output_limit)
             except PolicyError as exc:
                 raise Failure(exc.code, exc.message, **exc.extra) from None
-            if download is not None and remove_if_over_quota(self.settings.quota, account.workdir, download):
-                # The size was only known afterwards; the over-quota file is removed again.
-                raise Failure("quota_exceeded", "The downloaded file exceeded the storage quota and was deleted.",
-                              next_step="Free space by waiting for files to expire (24 hours), then retry.")
-            result = self.shape(account, op, run, None, stream=bool(stream or only), data=data)
             return result
         except Failure as failure:
             result = failure.payload
@@ -281,14 +378,29 @@ class Service:
         finally:
             self.audit(tool, account, token, op, data, result, started)
 
-    def shape(self, account: Account, op: str, run: Run, parsed, *, stream: bool = False, data=None) -> dict:
+    async def shape(self, account: Account, op: str, run: Run, *, parsed=UNPARSED, stream: bool = False,
+                    raw_events: bool = False, data=None, max_output_chars: int | None = None) -> dict:
         """Turn a difyctl run into outcome/result/error/next_step without leaking credentials."""
-        result = (stream_summary(run.events()) if stream else (parsed if parsed is not None else run.json()))
-        result = redact_value(result)
+        if stream:
+            parsed = stream_summary(run.events(), raw_events=raw_events)
+        elif parsed is UNPARSED:
+            parsed = run.json(UNPARSED)
+        result = redact_value(parsed) if parsed is not UNPARSED else None
         error = redact_value(run.error)
+        if run.exit_code != 0 and error is None:
+            stderr = redact(run.stderr.strip())[:PREVIEW_CHARS]
+            stdout = redact(run.stdout.strip())[:PREVIEW_CHARS]
+            message = stderr.splitlines()[0] if stderr else f"difyctl exited with code {run.exit_code}."
+            error = {"code": "cli_error", "message": message, "stderr_excerpt": stderr, "stdout_excerpt": stdout}
         code = error.get("code") if isinstance(error, dict) else None
+        lines = run.notices
+        if len(lines) > 20:
+            lines = [*lines[:9], f"{len(lines) - 19} notice lines omitted.", *lines[-10:]]
+        notices = [redact(line)[:PREVIEW_CHARS] for line in lines]
         out = {"outcome": "success", "exit_code": run.exit_code, "result": result, "error": error,
-               "next_step": None, "notices": run.notices[-20:], "timed_out": run.timed_out}
+               "next_step": None, "notices": notices, "timed_out": run.timed_out}
+        if run.exit_code == 0 and parsed is UNPARSED and run.stdout.strip():
+            out["raw_output"] = redact(run.stdout.strip())[:PREVIEW_CHARS]
         if run.truncated:
             out["notices"].append("Output exceeded the capture limit and was truncated.")
         remaining = account.session_expires_at - int(time.time())
@@ -299,6 +411,8 @@ class Service:
             out["outcome"] = "failed"
         elif needs_attention(result) or run.timed_out:
             out["outcome"] = "needs_attention"
+        if run.exit_code == 6:
+            self.clear_descriptors(account.account_id)
         if run.timed_out:
             run_id = result.get("run_id") if isinstance(result, dict) else None
             if not result:
@@ -309,8 +423,10 @@ class Service:
                                 f"and input {json.dumps({'app_id': app_id, 'run_id': run_id})}." if run_id else
                                 "The call timed out; nothing was retried. Raise timeout_seconds or check the result in Dify.")
         elif run.exit_code == 4 and code in SESSION_ENDED:
-            self.end_session(account)
-            out["next_step"] = "The Dify login has ended. All MCP tokens for this account were revoked; reconnect to authorize again."
+            if self.end_session(account):
+                out["next_step"] = "The Dify login has ended. All MCP tokens for this account were revoked; reconnect to authorize again."
+            else:
+                out["next_step"] = "This call used an expired Dify login. Check difyctl_status before retrying."
         elif run.exit_code == 4 and code == "access_denied":
             out["next_step"] = "Dify denied this request for this account/workspace; check the role or the error's server code. Tokens are unchanged."
         elif run.exit_code == 6:
@@ -322,16 +438,17 @@ class Service:
             out["next_step"] = "difyctl rejected the input locally; read the descriptor with difyctl_help and fix input."
         elif has_hints(result, error):
             out["next_step"] = "Follow hints: pass each hint's op as operation and its input as input to the matching tool."
-        text = json.dumps(out["result"], ensure_ascii=False)
-        if len(text) > self.settings.max_output_chars:
+        text = json.dumps(result, ensure_ascii=False)
+        limit = max_output_chars if max_output_chars is not None else self.settings.max_output_chars
+        if len(text) > limit:
+            preview = text[:min(PREVIEW_CHARS, limit)]
             try:
-                path = save_output(account.workdir, op, text, self.settings.quota)
+                path = await asyncio.to_thread(save_output, account.workdir, op, text, self.settings.quota)
             except PolicyError as exc:
-                # Over quota: return the preview only rather than growing storage further.
-                out["result"] = {"output_file": None, "size_chars": len(text), "preview": text[:PREVIEW_CHARS]}
+                out["result"] = {"output_file": None, "size_chars": len(text), "preview": preview}
                 out["notices"].append("Result too large to return and not saved: " + exc.message)
             else:
-                out["result"] = {"output_file": path, "size_chars": len(text), "preview": text[:PREVIEW_CHARS]}
+                out["result"] = {"output_file": path, "size_chars": len(text), "preview": preview}
                 out["notices"].append(f"Result saved to {path}; read it in parts with difyctl_get_file.")
         return out
 
@@ -355,10 +472,12 @@ class Service:
             lock = self.locks[account.account_id]
             async with (lock.write() if exclusive else lock.read()):
                 account = self.account(token, level)
+                revision = lock.catalog_revision
                 run = await self._run(account, args)
-                result = self.shape(account, " ".join(args[:2]), run, None)
-                if after and run.exit_code == 0:
-                    after(account, result)
+                parsed = run.json(UNPARSED)
+                if after and run.exit_code == 0 and not run.timed_out:
+                    await after(account, parsed, revision)
+                result = await self.shape(account, " ".join(args[:2]), run, parsed=parsed)
             return result
         except Failure as failure:
             result = failure.payload
@@ -370,7 +489,17 @@ class Service:
         terms = (query or "").split()
         if len(terms) > 12 or any(not HELP_WORD.fullmatch(t) for t in terms):
             return Failure("invalid_input", "query must be up to 12 plain words or one operation id.").payload
-        result = await self.simple(token, LEVELS["read"], "difyctl_help", ["help", *terms, "--json"])
+        async def cache_help(account, data, revision):
+            if revision != self.locks[account.account_id].catalog_revision:
+                return
+            if isinstance(data, dict) and "op" in data:
+                try:
+                    key = (account.account_id, tuple(words(data["op"])))
+                except PolicyError:
+                    return
+                self.cache_descriptor(key, data)
+
+        result = await self.simple(token, LEVELS["read"], "difyctl_help", ["help", *terms, "--json"], after=cache_help)
         if result.get("exit_code") == 0:
             result["result"] = annotate(result["result"])
             if not terms:
@@ -378,25 +507,37 @@ class Service:
         return result
 
     async def status(self, token) -> dict:
+        started = time.monotonic()
+        account, result = None, None
         try:
             account = self.account(token, LEVELS["read"])
-        except Failure as failure:
-            return failure.payload
-        async with self.locks[account.account_id].read():
-            try:
+            async with self.locks[account.account_id].read():
                 account = self.account(token, LEVELS["read"])
-            except Failure as failure:
-                return failure.payload
-            try:
-                version = await self._run(account, ["version", "--json"])
-                login = await self._run(account, ["login", "--resume", "--json"])
-            except Failure as failure:
-                return failure.payload
-        login_view = self.shape(account, "login resume", login, None)
-        if login_view["outcome"] == "failed":
-            return login_view
-        versions = version.json() or {}
-        client = (versions.get("client") or {}).get("version")
+                version_args, login_args = ["version", "--json"], ["login", "--resume", "--json"]
+                if min(self.settings.max_account_runs, self.settings.max_concurrent_runs) == 1:
+                    version = await self._run(account, version_args)
+                    login = await self._run(account, login_args)
+                else:
+                    # Wait for both children before releasing the account lock, even when one fails.
+                    version, login = await asyncio.gather(self._run(account, version_args), self._run(account, login_args),
+                                                          return_exceptions=True)
+                    for run in (version, login):
+                        if isinstance(run, BaseException):
+                            raise run
+                result = await self.shape(account, "login resume", login)
+            if result["outcome"] != "failed" and not result["timed_out"]:
+                result = self.status_view(account, token, version, result)
+            return result
+        except Failure as failure:
+            result = failure.payload
+            return result
+        finally:
+            self.audit("difyctl_status", account, token, None, None, result, started)
+
+    def status_view(self, account: Account, token, version: Run, login_view: dict) -> dict:
+        versions = version.json()
+        versions = versions if isinstance(versions, dict) else {}
+        client = (versions.get("client") or {}).get("version") if isinstance(versions.get("client"), dict) else None
         server = (versions.get("server") or {}).get("version") if isinstance(versions.get("server"), dict) else None
         saved = login_view["result"] if isinstance(login_view["result"], dict) else {}
         remaining = account.session_expires_at - int(time.time())
@@ -415,24 +556,33 @@ class Service:
                            "scopes": [s for s in token.scopes if s in SCOPE_LEVELS], "client_id": account.client_id},
                 "error": None, "next_step": None, "notices": warnings, "timed_out": False}
 
+    async def _clear_catalog(self, account: Account, _parsed, _revision) -> None:
+        self.clear_descriptors(account.account_id)
+
     async def refresh_catalog(self, token) -> dict:
         return await self.simple(token, LEVELS["read"], "difyctl_refresh_catalog", ["refresh", "cache", "--json"],
-                                 after=lambda account, _: self.clear_descriptors(account.account_id))
+                                 after=self._clear_catalog)
 
     async def use_workspace(self, token, workspace_id: str) -> dict:
         if not isinstance(workspace_id, str) or not WORKSPACE_ID.fullmatch(workspace_id):
             return Failure("invalid_input", "workspace_id must be a Dify workspace id.").payload
         return await self.simple(token, LEVELS["write"], "difyctl_use_workspace",
                                  ["use", "workspace", workspace_id, "--json"], exclusive=True,
-                                 after=lambda account, _: self.clear_descriptors(account.account_id))
+                                 after=self._clear_catalog)
 
     async def logout(self, token) -> dict:
-        def finish(account, result):
-            remove_tree(self.store.clear_session(account.account_id), self.settings.sessions_dir)
-            self.end_session(account)
+        async def finish(account, _parsed, _revision):
+            with self.store.lock:
+                replaced = self.store.clear_session(account.account_id)
+                self.store.revoke_account(account.account_id)
+            self.clear_descriptors(account.account_id)
+            await asyncio.to_thread(remove_tree, replaced, self.settings.sessions_dir)
+
+        result = await self.simple(token, LEVELS["destructive"], "difyctl_logout", ["logout", "--json"],
+                                   exclusive=True, after=finish)
+        if result["exit_code"] == 0:
             result["next_step"] = "Logged out of Dify; all MCP tokens of this account were revoked."
-        return await self.simple(token, LEVELS["destructive"], "difyctl_logout", ["logout", "--json"],
-                                 exclusive=True, after=finish)
+        return result
 
 
 MCP_USAGE = (
