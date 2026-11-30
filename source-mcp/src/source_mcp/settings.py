@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     repo_urls_json: str = Field(default="", validation_alias="SOURCE_MCP_REPO_URLS")
     github_token: str = Field(default="", validation_alias="SOURCE_MCP_GITHUB_TOKEN")
     fetch_ttl_seconds: int = Field(default=900, validation_alias="SOURCE_MCP_FETCH_TTL_SECONDS")
+    default_branch_ttl_seconds: int = Field(
+        default=180, ge=0, validation_alias="SOURCE_MCP_DEFAULT_BRANCH_TTL_SECONDS"
+    )
     git_timeout_seconds: float = Field(default=60.0, validation_alias="SOURCE_MCP_GIT_TIMEOUT_SECONDS")
     git_history_timeout_seconds: float = Field(
         default=900.0,
@@ -65,6 +68,9 @@ class Settings(BaseSettings):
     )
     runtime_environment: str = Field(default="production", validation_alias="SOURCE_MCP_RUNTIME_ENVIRONMENT")
     runtime_hours: int = Field(default=3, validation_alias="SOURCE_MCP_RUNTIME_HOURS")
+    runtime_cache_ttl_seconds: int = Field(
+        default=180, ge=0, le=3600, validation_alias="SOURCE_MCP_RUNTIME_CACHE_TTL_SECONDS"
+    )
     runtime_deployments_json: str = Field(
         default=(
             '{"dify":"dify-api-oltp",'
@@ -80,7 +86,17 @@ class Settings(BaseSettings):
     # repo -> {path prefix -> deployment}: paths under a prefix run in a different
     # deployment (and possibly a different version) than the repo's default one.
     runtime_path_deployments_json: str = Field(
-        default='{"dify":{"web/":"dify-web"}}',
+        default=json.dumps(
+            {
+                "dify": {"web/": "dify-web"},
+                "dify-marketplace": {
+                    "ops/": "dify-marketplace-ops-backend",
+                    "frontend/": "dify-marketplace-web",
+                    "creators/": "dify-marketplace-creators-backend",
+                },
+            },
+            separators=(",", ":"),
+        ),
         validation_alias="SOURCE_MCP_RUNTIME_PATH_DEPLOYMENTS",
     )
     # repo -> {deployment or "*" -> tag prefix}: monorepos tag each component as
@@ -165,6 +181,17 @@ class Settings(BaseSettings):
     gitops_images_json: str = Field(
         default=json.dumps(
             {
+                "dify-api-oltp": "langgenius/dify-api",
+                "dify-web": "langgenius/dify-web",
+                "dify-plugindaemon": "langgenius/dify-plugin-daemon",
+                "dify-plugin-daemon": "langgenius/dify-plugin-daemon",
+                "dify-marketplace-backend": "langgenius/dify-marketplace-backend",
+                "dify-marketplace-scheduler": "langgenius/dify-marketplace-backend",
+                "dify-marketplace-web": "langgenius/dify-marketplace-frontend",
+                "dify-marketplace-ops-backend": "langgenius/dify-marketplace-ops-backend",
+                "dify-marketplace-ops-web": "langgenius/dify-marketplace-ops-web",
+                "dify-marketplace-creators-backend": "langgenius/dify-marketplace-creators-backend",
+                "dify-marketplace-creators-web": "langgenius/dify-marketplace-creators-web",
                 "dify-rbac": "langgenius/rbac",
                 "rbac": "langgenius/rbac",
                 "dify-sandbox": "langgenius/dify-sandbox",

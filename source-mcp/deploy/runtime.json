@@ -13,7 +13,7 @@
     "SOURCE_MCP_RUNTIME_DEPLOYMENTS": "{\"dify\":\"dify-api-oltp\",\"dify-plugin-daemon\":\"dify-plugindaemon,dify-plugin-daemon\",\"dify-billing\":\"dify-billing,billing\",\"dify-sandbox\":\"dify-sandbox\",\"dify-marketplace\":\"dify-marketplace-backend,dify-marketplace-ops-backend\",\"rbac\":\"dify-rbac,rbac\",\"knowledge-fs\":\"dify-knowledge-fs\"}",
     "SOURCE_MCP_RUNTIME_ENVIRONMENT": "production",
     "SOURCE_MCP_RUNTIME_HOURS": "3",
-    "SOURCE_MCP_RUNTIME_PATH_DEPLOYMENTS": "{\"dify\":{\"web/\":\"dify-web\"}}",
+    "SOURCE_MCP_RUNTIME_PATH_DEPLOYMENTS": "{\"dify\":{\"web/\":\"dify-web\"},\"dify-marketplace\":{\"ops/\":\"dify-marketplace-ops-backend\",\"frontend/\":\"dify-marketplace-web\",\"creators/\":\"dify-marketplace-creators-backend\"}}",
     "SOURCE_MCP_SIGNOZ_MCP_TIMEOUT_SECONDS": "35",
     "SOURCE_MCP_SIGNOZ_MCP_URL": "http://127.0.0.1:8098/mcp"
   },

@@ -54,7 +54,7 @@ def repo(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def client(monkeypatch, repo: Path) -> TestClient:
+def client(monkeypatch, repo: Path, mock_runtime_images) -> TestClient:
     monkeypatch.setenv("SOURCE_MCP_API_KEY", "x" * 32)
     monkeypatch.setenv("SOURCE_MCP_REPOS_BASE_DIR", str(repo))
     monkeypatch.setenv("SOURCE_MCP_REPOS", "dify")
@@ -77,7 +77,7 @@ def client(monkeypatch, repo: Path) -> TestClient:
         tag = RUNTIME_TAGS.get(deployment)
         return {"image_tag": tag, "environment": "production"} if tag else None
 
-    monkeypatch.setattr(runtime, "_query_runtime_image", query_runtime_image)
+    mock_runtime_images(query_runtime_image)
     from source_mcp.app import create_app
 
     test_client = TestClient(create_app())
@@ -133,7 +133,7 @@ def test_full_repo_search_keeps_default_and_warns_about_web(client):
 
 
 def test_search_with_web_glob_uses_dify_web(client):
-    data = _call(client, "source_search", repo="dify", pattern="needle", glob="web/**")["data"]
+    data = _call(client, "source_search", repo="dify", pattern="needle", glob="web/**", include_matches=True)["data"]
 
     assert data["deployment"] == "dify-web"
     assert data["ref"] == "1.9.0"
@@ -213,7 +213,9 @@ def test_select_path_deployment_rules():
 
 
 def test_search_limit_counts_matching_lines_and_paginates(client):
-    first = _call(client, "source_search", repo="dify", ref="HEAD", pattern="needle", limit=3)["data"]
+    first = _call(
+        client, "source_search", repo="dify", ref="HEAD", pattern="needle", limit=3, include_matches=True
+    )["data"]
 
     assert first["total_matches"] == 27
     assert first["total_exact"] is True
@@ -228,7 +230,8 @@ def test_search_limit_counts_matching_lines_and_paginates(client):
     offset = first["next_offset"]
     while offset is not None:
         page = _call(
-            client, "source_search", repo="dify", ref="HEAD", pattern="needle", limit=10, offset=offset
+            client, "source_search", repo="dify", ref="HEAD", pattern="needle", limit=10,
+            offset=offset, include_matches=True,
         )["data"]
         seen.extend((m["file"], m["line"]) for m in page["matches"])
         offset = page["next_offset"]
@@ -236,9 +239,38 @@ def test_search_limit_counts_matching_lines_and_paginates(client):
     assert page["has_more"] is False
 
 
+def test_search_cache_reuses_pages_and_invalidates_when_commit_moves(client, repo, monkeypatch):
+    from source_mcp import git_ops
+
+    original = git_ops.run_git
+    calls = []
+
+    async def record(path, *args, **kwargs):
+        if args[0] == "grep":
+            calls.append(args)
+        return await original(path, *args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "run_git", record)
+    options = {"repo": "dify", "ref": "HEAD", "pattern": "needle", "limit": 2}
+    first = _call(client, "source_search", **options)["data"]
+    second = _call(client, "source_search", **options, offset=first["next_offset"])["data"]
+    assert len(calls) == 1
+    assert "--threads=2" in calls[0]
+    assert "matches" not in first
+    assert first["output"] != second["output"]
+
+    _write(repo / "dify", "new.txt", "needle added\n")
+    _git("add", ".", cwd=repo / "dify")
+    _git("commit", "-qm", "new match", cwd=repo / "dify")
+    moved = _call(client, "source_search", **options)["data"]
+    assert moved["commit"] != first["commit"]
+    assert moved["total_matches"] == first["total_matches"] + 1
+    assert len(calls) == 2
+
+
 def test_search_parses_paths_containing_colons(client):
     data = _call(
-        client, "source_search", repo="dify", ref="HEAD", pattern="colon path", mode="fixed"
+        client, "source_search", repo="dify", ref="HEAD", pattern="colon path", mode="fixed", include_matches=True
     )["data"]
 
     assert data["matches"] == [{"file": "docs/a:b.md", "line": 2, "text": "needle in a colon path"}]
@@ -246,7 +278,7 @@ def test_search_parses_paths_containing_colons(client):
 
 def test_search_structured_context(client):
     data = _call(
-        client, "source_search", repo="dify", ref="HEAD", pattern="needle 2$", context=1
+        client, "source_search", repo="dify", ref="HEAD", pattern="needle 2$", context=1, include_matches=True
     )["data"]
 
     match = data["matches"][0]

@@ -4,6 +4,7 @@ import json
 from typing import Any
 
 import anyio
+import httpx
 import pytest
 
 from source_mcp import runtime
@@ -19,7 +20,7 @@ def _rev_parse_ok(_repo: str, _ref: str, _settings: Settings) -> Any:
     return inner()
 
 
-def test_explicit_deployment_falls_back_to_any_environment(monkeypatch):
+def test_explicit_deployment_falls_back_to_any_environment(monkeypatch, mock_runtime_images):
     monkeypatch.delenv("SOURCE_MCP_RUNTIME_REF_OVERRIDES", raising=False)
     queried: list[tuple[str, str | None]] = []
 
@@ -29,7 +30,7 @@ def test_explicit_deployment_falls_back_to_any_environment(monkeypatch):
             return {"image_tag": "1.14.2-fix.5", "environment": "gray"}
         return None
 
-    monkeypatch.setattr(runtime, "_query_runtime_image", query)
+    mock_runtime_images(query)
 
     async def resolve() -> dict[str, Any]:
         return await runtime.resolve_runtime_ref(
@@ -48,7 +49,7 @@ def test_explicit_deployment_falls_back_to_any_environment(monkeypatch):
     assert result["deployment"] == "dify-api-oltp-gray"
 
 
-def test_explicit_environment_is_not_widened(monkeypatch):
+def test_explicit_environment_is_not_widened(monkeypatch, mock_runtime_images):
     monkeypatch.delenv("SOURCE_MCP_RUNTIME_REF_OVERRIDES", raising=False)
     queried: list[str | None] = []
 
@@ -56,7 +57,7 @@ def test_explicit_environment_is_not_widened(monkeypatch):
         queried.append(environment)
         return None
 
-    monkeypatch.setattr(runtime, "_query_runtime_image", query)
+    mock_runtime_images(query)
 
     async def resolve() -> None:
         await runtime.resolve_runtime_ref(
@@ -74,7 +75,7 @@ def test_explicit_environment_is_not_widened(monkeypatch):
     assert "environment staging" in exc_info.value.message
 
 
-def test_configured_deployments_do_not_widen_environment(monkeypatch):
+def test_configured_deployments_do_not_widen_environment(monkeypatch, mock_runtime_images):
     monkeypatch.delenv("SOURCE_MCP_RUNTIME_REF_OVERRIDES", raising=False)
     queried: list[tuple[str, str | None]] = []
 
@@ -82,7 +83,7 @@ def test_configured_deployments_do_not_widen_environment(monkeypatch):
         queried.append((deployment, environment))
         return None
 
-    monkeypatch.setattr(runtime, "_query_runtime_image", query)
+    mock_runtime_images(query)
 
     async def resolve() -> None:
         await runtime.resolve_runtime_ref(
@@ -102,12 +103,12 @@ def test_configured_deployments_do_not_widen_environment(monkeypatch):
 
 
 def test_runtime_sql_environment_filter():
-    assert "deployment.environment'] = 'gray'" in runtime._runtime_sql("dify-web", "gray")
-    any_sql = runtime._runtime_sql("dify-web", "any")
+    assert "deployment.environment'] = 'gray'" in runtime._runtime_sql(["dify-web"], "gray")
+    any_sql = runtime._runtime_sql(["dify-web"], "any")
     assert "deployment.environment'] =" not in any_sql
-    assert "GROUP BY image_tag, environment" in any_sql
+    assert "GROUP BY deployment, image_tag, environment" in any_sql
     with pytest.raises(RuntimeRefUnavailable):
-        runtime._runtime_sql("dify-web", "prod' OR 1=1 --")
+        runtime._runtime_sql(["dify-web"], "prod' OR 1=1 --")
 
 
 def _signoz_response(rows: list[dict[str, Any]]) -> str:
@@ -120,7 +121,7 @@ def _signoz_response(rows: list[dict[str, Any]]) -> str:
     )
 
 
-def test_list_runtime_deployments_reports_rows_and_mappings(monkeypatch):
+def test_list_runtime_deployments_reports_rows_and_mappings(monkeypatch, mock_signoz_http):
     monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_URL", "http://signoz.invalid")
     monkeypatch.delenv("SOURCE_MCP_RUNTIME_DEPLOYMENTS", raising=False)
     monkeypatch.delenv("SOURCE_MCP_RUNTIME_PATH_DEPLOYMENTS", raising=False)
@@ -143,12 +144,12 @@ def test_list_runtime_deployments_reports_rows_and_mappings(monkeypatch):
         {"deployment": "dify-extra", "environment": "production", "image_tag": "x", "log_count": 1},
     ]
 
-    def post_json(endpoint: str, payload: dict[str, Any], _headers: Any, _timeout: float):
-        assert endpoint == "http://signoz.invalid/mcp"
-        sent.append(payload)
-        return 200, _signoz_response(rows)
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "http://signoz.invalid/mcp"
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, text=_signoz_response(rows))
 
-    monkeypatch.setattr(runtime, "_post_json", post_json)
+    mock_signoz_http(handler)
 
     async def call() -> dict[str, Any]:
         return await runtime.list_runtime_deployments(
@@ -177,7 +178,7 @@ def test_list_runtime_deployments_reports_rows_and_mappings(monkeypatch):
     assert data["configured_without_logs"] is None
 
 
-def test_configured_without_logs_respects_name_filter(monkeypatch):
+def test_configured_without_logs_respects_name_filter(monkeypatch, mock_signoz_http):
     monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_URL", "http://signoz.invalid")
     monkeypatch.delenv("SOURCE_MCP_RUNTIME_DEPLOYMENTS", raising=False)
     monkeypatch.delenv("SOURCE_MCP_RUNTIME_PATH_DEPLOYMENTS", raising=False)
@@ -189,7 +190,7 @@ def test_configured_without_logs_respects_name_filter(monkeypatch):
             "log_count": 5,
         },
     ]
-    monkeypatch.setattr(runtime, "_post_json", lambda *_args: (200, _signoz_response(rows)))
+    mock_signoz_http(lambda _request: httpx.Response(200, text=_signoz_response(rows)))
 
     async def call() -> dict[str, Any]:
         return await runtime.list_runtime_deployments(
@@ -199,18 +200,21 @@ def test_configured_without_logs_respects_name_filter(monkeypatch):
     data = anyio.run(call)
 
     # dify-web runs but does not match name_contains, so it must not be reported.
-    assert data["configured_without_logs"] == ["dify-marketplace-ops-backend"]
+    assert data["configured_without_logs"] == [
+        "dify-marketplace-creators-backend", "dify-marketplace-ops-backend", "dify-marketplace-web"
+    ]
 
 
-def test_list_runtime_deployments_filters_environment(monkeypatch):
+def test_list_runtime_deployments_filters_environment(monkeypatch, mock_signoz_http):
     monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_URL", "http://signoz.invalid")
     sent: list[str] = []
 
-    def post_json(_endpoint: str, payload: dict[str, Any], _headers: Any, _timeout: float):
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
         sent.append(payload["params"]["arguments"]["args"][1])
-        return 200, _signoz_response([])
+        return httpx.Response(200, text=_signoz_response([]))
 
-    monkeypatch.setattr(runtime, "_post_json", post_json)
+    mock_signoz_http(handler)
 
     async def call() -> dict[str, Any]:
         return await runtime.list_runtime_deployments(
@@ -238,10 +242,10 @@ def test_list_runtime_deployments_filters_environment(monkeypatch):
 def test_list_runtime_deployments_validates_inputs(monkeypatch, kwargs):
     monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_URL", "http://signoz.invalid")
 
-    def post_json(*_args: Any):
+    async def query(*_args: Any):
         raise AssertionError("must not query SigNoz with invalid input")
 
-    monkeypatch.setattr(runtime, "_post_json", post_json)
+    monkeypatch.setattr(runtime, "_signoz_query", query)
 
     async def call() -> None:
         await runtime.list_runtime_deployments(settings=Settings(_env_file=None), **kwargs)
@@ -250,6 +254,80 @@ def test_list_runtime_deployments_validates_inputs(monkeypatch, kwargs):
         anyio.run(call)
 
     assert exc_info.value.code == "BAD_ARGUMENT"
+
+
+def test_listing_shares_requests_and_uses_bounded_stale_result(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    now = 100.0
+    calls = 0
+    outage = False
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: now))
+
+    async def query(*_args):
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0)
+        if outage:
+            raise SourceError("RUNTIME_TELEMETRY_FAILED", "connection timed out")
+        return [{"deployment": "dify-web", "image_tag": "1.2.0"}]
+
+    monkeypatch.setattr(runtime, "_signoz_query", query)
+
+    async def exercise():
+        nonlocal now, outage
+        settings = Settings(SOURCE_MCP_RUNTIME_CACHE_TTL_SECONDS=180)
+        results = await asyncio.gather(*(
+            runtime.list_runtime_deployments(settings=settings) for _ in range(5)
+        ))
+        assert all(item["returned"] == 1 for item in results)
+        assert calls == 1
+        assert (await runtime.list_runtime_deployments(settings=settings, limit=1))["returned"] == 1
+        assert calls == 2
+        now += 181
+        outage = True
+        stale = await runtime.list_runtime_deployments(settings=settings)
+        assert "cached telemetry" in stale["source_warning"]
+        now += 3600
+        with pytest.raises(SourceError, match="timed out"):
+            await runtime.list_runtime_deployments(settings=settings)
+
+    anyio.run(exercise)
+
+
+def test_lifespan_reuses_and_closes_http_client(monkeypatch, mock_signoz_http):
+    from fastapi.testclient import TestClient
+
+    from source_mcp.app import create_app
+
+    monkeypatch.setenv("SOURCE_MCP_API_KEY", "synthetic-source-key")
+    monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_URL", "http://signoz.invalid")
+    monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_API_KEY", "synthetic-signoz-key")
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        assert request.headers["Authorization"] == "Bearer synthetic-signoz-key"
+        return httpx.Response(200, text="data: " + _signoz_response([]) + "\n\n")
+
+    clients = mock_signoz_http(handler)
+    with TestClient(create_app()) as client:
+        for limit in (2, 2, 3):
+            response = client.post(
+                "/mcp", headers={"Authorization": "Bearer synthetic-source-key"},
+                json={"id": 1, "method": "tools/call", "params": {
+                    "name": "list_runtime_deployments", "arguments": {"limit": limit}
+                }},
+            )
+            result = response.json()["result"]
+            assert not result["isError"]
+            body = result["content"][0]["text"]
+            assert body == json.dumps(result["structuredContent"], separators=(",", ":"))
+        assert len(clients) == 1
+        assert len(requests) == 2
+        assert not clients[0].is_closed
+    assert clients[0].is_closed
 
 
 def test_list_runtime_deployments_tool_is_exposed(monkeypatch):

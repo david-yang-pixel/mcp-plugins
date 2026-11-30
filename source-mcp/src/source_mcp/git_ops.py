@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import logging
 import os
 import re
 import shutil
 import signal
+import sys
 import time
 import weakref
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,6 +36,16 @@ _MAX_CHANGED_REF_SAMPLE = 20
 _DEFAULT_SEARCH_LIMIT = 30
 _MAX_SEARCH_LIMIT = 200
 _SEARCH_OUTPUT_CAP = 4_000_000
+_SEARCH_CACHE_ENTRIES = 64
+_SEARCH_CACHE_BYTES = 16 * 1024 * 1024
+_MAINTENANCE_CONCURRENCY = 3
+_BRANCH_RETRY_SECONDS = 30
+_LOCKFILE_PATHSPECS = tuple(
+    f":(exclude,glob)**/{name}" for name in (
+        "Cargo.lock", "composer.lock", "Gemfile.lock", "go.sum", "package-lock.json",
+        "npm-shrinkwrap.json", "Pipfile.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "yarn.lock",
+    )
+)
 _MAX_MATCH_TEXT = 500
 _DEFAULT_TREE_LIMIT = 200
 _MAX_TREE_LIMIT = 1000
@@ -183,35 +197,66 @@ async def run_git(
         ),
         start_new_session=True,
     )
-    communicate_task = asyncio.create_task(proc.communicate())
+    assert proc.stdout is not None and proc.stderr is not None
+    # Mutating commands still run to completion when their output is capped.
+    stop_at_cap = args[0] in {"grep", "show", "diff", "log", "ls-tree", "tag", "for-each-ref"}
+    stopped = False
+
+    def stop_read() -> None:
+        nonlocal stopped
+        if proc.returncode is None:
+            stopped = True
+            _kill_process_group(proc)
+
+    stdout = asyncio.create_task(_read_stream(proc.stdout, max_output, stop_read if stop_at_cap else None))
+    stderr = asyncio.create_task(_read_stream(proc.stderr, 32_000))
     try:
-        out_b, err_b = await asyncio.wait_for(
-            asyncio.shield(communicate_task),
-            timeout=timeout_seconds or settings.git_timeout_seconds,
-        )
-    except asyncio.TimeoutError:
-        out_b, err_b = await _kill_and_reap_process_group(proc, communicate_task)
-        return 124, out_b.decode(errors="replace"), "git command timed out"
+        async with asyncio.timeout(timeout_seconds or settings.git_timeout_seconds):
+            await asyncio.gather(asyncio.shield(stdout), asyncio.shield(stderr))
+            await proc.wait()
+    except TimeoutError:
+        _kill_process_group(proc)
+        await asyncio.gather(stdout, stderr)
+        await proc.wait()
+        return 124, stdout.result(), "git command timed out"
     except asyncio.CancelledError:
-        await _kill_and_reap_process_group(proc, communicate_task)
+        _kill_process_group(proc)
+        await asyncio.shield(asyncio.gather(stdout, stderr, proc.wait()))
         raise
-    out = out_b.decode("utf-8", errors="replace")
-    if len(out) > max_output:
-        out = out[:max_output] + _TRUNCATION_MARKER
-    return proc.returncode or 0, out, err_b.decode("utf-8", errors="replace")
+    code = proc.returncode or 0
+    return (0 if stopped and code == -signal.SIGKILL else code), stdout.result(), stderr.result()
 
 
-async def _kill_and_reap_process_group(
-    proc: asyncio.subprocess.Process,
-    communicate_task: asyncio.Task[tuple[bytes, bytes]],
-) -> tuple[bytes, bytes]:
+async def _read_stream(
+    stream: asyncio.StreamReader, max_chars: int, on_truncate: Callable[[], None] | None = None
+) -> str:
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    parts: list[str] = []
+    remaining = max_chars
+    truncated = False
+    while True:
+        chunk = await stream.read(64 * 1024)
+        if not truncated:
+            text = decoder.decode(chunk, final=not chunk)
+            if len(text) > remaining:
+                parts.extend((text[:remaining], _TRUNCATION_MARKER))
+                truncated = True
+                if on_truncate is not None:
+                    on_truncate()
+            elif text:
+                parts.append(text)
+                remaining -= len(text)
+        if not chunk:
+            return "".join(parts)
+
+
+def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         if proc.returncode is None:
             with suppress(ProcessLookupError):
                 proc.kill()
-    return await asyncio.shield(communicate_task)
 
 
 async def ensure_repo(repo: str, settings: Settings) -> Path:
@@ -329,23 +374,32 @@ async def refresh_repos(
             await refresh_repo(names[0], settings, refs=refs, deepen=deepen, unshallow=unshallow)
         ]
     # With several repos one failure (e.g. a clone without access) must not hide the others.
-    results: list[dict[str, Any]] = []
-    for repo in names:
-        try:
-            results.append({**await refresh_repo(repo, settings), "ok": True})
-        except Exception as e:  # noqa: BLE001 - reported per repo.
-            results.append(_repo_error_entry(repo, e))
-    return results
+    async def refresh(repo: str) -> dict[str, Any]:
+        return {**await refresh_repo(repo, settings), "ok": True}
+
+    return await _run_repo_tasks(names, refresh)
 
 
-async def status_for_repos(settings: Settings) -> list[dict[str, Any]]:
-    results: list[dict[str, Any]] = []
-    for repo in settings.repo_names:
-        try:
-            results.append(await status_for_repo(repo, settings))
-        except Exception as e:  # noqa: BLE001 - reported per repo.
-            results.append(_repo_error_entry(repo, e))
-    return results
+async def status_for_repos(settings: Settings, *, detail: bool = True) -> list[dict[str, Any]]:
+    async def status(repo: str) -> dict[str, Any]:
+        return await status_for_repo(repo, settings, detail=detail)
+
+    return await _run_repo_tasks(settings.repo_names, status)
+
+
+async def _run_repo_tasks(
+    names: list[str], operation: Callable[[str], Awaitable[dict[str, Any]]]
+) -> list[dict[str, Any]]:
+    semaphore = asyncio.Semaphore(_MAINTENANCE_CONCURRENCY)
+
+    async def run(repo: str) -> dict[str, Any]:
+        async with semaphore:
+            try:
+                return await operation(repo)
+            except Exception as exc:  # individual repo failures are reported in order
+                return _repo_error_entry(repo, exc)
+
+    return await asyncio.gather(*(run(repo) for repo in names))
 
 
 def _repo_error_entry(repo: str, error: Exception) -> dict[str, Any]:
@@ -359,6 +413,7 @@ async def status_for_repo(
     settings: Settings,
     *,
     message: str = "",
+    detail: bool = True,
 ) -> dict[str, Any]:
     path = repo_path(settings, repo)
     cloned = is_git_repo(path)
@@ -383,15 +438,6 @@ async def status_for_repo(
     # whatever the clone started on and is never moved by fetches).
     data["commit"] = parts[0] if parts else None
     data["default_branch_committed_at"] = parts[1] if len(parts) > 1 else None
-    code, head_ref, _ = await run_git(
-        path, "rev-parse", "--abbrev-ref", "HEAD", settings=settings, max_output=2000
-    )
-    data["head_ref"] = head_ref.strip() if code == 0 else None
-    data["head_commit"] = await rev_parse(repo, "HEAD", settings)
-    refspecs = await fetch_refspecs(path, settings)
-    data["fetch_refspecs"] = refspecs
-    wanted = await desired_fetch_refspec(path, settings)
-    data["fetch_refspec_ok"] = None if wanted is None else refspecs == [wanted]
     full_fetch = _full_fetch_mtime(path)
     last_fetch = full_fetch if full_fetch is not None else _fetch_head_mtime(path)
     data["last_fetch_at"] = last_fetch
@@ -407,113 +453,172 @@ async def status_for_repo(
         data["stale"] = None
     data["default_branch_ref"] = default_ref
     data["shallow"] = await is_shallow_repo(path, settings)
+    if code == 128 and not (path / ".git").exists() and not (path / "objects").is_dir():
+        raise SourceError("REF_NOT_FOUND", f"ref not found in {repo}: HEAD")
+    if not detail:
+        return data
+    code, head_ref, _ = await run_git(
+        path, "rev-parse", "--abbrev-ref", "HEAD", settings=settings, max_output=2000
+    )
+    data["head_ref"] = head_ref.strip() if code == 0 else None
+    data["head_commit"] = await _verify_commit(path, "HEAD", settings)
+    if data["head_commit"] is None:
+        raise SourceError("REF_NOT_FOUND", f"ref not found in {repo}: HEAD")
+    refspecs = await fetch_refspecs(path, settings)
+    data["fetch_refspecs"] = refspecs
+    wanted = _desired_fetch_refspec(default_ref.removeprefix("origin/"), settings)
+    data["fetch_refspec_ok"] = None if wanted is None else refspecs == [wanted]
     code, tags, _ = await run_git(path, "tag", "-l", settings=settings, max_output=1_000_000)
     data["tag_count"] = len([line for line in tags.splitlines() if line.strip()]) if code == 0 else 0
     return data
 
 
 async def default_branch_ref(path: Path, settings: Settings) -> str:
+    return "origin/" + (await _known_default_branch(path, settings) or "main")
+
+
+async def _verify_commit(path: Path, ref: str, settings: Settings) -> str | None:
     code, out, _ = await run_git(
-        path, "symbolic-ref", "refs/remotes/origin/HEAD",
-        settings=settings,
-        max_output=2000,
+        path, "rev-parse", "--verify", "-q", "--end-of-options", f"{ref}^{{commit}}",
+        settings=settings, max_output=2000,
     )
-    if code == 0 and out.strip().startswith("refs/remotes/"):
-        return out.strip().removeprefix("refs/remotes/")
-    return "origin/main"
+    return out.strip() if code == 0 else None
 
 
-async def rev_parse(
-    repo: str,
-    ref: str,
-    settings: Settings,
-) -> str:
+async def _local_ref(
+    path: Path, ref: str, settings: Settings, *, target: str | None = None
+) -> str | None:
+    target = target or await _preferred_ref(path, ref, settings)
+    commit = await _verify_commit(path, target, settings)
+    if commit is None and target != ref:
+        return await _verify_commit(path, ref, settings)
+    return commit
+
+
+async def rev_parse(repo: str, ref: str, settings: Settings) -> str:
+    _reject_bad_ref(ref)
     path = await ensure_repo(repo, settings)
     target = await _preferred_ref(path, ref, settings)
-    await _refresh_branch_on_use(path, repo, ref, target, settings)
-    code, out, err = await run_git(
-        path, "rev-parse", "--verify", "-q", f"{target}^{{commit}}",
-        settings=settings,
-        max_output=2000,
-    )
-    if code != 0:
-        # A local copy exists and this branch was already tried within the TTL
-        # (e.g. it is gone upstream): use the local copy without another fetch.
-        skip_fetch = target != ref and _branch_recently_fetched(path, target, settings)
-        if not skip_fetch and await _can_auto_fetch(path, repo, settings):
-            try:
-                await _configure_origin(path, repo, settings)
-                if _FULL_COMMIT_SHA_RE.match(ref):
+    branch = _tracking_branch(target)
+    if branch is not None:
+        await _refresh_branch_on_use(path, repo, branch, settings)
+    commit = await _local_ref(path, ref, settings, target=target)
+    if commit is None and branch is None:
+        async with _repo_lock(repo):
+            commit = await _local_ref(path, ref, settings)
+            if commit is None and await _can_auto_fetch(path, repo, settings):
+                await _configure_origin_url(path, repo, settings)
+                if _FULL_COMMIT_SHA_RE.fullmatch(ref):
                     await _fetch_commit(path, ref, settings)
                 else:
                     await _fetch_ref(path, ref, settings)
-            except SourceError:
-                if target == ref:
-                    raise
-                # A local copy of the branch exists; fall back to it below.
-                _LOG.warning("fetch of %s %s failed; using the local ref", repo, ref)
-        target = await _preferred_ref(path, ref, settings)
-        code, out, err = await run_git(
-            path, "rev-parse", "--verify", "-q", f"{target}^{{commit}}",
-            settings=settings,
-            max_output=2000,
-        )
-    if code != 0 and target != ref:
-        # Remote-tracking ref unavailable (no origin access, branch deleted
-        # upstream): use whatever local ref git resolves, as before.
-        code, out, err = await run_git(
-            path, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}",
-            settings=settings,
-            max_output=2000,
-        )
-    if code != 0:
-        raise SourceError("REF_NOT_FOUND", await _ref_not_found_message(path, repo, ref, err, settings))
-    return out.strip()
+                commit = await _local_ref(path, ref, settings)
+    if commit is None:
+        raise SourceError("REF_NOT_FOUND", await _ref_not_found_message(path, repo, ref, "", settings))
+    return commit
+
+
+async def resolve_ref_candidates(
+    repo: str, refs: list[str], settings: Settings
+) -> tuple[Optional[str], str, str]:
+    """Resolve all local candidates before probing origin for missing candidates."""
+    if not refs:
+        return None, "", ""
+    for ref in refs:
+        _reject_bad_ref(ref)
+    path = await ensure_repo(repo, settings)
+    for ref in refs:
+        commit = await _local_ref(path, ref, settings)
+        if commit is not None:
+            return ref, commit, ""
+    async with _repo_lock(repo):
+        for ref in refs:
+            commit = await _local_ref(path, ref, settings)
+            if commit is not None:
+                return ref, commit, ""
+        if await _can_auto_fetch(path, repo, settings):
+            await _configure_origin_url(path, repo, settings)
+            patterns = list(dict.fromkeys(name for ref in refs for name in _remote_ref_names(ref)))
+            advertised, use_token = await _lookup_remote_refs(path, patterns, settings)
+            for ref in refs:
+                fetched = await _fetch_advertised_ref(path, ref, advertised, use_token, settings)
+                if not fetched and _FULL_COMMIT_SHA_RE.fullmatch(ref):
+                    fetched = await _fetch_commit(path, ref, settings)
+                if fetched:
+                    commit = await _local_ref(path, ref, settings)
+                    if commit is not None:
+                        return ref, commit, ""
+    message = await _ref_not_found_message(path, repo, refs[-1], "", settings)
+    return None, "", message
 
 
 _REF_EXPRESSION_CHARS = ("^", "~", ":", "@{", "..")
-# (repo path, branch) -> time of the last on-demand fetch of that branch.
 _BRANCH_FETCHED_AT: dict[tuple[str, str], float] = {}
+_BRANCH_CHECKED_AT: dict[tuple[str, str], float] = {}
+_BRANCH_RETRY_AT: dict[tuple[str, str], float] = {}
+_DEFAULT_BRANCHES: dict[Path, str] = {}
+
+
+def _tracking_branch(ref: str) -> str | None:
+    if ref.startswith(("refs/remotes/origin/", "origin/")):
+        branch = ref.removeprefix("refs/remotes/").removeprefix("origin/")
+        if branch and not any(token in branch for token in _REF_EXPRESSION_CHARS):
+            return branch
+    return None
 
 
 async def _refresh_branch_on_use(
-    path: Path, repo: str, ref: str, target: str, settings: Settings
+    path: Path, repo: str, branch: str, settings: Settings
 ) -> None:
-    """Re-fetch a branch outside the fetch refspec when it is used after the TTL.
-
-    Only the default branch is fetched in the background; branches fetched on
-    demand (e.g. hotfix/1.18.0-fix.4) are refreshed here, one ref at a time.
-    """
-    if settings.fetch_all_branches or not target.startswith("refs/remotes/origin/"):
-        return
-    branch = target.removeprefix("refs/remotes/origin/")
-    if branch == await _remote_default_branch_cached(path, settings):
+    default_branch = await _known_default_branch(path, settings) or "main"
+    if branch == "HEAD":
+        branch = default_branch
+    is_default = branch == default_branch
+    if settings.fetch_all_branches and not is_default:
         return
     key = (str(path), branch)
-    if time.time() - _BRANCH_FETCHED_AT.get(key, 0.0) < settings.fetch_ttl_seconds:
+    ttl = settings.default_branch_ttl_seconds if is_default else settings.fetch_ttl_seconds
+
+    def due() -> bool:
+        now = time.monotonic()
+        refreshed_at = max(_BRANCH_FETCHED_AT.get(key, -float("inf")), _BRANCH_CHECKED_AT.get(key, -float("inf")))
+        return now >= _BRANCH_RETRY_AT.get(key, 0.0) and now - refreshed_at >= ttl
+
+    if not due():
         return
-    _BRANCH_FETCHED_AT[key] = time.time()
-    if not await _can_auto_fetch(path, repo, settings):
-        return
-    try:
-        await _configure_origin(path, repo, settings)
-        await _fetch_ref(path, branch, settings)
-    except SourceError as e:
-        _LOG.warning("on-use refresh of %s %s failed: %s", repo, branch, e.message)
+    async with _repo_lock(repo):
+        if not due():
+            return
+        try:
+            if await _can_auto_fetch(path, repo, settings):
+                await _configure_origin_url(path, repo, settings)
+                source = f"refs/heads/{branch}"
+                advertised, use_token = await _lookup_remote_refs(path, [source], settings)
+                if source in advertised:
+                    dest = f"refs/remotes/origin/{branch}"
+                    if is_default and advertised[source] == await _verify_commit(path, dest, settings):
+                        _BRANCH_CHECKED_AT[key] = time.monotonic()
+                        return
+                    await _fetch_mapped_ref(path, source, dest, use_token, settings)
+                    return
+        except SourceError as exc:
+            _LOG.warning("on-use refresh of %s %s failed: %s", repo, branch, exc.message)
+        _BRANCH_RETRY_AT[key] = time.monotonic() + _BRANCH_RETRY_SECONDS
 
 
-def _branch_recently_fetched(path: Path, target: str, settings: Settings) -> bool:
-    if not target.startswith("refs/remotes/origin/"):
-        return False
-    key = (str(path), target.removeprefix("refs/remotes/origin/"))
-    return time.time() - _BRANCH_FETCHED_AT.get(key, 0.0) < settings.fetch_ttl_seconds
-
-
-async def _remote_default_branch_cached(path: Path, settings: Settings) -> Optional[str]:
+async def _known_default_branch(path: Path, settings: Settings) -> str | None:
+    branch = _DEFAULT_BRANCHES.get(path)
+    if branch is not None:
+        return branch
     code, out, _ = await run_git(
-        path, "config", "--get", _DEFAULT_BRANCH_CONFIG, settings=settings, max_output=500
+        path, "symbolic-ref", "refs/remotes/origin/HEAD", settings=settings, max_output=2000,
     )
-    return out.strip() if code == 0 and out.strip() else None
+    prefix = "refs/remotes/origin/"
+    if code == 0 and out.strip().startswith(prefix):
+        branch = out.strip().removeprefix(prefix)
+        _DEFAULT_BRANCHES[path] = branch
+        return branch
+    return None
 
 
 async def _preferred_ref(path: Path, ref: str, settings: Settings) -> str:
@@ -554,12 +659,7 @@ async def _ref_exists(path: Path, full_ref: str, settings: Settings) -> bool:
 
 
 async def is_shallow_repo(path: Path, settings: Settings) -> bool:
-    code, out, _ = await run_git(
-        path, "rev-parse", "--is-shallow-repository",
-        settings=settings,
-        max_output=2000,
-    )
-    return code == 0 and out.strip() == "true"
+    return _shallow_path(path).is_file()
 
 
 async def _ref_not_found_message(
@@ -606,6 +706,7 @@ async def search_source(
     offset: int = 0,
     deployment: Optional[str] = None,
     environment: Optional[str] = None,
+    include_matches: bool = False,
 ) -> dict[str, Any]:
     if mode not in SEARCH_MODES:
         raise SourceError("BAD_ARGUMENT", f"mode must be one of: {', '.join(SEARCH_MODES)}")
@@ -663,20 +764,35 @@ async def search_source(
                 result = await grep(effective_mode)
         return result
 
-    if glob is None:
-        async with _full_repo_search_semaphore(settings):
-            code, out, err = await execute_search()
-    else:
+    key = (path, tree, effective_pattern, glob, mode, ignore_case)
+
+    async def cached_search() -> tuple[int, str, str, Optional[str]]:
+        cached = _SEARCH_CACHE.get(key)
+        if cached is not None:
+            _SEARCH_CACHE.move_to_end(key)
+            return cached
         code, out, err = await execute_search()
-    if code not in (0, 1):
-        if _is_missing_blob_error(err):
-            raise SourceError(
-                "REPO_BLOBS_MISSING",
-                f"{repo} is missing blobs required to search {resolved['ref']}",
-            )
-        if _is_grep_pattern_error(err) or _is_pcre_unavailable(err):
-            raise SourceError("BAD_PATTERN", f"{effective_mode} pattern rejected: {err.strip()}")
-        raise SourceError("GIT_GREP_FAILED", err.strip())
+        if code == 1 and err:
+            # git grep can report missing objects on stderr with exit code 1.
+            code = 128
+        if code not in (0, 1):
+            if _is_missing_blob_error(err):
+                raise SourceError(
+                    "REPO_BLOBS_MISSING",
+                    f"{repo} is missing blobs required to search {resolved['ref']}",
+                )
+            if _is_grep_pattern_error(err) or _is_pcre_unavailable(err):
+                raise SourceError("BAD_PATTERN", f"{effective_mode} pattern rejected: {err.strip()}")
+            raise SourceError("GIT_GREP_FAILED", err.strip())
+        result = (code, out, effective_mode, fallback)
+        _remember_search(key, result)
+        return result
+
+    if _is_broad_glob(glob) and key not in _SEARCH_CACHE:
+        async with _full_repo_search_semaphore(settings):
+            code, out, effective_mode, fallback = await cached_search()
+    else:
+        code, out, effective_mode, fallback = await cached_search()
 
     records, output_truncated = ([], False) if code == 1 else _parse_grep_z(out, tree)
     total = len(records)
@@ -688,9 +804,12 @@ async def search_source(
         if ctx_code == 0:
             for file, line, text in _parse_grep_z(ctx_out, tree)[0]:
                 context_lines.setdefault(file, {})[line] = text
+    files = {file for file, _, _ in records}
     match_lines: dict[str, set[int]] = {}
-    for file, line, _ in records:
-        match_lines.setdefault(file, set()).add(line)
+    visible_files = {file for file, _, _ in page}
+    for file, line, _ in (records if context else page):
+        if file in visible_files:
+            match_lines.setdefault(file, set()).add(line)
 
     matches = [
         _match_entry(file, line, text, context, context_lines.get(file, {}))
@@ -718,15 +837,16 @@ async def search_source(
         "matched": total > 0,
         "total_matches": total,
         "total_exact": not output_truncated,
-        "files_with_matches": len(match_lines),
+        "files_with_matches": len(files),
         "offset": offset,
         "limit": limit,
         "returned": len(page),
         "has_more": has_more,
         "next_offset": returned_end if has_more else None,
-        "matches": matches,
         "output": output,
     }
+    if include_matches:
+        data["matches"] = matches
     if output_truncated:
         data["total_note"] = (
             f"git grep output exceeded {_SEARCH_OUTPUT_CAP} characters; total_matches is a "
@@ -735,6 +855,35 @@ async def search_source(
     if fallback:
         data["fallback"] = fallback
     return data
+
+
+_SEARCH_CACHE: OrderedDict[tuple, tuple[int, str, str, Optional[str]]] = OrderedDict()
+_SEARCH_CACHE_SIZES: dict[tuple, int] = {}
+_SEARCH_CACHE_SIZE = 0
+
+
+def _remember_search(key: tuple, result: tuple[int, str, str, Optional[str]]) -> None:
+    global _SEARCH_CACHE_SIZE
+    size = sum(sys.getsizeof(item) for item in (*key, *result, key, result))
+    if size > _SEARCH_CACHE_BYTES:
+        return
+    _SEARCH_CACHE_SIZE -= _SEARCH_CACHE_SIZES.get(key, 0)
+    _SEARCH_CACHE[key] = result
+    _SEARCH_CACHE.move_to_end(key)
+    _SEARCH_CACHE_SIZES[key] = size
+    _SEARCH_CACHE_SIZE += size
+    while len(_SEARCH_CACHE) > _SEARCH_CACHE_ENTRIES or _SEARCH_CACHE_SIZE > _SEARCH_CACHE_BYTES:
+        oldest, _ = _SEARCH_CACHE.popitem(last=False)
+        _SEARCH_CACHE_SIZE -= _SEARCH_CACHE_SIZES.pop(oldest)
+
+
+def _is_broad_glob(glob: Optional[str]) -> bool:
+    if not glob or glob.startswith(":"):
+        return True
+    while glob.startswith("./"):
+        glob = glob[2:]
+    root = glob.split("/", 1)[0]
+    return root in ("", ".") or any(char in root for char in "*?[\\")
 
 
 def _parse_grep_z(out: str, tree: str) -> tuple[list[tuple[str, int, str]], bool]:
@@ -841,8 +990,12 @@ async def read_source(
     end_line: Optional[int] = None,
     deployment: Optional[str] = None,
     environment: Optional[str] = None,
+    max_chars: Optional[int] = None,
 ) -> dict[str, Any]:
     _reject_bad_filepath(filepath)
+    if max_chars is not None and not 1 <= max_chars <= _MAX_READ_BYTES:
+        raise SourceError("BAD_ARGUMENT", f"max_chars must be between 1 and {_MAX_READ_BYTES}")
+    max_chars = _MAX_READ_BYTES if max_chars is None else max_chars
     if start_line is not None and start_line < 1:
         raise SourceError("BAD_ARGUMENT", "start_line must be >= 1")
     if end_line is not None and end_line < 1:
@@ -859,10 +1012,11 @@ async def read_source(
         max_output=settings.read_max_file_bytes,
     )
     if code != 0:
+        if code == 128 and ("does not exist in" in err or "exists on disk, but not in" in err):
+            raise SourceError("PATH_NOT_FOUND", f"{filepath} does not exist in {repo} at {resolved['ref']}")
         raise SourceError("GIT_SHOW_FAILED", err.strip())
-    file_truncated = len(out) > settings.read_max_file_bytes
-    if file_truncated:
-        out = out[:settings.read_max_file_bytes]
+    file_truncated = out.endswith(_TRUNCATION_MARKER)
+    out = out.removesuffix(_TRUNCATION_MARKER)
     lines = out.splitlines(keepends=True)
     first = start_line or 1
     last = min(end_line or len(lines), len(lines))
@@ -870,13 +1024,14 @@ async def read_source(
     size = 0
     line_cut = False
     for line in lines[first - 1:last]:
-        if selected and size + len(line) > _MAX_READ_BYTES:
+        if selected and size + len(line) > max_chars:
             break
-        line_cut = len(line) > _MAX_READ_BYTES
-        selected.append(line[:_MAX_READ_BYTES])
+        line_cut = len(line) > max_chars
+        selected.append(line[:max_chars])
         size += len(selected[-1])
     returned_end = first + len(selected) - 1
-    truncated = returned_end < last or line_cut
+    file_limit_reached = file_truncated and (end_line is None or end_line >= len(lines))
+    truncated = returned_end < last or line_cut or file_limit_reached
     data: dict[str, Any] = {
         **resolved,
         "filepath": filepath,
@@ -886,11 +1041,13 @@ async def read_source(
         "truncated": truncated,
         "content": "".join(selected),
     }
-    if truncated:
+    if returned_end < last or line_cut:
         data["hint"] = (
-            f"output limited to {_MAX_READ_BYTES} characters; continue with "
+            f"output limited to {max_chars} characters; continue with "
             f"start_line={returned_end + 1}"
         )
+    elif file_limit_reached:
+        data["hint"] = "file exceeded the repository read limit"
     if file_truncated:
         data["total_lines_exact"] = False
     return data
@@ -941,6 +1098,7 @@ async def source_diff(
     mode: Optional[str] = None,
     deployment: Optional[str] = None,
     environment: Optional[str] = None,
+    exclude_lockfiles: bool = True,
 ) -> dict[str, Any]:
     mode = mode or ("patch" if filepath else "stat")
     if mode not in DIFF_MODES:
@@ -959,8 +1117,12 @@ async def source_diff(
         args.append("--stat=200")
     elif mode == "name-status":
         args.append("--name-status")
-    if filepath:
-        args.extend(["--", filepath])
+    if filepath or exclude_lockfiles:
+        args.append("--")
+        if filepath:
+            args.append(filepath)
+        if exclude_lockfiles:
+            args.extend(_LOCKFILE_PATHSPECS)
     code, out, err = await run_git(path, *args, settings=settings, max_output=80_000)
     if code != 0:
         raise SourceError("GIT_DIFF_FAILED", err.strip())
@@ -971,6 +1133,7 @@ async def source_diff(
         "ref2": resolved2["ref"],
         "commit2": resolved2["commit"],
         "mode": mode,
+        "truncated": out.endswith(_TRUNCATION_MARKER),
         "output": out or "no diff",
     }
     runtime_sides = {
@@ -1157,75 +1320,75 @@ async def _resolve_ref(
             repo=repo,
             deployment=deployment,
             settings=settings,
-            rev_parse_func=rev_parse,
             environment=environment,
         )
     commit = await rev_parse(repo, ref, settings)
     return {"repo": repo, "ref": ref, "commit": commit, "source": "explicit"}
 
 
-async def _fetch_ref(path: Path, ref: str, settings: Settings) -> bool:
-    branch = ref.removeprefix("origin/")
-    tag_ref = f"refs/tags/{ref}"
-    branch_ref = f"refs/heads/{branch}"
-    remote_refs = [tag_ref, branch_ref] if _TAG_LIKE_RE.match(ref) else [branch_ref, tag_ref]
-    lookup_args = (
-        "ls-remote",
-        "--exit-code",
-        "origin",
-        *remote_refs,
-    )
-    lookup_with_token = True
-    code, out, err = await run_git(
-        path,
-        *lookup_args,
-        settings=settings,
-        max_output=8000,
-        timeout_seconds=min(settings.git_timeout_seconds, 20.0),
-    )
+def _remote_ref_names(ref: str) -> tuple[str, str]:
+    branch = f"refs/heads/{ref.removeprefix('origin/')}"
+    tag = f"refs/tags/{ref}"
+    return (tag, branch) if _TAG_LIKE_RE.match(ref) else (branch, tag)
+
+
+async def _lookup_remote_refs(
+    path: Path, patterns: list[str], settings: Settings
+) -> tuple[dict[str, str], bool]:
+    args = ("ls-remote", "--exit-code", "origin", *patterns)
+    timeout = min(settings.git_timeout_seconds, 20.0)
+    max_output = max(8000, 2 * sum(len(pattern) + 80 for pattern in patterns))
+    use_token = True
+    code, out, err = await run_git(path, *args, settings=settings, max_output=max_output, timeout_seconds=timeout)
     if code not in (0, 2) and settings.github_token and _is_git_auth_failure(err):
-        lookup_with_token = False
+        use_token = False
         code, out, err = await run_git(
-            path,
-            *lookup_args,
-            settings=settings,
-            max_output=8000,
-            timeout_seconds=min(settings.git_timeout_seconds, 20.0),
+            path, *args, settings=settings, max_output=max_output, timeout_seconds=timeout,
             use_github_token=False,
         )
     if code == 2:
+        return {}, use_token
+    if code != 0 or out.endswith(_TRUNCATION_MARKER):
+        raise SourceError("GIT_FETCH_FAILED", err.strip() or "git ls-remote failed or returned too many refs")
+    advertised = {}
+    for line in out.splitlines():
+        sha, _, name = line.partition("\t")
+        if name and not name.endswith("^{}"):
+            advertised[name] = sha
+    if not advertised:
+        raise SourceError("GIT_FETCH_FAILED", "git ls-remote returned no usable ref")
+    return advertised, use_token
+
+
+async def _fetch_ref(path: Path, ref: str, settings: Settings) -> bool:
+    advertised, use_token = await _lookup_remote_refs(path, list(_remote_ref_names(ref)), settings)
+    return await _fetch_advertised_ref(path, ref, advertised, use_token, settings)
+
+
+async def _fetch_advertised_ref(
+    path: Path, ref: str, advertised: dict[str, str], use_token: bool, settings: Settings
+) -> bool:
+    source = next((name for name in _remote_ref_names(ref) if name in advertised), None)
+    if source is None:
         return False
-    if code != 0:
-        raise SourceError("GIT_FETCH_FAILED", err.strip() or f"git ls-remote exited {code}")
+    dest = source.replace("refs/heads/", "refs/remotes/origin/", 1) if source.startswith("refs/heads/") else source
+    await _fetch_mapped_ref(path, source, dest, use_token, settings)
+    return True
 
-    found_refs = {
-        line.split(None, 1)[1].removesuffix("^{}")
-        for line in out.splitlines()
-        if len(line.split(None, 1)) == 2
-    }
-    source_ref = next((candidate for candidate in remote_refs if candidate in found_refs), None)
-    if source_ref is None:
-        raise SourceError("GIT_FETCH_FAILED", f"git ls-remote returned no usable ref for {ref}")
 
-    # Branches go to refs/remotes/origin/* (refreshed on use); a local
-    # refs/heads/* copy would silently go stale.
-    destination = tag_ref if source_ref == tag_ref else f"refs/remotes/origin/{branch}"
-    if destination != tag_ref:
-        _BRANCH_FETCHED_AT[(str(path), branch)] = time.time()
+async def _fetch_mapped_ref(
+    path: Path, source: str, dest: str, use_token: bool, settings: Settings
+) -> None:
     code, _, err = await run_git(
-        path,
-        "fetch",
-        *await _shallow_fetch_args(path, settings),
-        "--force",
-        "origin",
-        f"+{source_ref}:{destination}",
-        settings=settings,
-        max_output=8000,
-        use_github_token=lookup_with_token,
+        path, "fetch", *await _shallow_fetch_args(path, settings), "--no-tags", "--force",
+        "origin", f"+{source}:{dest}", settings=settings, max_output=8000, use_github_token=use_token,
     )
     if code != 0:
         raise SourceError("GIT_FETCH_FAILED", err.strip() or f"git fetch exited {code}")
-    return True
+    if branch := _tracking_branch(dest):
+        key = (str(path), branch)
+        _BRANCH_FETCHED_AT[key] = time.monotonic()
+        _BRANCH_RETRY_AT.pop(key, None)
 
 
 async def _fetch_commit(path: Path, sha: str, settings: Settings) -> bool:
@@ -1318,18 +1481,8 @@ async def _repo_snapshot(path: Path, settings: Settings) -> dict[str, Any]:
 
 
 async def _shallow_boundary(path: Path, settings: Settings) -> frozenset[str]:
-    code, out, _ = await run_git(
-        path, "rev-parse", "--git-path", "shallow",
-        settings=settings,
-        max_output=4000,
-    )
-    if code != 0 or not out.strip():
-        return frozenset()
-    shallow_file = Path(out.strip())
-    if not shallow_file.is_absolute():
-        shallow_file = path / shallow_file
     try:
-        return frozenset(line.strip() for line in shallow_file.read_text().splitlines() if line.strip())
+        return frozenset(line.strip() for line in _shallow_path(path).read_text().splitlines() if line.strip())
     except OSError:
         return frozenset()
 
@@ -1405,24 +1558,14 @@ async def _configure_origin(path: Path, repo: str, settings: Settings) -> bool:
     e.g. a `clone --depth=1`/--single-branch made on a hotfix branch, which made
     `fetch --all` "succeed" while origin/main never moved.
     """
-    url = _repo_url(repo, settings)
-    code, out, _ = await run_git(
-        path, "remote", "get-url", "origin",
-        settings=settings,
-        max_output=2000,
-    )
-    if code != 0 or out.strip() != url:
-        args = ("remote", "set-url", "origin", url) if code == 0 else ("remote", "add", "origin", url)
-        code, _, err = await run_git(path, *args, settings=settings, max_output=4000)
-        if code != 0:
-            raise SourceError("GIT_REMOTE_FAILED", f"{repo}: {err.strip()}")
-    wanted = await desired_fetch_refspec(path, settings)
+    await _configure_origin_url(path, repo, settings)
+    branch = None if settings.fetch_all_branches else await _remote_default_branch(path, settings)
+    wanted = _desired_fetch_refspec(branch, settings)
     if wanted is None or await fetch_refspecs(path, settings) == [wanted]:
         return False
     code, _, err = await run_git(
         path, "config", "--replace-all", "remote.origin.fetch", wanted,
-        settings=settings,
-        max_output=4000,
+        settings=settings, max_output=4000,
     )
     if code != 0:
         raise SourceError("GIT_REMOTE_FAILED", f"{repo}: cannot set fetch refspec: {err.strip()}")
@@ -1430,13 +1573,23 @@ async def _configure_origin(path: Path, repo: str, settings: Settings) -> bool:
     return True
 
 
-async def desired_fetch_refspec(path: Path, settings: Settings) -> Optional[str]:
+async def _configure_origin_url(path: Path, repo: str, settings: Settings) -> None:
+    url = _repo_url(repo, settings)
+    code, out, _ = await run_git(
+        path, "remote", "get-url", "origin", settings=settings, max_output=2000,
+    )
+    if code == 0 and out.strip() == url:
+        return
+    args = ("remote", "set-url", "origin", url) if code == 0 else ("remote", "add", "origin", url)
+    code, _, err = await run_git(path, *args, settings=settings, max_output=4000)
+    if code != 0:
+        raise SourceError("GIT_REMOTE_FAILED", f"{repo}: {err.strip()}")
+
+
+def _desired_fetch_refspec(branch: str | None, settings: Settings) -> str | None:
     if settings.fetch_all_branches:
         return ALL_BRANCHES_REFSPEC
-    branch = await _remote_default_branch(path, settings)
-    if not branch:
-        return None  # unknown (offline); leave the refspec alone
-    return f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
+    return f"+refs/heads/{branch}:refs/remotes/origin/{branch}" if branch else None
 
 
 async def _remote_default_branch(path: Path, settings: Settings) -> Optional[str]:
@@ -1445,6 +1598,7 @@ async def _remote_default_branch(path: Path, settings: Settings) -> Optional[str
         path, "config", "--get", _DEFAULT_BRANCH_CONFIG, settings=settings, max_output=500
     )
     if code == 0 and out.strip():
+        _DEFAULT_BRANCHES[path] = out.strip()
         return out.strip()
     code, out, _ = await run_git(
         path, "ls-remote", "--symref", "origin", "HEAD",
@@ -1466,6 +1620,7 @@ async def _remote_default_branch(path: Path, settings: Settings) -> Optional[str
         settings=settings,
         max_output=500,
     )
+    _DEFAULT_BRANCHES[path] = branch
     return branch
 
 
@@ -1605,7 +1760,10 @@ async def background_refresh_repo(repo: str, settings: Settings) -> dict[str, An
 
 async def background_refresh_all(settings: Settings) -> list[dict[str, Any]]:
     _BACKGROUND_RUN["last_run_started_at"] = time.time()
-    results = [await background_refresh_repo(repo, settings) for repo in settings.repo_names]
+    async def refresh(repo: str) -> dict[str, Any]:
+        return await background_refresh_repo(repo, settings)
+
+    results = await _run_repo_tasks(settings.repo_names, refresh)
     _BACKGROUND_RUN["last_run_finished_at"] = time.time()
     return results
 
@@ -1632,7 +1790,22 @@ _FULL_FETCH_MARKER = "source-mcp-full-fetch"
 
 
 def _git_dir(path: Path) -> Path:
-    return path / ".git" if (path / ".git").is_dir() else path
+    git_dir = path / ".git"
+    if git_dir.is_dir():
+        return git_dir
+    if git_dir.is_file():
+        with suppress(OSError):
+            pointer = git_dir.read_text().strip()
+            if pointer.startswith("gitdir: "):
+                return path / pointer.removeprefix("gitdir: ")
+    return path
+
+
+def _shallow_path(path: Path) -> Path:
+    git_dir = _git_dir(path)
+    with suppress(OSError):
+        git_dir = git_dir / (git_dir / "commondir").read_text().strip()
+    return git_dir / "shallow"
 
 
 def _mark_full_fetch(path: Path) -> None:
@@ -1720,7 +1893,7 @@ def _grep_args(
     mode_flag = {"fixed": "-F", "regex": "-E", "perl": "-P"}[mode]
     # -z separates path, line number and text with NUL so paths containing ':' parse safely;
     # -I skips binary files, which otherwise print "Binary file ... matches".
-    args = ["grep", "-n", "-z", "-I", mode_flag]
+    args = ["grep", "--threads=2", "-n", "-z", "-I", mode_flag]
     if ignore_case:
         args.append("-i")
     if context:

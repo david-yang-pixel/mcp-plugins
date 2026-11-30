@@ -8,6 +8,7 @@ import time
 from contextlib import asynccontextmanager, suppress
 from typing import Any, AsyncIterator, Optional
 
+import httpx
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -20,7 +21,6 @@ from .git_ops import (
     list_repo_tags,
     read_source,
     refresh_repos,
-    rev_parse,
     search_source,
     source_diff,
     source_log,
@@ -30,11 +30,13 @@ from .git_ops import (
 )
 from .process_health import process_health_snapshot
 from .runtime import (
+    RuntimeCache,
     RuntimeRefUnavailable,
     configured_deployments,
     list_runtime_deployments,
     resolve_runtime_ref,
     select_path_deployment,
+    use_runtime_cache,
 )
 from .settings import Settings, get_settings
 
@@ -71,7 +73,7 @@ _ENVIRONMENT_DESCRIPTION = (
     "that has no logs in the default environment is retried in any environment."
 )
 _DEFAULT_REF_WARNING = (
-    "ref was not specified, so the Dify SaaS production runtime code was used. "
+    "ref was not specified, so the Dify SaaS runtime ref was selected. "
     "This is NOT the code of an Enterprise or self-hosted deployment; pass the "
     "customer's version tag or pinned commit as ref for those."
 )
@@ -80,16 +82,20 @@ _DEFAULT_REF_WARNING = (
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
-    task: Optional[asyncio.Task[None]] = None
-    if settings.background_refresh_seconds > 0:
-        task = asyncio.create_task(background_refresh_loop(settings))
-    try:
-        yield
-    finally:
-        if task is not None:
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
+    async with httpx.AsyncClient() as client:
+        cache = RuntimeCache(client)
+        _app.state.runtime_cache = cache
+        task: Optional[asyncio.Task[None]] = None
+        if settings.background_refresh_seconds > 0:
+            task = asyncio.create_task(background_refresh_loop(settings))
+        try:
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+            await cache.close()
 
 
 def create_app() -> FastAPI:
@@ -160,7 +166,8 @@ def create_app() -> FastAPI:
             result: Optional[dict[str, Any]] = None
             response: Optional[dict[str, Any]] = None
             try:
-                result = await _handle_tool_call(name=name, arguments=arguments, settings=settings)
+                with use_runtime_cache(getattr(request.app.state, "runtime_cache", None)):
+                    result = await _handle_tool_call(name=name, arguments=arguments, settings=settings)
                 response = _tool_result(request_id, result)
                 return JSONResponse(response)
             finally:
@@ -283,8 +290,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "so 'foo|bar' alternation works, and switches to Perl regex for lookaround, "
                 "\\d or inline groups; a leading (?i) is honoured. The result reports the "
                 "effective mode; 'no matches' only means no match under that mode. "
-                "Returns structured matches paginated by limit/offset with total_matches "
-                "and next_offset. Omitting ref searches Dify SaaS production runtime code; "
+                "Returns compact text paginated by limit/offset with total_matches and "
+                "next_offset. Set include_matches=true to also return structured matches. "
+                "Omitting ref searches Dify SaaS production runtime code; "
                 "a glob under a path mapped to another deployment (e.g. web/ -> dify-web) "
                 "resolves the runtime ref from that deployment."
             ),
@@ -303,6 +311,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                         "description": "fixed=literal string, regex=POSIX extended, perl=PCRE.",
                     },
                     "case_sensitive": {"type": "boolean", "default": False},
+                    "include_matches": {"type": "boolean", "default": False},
                     "context": {
                         "type": "integer",
                         "default": 0,
@@ -344,6 +353,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     **runtime_props,
                     "start_line": {"type": "integer", "minimum": 1},
                     "end_line": {"type": "integer", "minimum": 1},
+                    "max_chars": {"type": "integer", "minimum": 1, "maximum": 120000},
                 },
                 "required": ["repo", "filepath"],
             },
@@ -407,6 +417,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     **runtime_props,
                     "filepath": {"type": "string", "description": "File or directory to limit the diff."},
                     "mode": {"type": "string", "enum": list(DIFF_MODES)},
+                    "exclude_lockfiles": {"type": "boolean", "default": True},
                 },
                 "required": ["repo", "ref1", "ref2"],
             },
@@ -496,7 +507,6 @@ async def _handle_tool_call(
                     deployment=_optional_str(arguments, "deployment"),
                     environment=_optional_str(arguments, "environment"),
                     settings=settings,
-                    rev_parse_func=rev_parse,
                 )
             )
         if name == "list_runtime_deployments":
@@ -523,6 +533,7 @@ async def _handle_tool_call(
                 mode=_optional_str(arguments, "mode") or "auto",
                 case_sensitive=_optional_bool(arguments, "case_sensitive", False),
                 context=_optional_int(arguments, "context", 0),
+                include_matches=_optional_bool(arguments, "include_matches", False),
                 deployment=plan["deployment"],
                 environment=plan["environment"],
                 settings=settings,
@@ -538,6 +549,7 @@ async def _handle_tool_call(
                 filepath=filepath,
                 start_line=_optional_int_or_none(arguments, "start_line"),
                 end_line=_optional_int_or_none(arguments, "end_line"),
+                max_chars=_optional_int_or_none(arguments, "max_chars"),
                 deployment=plan["deployment"],
                 environment=plan["environment"],
                 settings=settings,
@@ -591,6 +603,7 @@ async def _handle_tool_call(
                 ref2=ref2,
                 filepath=filepath,
                 mode=_optional_str(arguments, "mode"),
+                exclude_lockfiles=_optional_bool(arguments, "exclude_lockfiles", True),
                 deployment=plan["deployment"],
                 environment=plan["environment"],
                 settings=settings,
@@ -601,9 +614,9 @@ async def _handle_tool_call(
             repo = _optional_str(arguments, "repo")
             detail = _optional_bool(arguments, "detail", False)
             if repo:
-                single = await status_for_repo(repo, settings)
+                single = await status_for_repo(repo, settings, detail=detail)
                 return _success(single if detail else _repo_status_summary(single))
-            entries = await status_for_repos(settings)
+            entries = await status_for_repos(settings, detail=detail)
             return _success(entries if detail else [_repo_status_summary(e) for e in entries])
         if name == "refresh_repos":
             return _success(
@@ -754,15 +767,15 @@ def _annotate_runtime(
 ) -> dict[str, Any]:
     warnings = list(plan["notes"])
     selection = plan.get("selection") or {}
-    signoz = [item for item in resolved_items if item.get("source") == "signoz"]
+    runtime_items = [item for item in resolved_items if item.get("source") in ("signoz", "gitops")]
     overridden = any(item.get("source") == "override" for item in resolved_items)
     if overridden and selection.get("kind") in ("explicit", "match"):
         warnings.append(
             f"SOURCE_MCP_RUNTIME_REF_OVERRIDES pins the runtime ref of {repo}; "
             "deployment selection was not used"
         )
-    if signoz:
-        used = str(signoz[0].get("deployment") or "")
+    if runtime_items:
+        used = str(runtime_items[0].get("deployment") or "")
         defaults = configured_deployments(settings, repo)
         default = defaults[0] if defaults else "the default deployment"
         kind = selection.get("kind")
@@ -795,7 +808,7 @@ def _failure(code: str, error: str) -> dict[str, Any]:
 
 
 def _tool_result(request_id: Any, payload: dict[str, Any]) -> dict[str, Any]:
-    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return {
         "jsonrpc": "2.0",
         "id": request_id,
