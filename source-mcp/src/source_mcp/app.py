@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from .git_ops import (
     DIFF_MODES,
+    MAX_REFRESH_REPOS,
     SEARCH_MODES,
     SourceError,
     background_refresh_loop,
@@ -459,7 +460,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "repos": {"type": "array", "items": {"type": "string"}},
+                    "repos": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_REFRESH_REPOS},
                     "refs": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -622,7 +623,7 @@ async def _handle_tool_call(
             return _success(
                 await refresh_repos(
                     settings,
-                    repos=_optional_str_list(arguments, "repos"),
+                    repos=_optional_str_list(arguments, "repos", max_items=MAX_REFRESH_REPOS),
                     refs=_optional_str_list(arguments, "refs"),
                     deepen=_optional_int_or_none(arguments, "deepen"),
                     unshallow=_optional_bool(arguments, "unshallow", False),
@@ -701,11 +702,17 @@ def _optional_bool(arguments: dict[str, Any], name: str, default: bool) -> bool:
     return value
 
 
-def _optional_str_list(arguments: dict[str, Any], name: str) -> Optional[list[str]]:
+def _optional_str_list(
+    arguments: dict[str, Any], name: str, *, max_items: int | None = None
+) -> Optional[list[str]]:
     value = arguments.get(name)
     if value is None:
         return None
-    if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
+    if not isinstance(value, list):
+        raise SourceError("BAD_ARGUMENT", f"{name} must be a string array")
+    if max_items is not None and len(value) > max_items:
+        raise SourceError("BAD_ARGUMENT", f"{name} accepts at most {max_items} items")
+    if not all(isinstance(item, str) and item.strip() for item in value):
         raise SourceError("BAD_ARGUMENT", f"{name} must be a string array")
     return [item.strip() for item in value]
 

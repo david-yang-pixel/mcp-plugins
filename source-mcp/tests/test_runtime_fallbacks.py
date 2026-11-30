@@ -77,6 +77,18 @@ def test_kustomize_image_tag_parses_both_list_styles():
     assert runtime._kustomize_images(runtime._load_kustomization("replicas: [invalid")) == {}
 
 
+@pytest.mark.parametrize("tag", ["1.10", "01234567", "on"])
+def test_kustomize_preserves_unquoted_image_tags(tag):
+    data = runtime._load_kustomization(
+        f"defaults: &image {{name: a/b, newTag: {tag}}}\n"
+        "images:\n- {<<: *image}\n- {name: unset, newTag: null}\n"
+        "replicas:\n- {name: a, count: 0}\n"
+    )
+
+    assert runtime._kustomize_images(data) == {"a/b": tag}
+    assert runtime._kustomize_replicas(data) == {"a": 0}
+
+
 def test_gitops_image_tag_reads_declared_production_tag(monkeypatch, tmp_path):
     _gitops_repo(tmp_path)
     settings = _settings(monkeypatch, tmp_path)

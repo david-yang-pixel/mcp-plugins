@@ -31,6 +31,7 @@ SEARCH_MODES = ("auto", "fixed", "regex", "perl")
 DIFF_MODES = ("stat", "name-status", "patch")
 _MAX_SEARCH_CONTEXT = 10
 _MAX_READ_BYTES = 120_000
+MAX_REFRESH_REPOS = 64
 _MAX_REFRESH_REFS = 20
 _MAX_CHANGED_REF_SAMPLE = 20
 _DEFAULT_SEARCH_LIMIT = 30
@@ -356,6 +357,8 @@ async def refresh_repos(
     deepen: Optional[int] = None,
     unshallow: bool = False,
 ) -> list[dict[str, Any]]:
+    if repos is not None and len(repos) > MAX_REFRESH_REPOS:
+        raise SourceError("BAD_ARGUMENT", f"repos accepts at most {MAX_REFRESH_REPOS} items")
     names = repos or settings.repo_names
     if refs:
         if len(refs) > _MAX_REFRESH_REFS:
@@ -377,7 +380,7 @@ async def refresh_repos(
     async def refresh(repo: str) -> dict[str, Any]:
         return {**await refresh_repo(repo, settings), "ok": True}
 
-    return await _run_repo_tasks(names, refresh)
+    return await _run_repo_tasks(list(dict.fromkeys(names)), refresh)
 
 
 async def status_for_repos(settings: Settings, *, detail: bool = True) -> list[dict[str, Any]]:
@@ -527,29 +530,41 @@ async def resolve_ref_candidates(
     for ref in refs:
         _reject_bad_ref(ref)
     path = await ensure_repo(repo, settings)
-    for ref in refs:
-        commit = await _local_ref(path, ref, settings)
-        if commit is not None:
-            return ref, commit, ""
-    async with _repo_lock(repo):
-        for ref in refs:
-            commit = await _local_ref(path, ref, settings)
-            if commit is not None:
-                return ref, commit, ""
-        if await _can_auto_fetch(path, repo, settings):
-            await _configure_origin_url(path, repo, settings)
-            patterns = list(dict.fromkeys(name for ref in refs for name in _remote_ref_names(ref)))
-            advertised, use_token = await _lookup_remote_refs(path, patterns, settings)
-            for ref in refs:
-                fetched = await _fetch_advertised_ref(path, ref, advertised, use_token, settings)
-                if not fetched and _FULL_COMMIT_SHA_RE.fullmatch(ref):
-                    fetched = await _fetch_commit(path, ref, settings)
-                if fetched:
-                    commit = await _local_ref(path, ref, settings)
-                    if commit is not None:
-                        return ref, commit, ""
+    local = await _first_local_candidate(path, refs, settings)
+    if local is None:
+        async with _repo_lock(repo):
+            local = await _first_local_candidate(path, refs, settings)
+            if local is None and await _can_auto_fetch(path, repo, settings):
+                await _configure_origin_url(path, repo, settings)
+                patterns = list(dict.fromkeys(name for ref in refs for name in _remote_ref_names(ref)))
+                advertised, use_token = await _lookup_remote_refs(path, patterns, settings)
+                for ref in refs:
+                    fetched = await _fetch_advertised_ref(path, ref, advertised, use_token, settings)
+                    if not fetched and _FULL_COMMIT_SHA_RE.fullmatch(ref):
+                        fetched = await _fetch_commit(path, ref, settings)
+                    if fetched:
+                        commit = await _local_ref(path, ref, settings)
+                        if commit is not None:
+                            return ref, commit, ""
+    if local is not None:
+        ref, target, commit = local
+        if (branch := _tracking_branch(target)) is not None:
+            await _refresh_branch_on_use(path, repo, branch, settings)
+            commit = await _local_ref(path, ref, settings, target=target) or commit
+        return ref, commit, ""
     message = await _ref_not_found_message(path, repo, refs[-1], "", settings)
     return None, "", message
+
+
+async def _first_local_candidate(
+    path: Path, refs: list[str], settings: Settings
+) -> tuple[str, str, str] | None:
+    for ref in refs:
+        target = await _preferred_ref(path, ref, settings)
+        commit = await _local_ref(path, ref, settings, target=target)
+        if commit is not None:
+            return ref, target, commit
+    return None
 
 
 _REF_EXPRESSION_CHARS = ("^", "~", ":", "@{", "..")
