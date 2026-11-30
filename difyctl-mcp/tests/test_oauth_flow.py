@@ -129,7 +129,7 @@ def test_untrusted_verification_page_is_not_shown(live):
     assert page.status_code == 400 and "phish.example" not in page.text
 
 
-def test_refresh_rotates_and_reuse_revokes_the_client(live):
+def test_refresh_rotates_and_reuse_revokes_the_client_after_grace(live):
     client, tokens = live.tokens()
     refresh = {"grant_type": "refresh_token", "client_id": client["client_id"], "client_secret": client["client_secret"]}
     first = live.http.post("/token", data={**refresh, "refresh_token": tokens["refresh_token"]})
@@ -141,6 +141,11 @@ def test_refresh_rotates_and_reuse_revokes_the_client(live):
     assert live.rpc(rotated["access_token"], "tools/list").status_code == 200
     reuse = live.http.post("/token", data={**refresh, "refresh_token": tokens["refresh_token"]})
     assert reuse.status_code == 400 and reuse.json()["error"] == "invalid_grant"
+    assert live.rpc(rotated["access_token"], "tools/list").status_code == 200
+    store = live.server.config.app.state.login.store
+    store._run("UPDATE refresh_tokens SET rotated_at = rotated_at - 30 WHERE rotated_at IS NOT NULL")
+    late = live.http.post("/token", data={**refresh, "refresh_token": tokens["refresh_token"]})
+    assert late.status_code == 400 and late.json()["error"] == "invalid_grant"
     assert live.rpc(rotated["access_token"], "tools/list").status_code == 401
     assert live.http.post("/token", data={**refresh, "refresh_token": rotated["refresh_token"]}).status_code == 400
 

@@ -44,14 +44,11 @@ class Run:
     notices: list[str] = field(default_factory=list)
     error: dict | None = None
 
-    def json(self):
-        text = self.stdout.strip()
-        if not text:
-            return None
+    def json(self, default=None):
         try:
-            return json.loads(text)
+            return json.loads(self.stdout)
         except ValueError:
-            return None
+            return default
 
     def events(self) -> list:
         """Parse the one-JSON-object-per-line output of --stream."""
@@ -141,11 +138,12 @@ class Runner:
                 chunk = await stream.read(65536)
                 if not chunk:
                     return b"".join(chunks)
-                if size < MAX_CAPTURE_BYTES:
-                    chunks.append(chunk[:MAX_CAPTURE_BYTES - size])
-                    size += len(chunks[-1])
-                if size >= MAX_CAPTURE_BYTES and len(chunk):
+                remaining = MAX_CAPTURE_BYTES - size
+                if len(chunk) > remaining:
                     truncated = True
+                if remaining:
+                    chunks.append(chunk[:remaining])
+                    size += len(chunks[-1])
 
         async def feed():
             if stdin is not None:
@@ -160,18 +158,25 @@ class Runner:
         readers = asyncio.gather(capture(process.stdout), capture(process.stderr), feed(), process.wait())
         timed_out = False
         try:
-            out, err, _, _ = await asyncio.wait_for(asyncio.shield(readers), timeout)
-        except asyncio.TimeoutError:
-            timed_out = True
-            # SIGINT lets difyctl abort the request and print what it has (e.g. status incomplete and run_id).
-            self._signal(process, signal.SIGINT)
             try:
-                out, err, _, _ = await asyncio.wait_for(asyncio.shield(readers), INTERRUPT_GRACE_SECONDS)
+                out, err, _, _ = await asyncio.wait_for(asyncio.shield(readers), timeout)
             except asyncio.TimeoutError:
-                self._signal(process, signal.SIGKILL)
-                out, err, _, _ = await readers
+                timed_out = True
+                # SIGINT lets difyctl abort the request and print what it has (e.g. status incomplete and run_id).
+                self._signal(process, signal.SIGINT)
+                try:
+                    out, err, _, _ = await asyncio.wait_for(asyncio.shield(readers), INTERRUPT_GRACE_SECONDS)
+                except asyncio.TimeoutError:
+                    self._signal(process, signal.SIGKILL)
+                    out, err, _, _ = await readers
         except asyncio.CancelledError:
             self._signal(process, signal.SIGKILL)
+            readers.cancel()
+            await asyncio.gather(readers, return_exceptions=True)
+            try:
+                await asyncio.wait_for(process.wait(), 1)
+            except asyncio.TimeoutError:
+                pass
             raise
         run = Run(process.returncode, redact(out.decode("utf-8", "replace")), redact(err.decode("utf-8", "replace")),
                   timed_out=timed_out, truncated=truncated, duration_ms=int((time.monotonic() - started) * 1000))

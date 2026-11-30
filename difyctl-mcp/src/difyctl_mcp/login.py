@@ -5,6 +5,7 @@ so only the browser that started it can continue.
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
 import html
 import json
@@ -217,14 +218,14 @@ class Login:
         if not self.store.update_pending(pending["id"], "new", status="starting"):
             return back
         config_dir = self.settings.sessions_dir / secrets.token_hex(16)
-        config_dir.mkdir(parents=True, mode=0o700)
+        await asyncio.to_thread(config_dir.mkdir, parents=True, mode=0o700)
         self.store.update_pending(pending["id"], config_dir=str(config_dir))
         try:
             run = await self.runner.run(["login", "--server", self.settings.dify_server, "--no-browser", "--no-wait",
                                          "--no-keyring", "--json"], config_dir=config_dir, timeout=60, pool="login")
         except RunnerBusy:
             # Too many logins starting at once: undo this attempt so the user can simply press continue again.
-            remove_tree(config_dir, self.settings.sessions_dir)
+            await asyncio.to_thread(remove_tree, config_dir, self.settings.sessions_dir)
             self.store.update_pending(pending["id"], "starting", status="new", config_dir=None)
             return page("服务繁忙", "<p>同时进行的登录过多，请稍后返回上一页重试。</p>", status=503)
         data = run.json() if run.exit_code == 0 else None
@@ -232,7 +233,7 @@ class Login:
         code = data.get("user_code") if isinstance(data, dict) else None
         if not (isinstance(uri, str) and self.trusted_uri(uri) and isinstance(code, str) and USER_CODE.fullmatch(code)):
             log.warning("device login could not start (exit %s, code %s)", run.exit_code, (run.error or {}).get("code"))
-            self.fail(pending["id"], config_dir, "无法从 Dify 获取设备验证码，请稍后重试。")
+            await self.fail(pending["id"], config_dir, "无法从 Dify 获取设备验证码，请稍后重试。")
             return back
         self.store.update_pending(pending["id"], "starting", status="waiting", user_code=code, verification_uri=uri,
                                   last_poll_at=time.time())
@@ -243,9 +244,10 @@ class Login:
         server, target = urlsplit(self.settings.dify_server), urlsplit(uri)
         return target.scheme == server.scheme and target.netloc == server.netloc and not target.username
 
-    def fail(self, pending_id: str, config_dir, message: str) -> None:
+    async def fail(self, pending_id: str, config_dir, message: str) -> None:
         self.store.update_pending(pending_id, status="failed", error=message, config_dir=None)
-        remove_tree(config_dir, self.settings.sessions_dir)
+        if config_dir is not None:
+            await asyncio.to_thread(remove_tree, config_dir, self.settings.sessions_dir)
 
     async def check(self, pending: dict) -> Response | None:
         self.busy.add(pending["id"])
@@ -265,7 +267,7 @@ class Login:
             code = (run.error or {}).get("code")
             if run.exit_code == 4 and code in ("auth_expired", "access_denied", "not_logged_in"):
                 message = "Dify 登录被拒绝。" if code == "access_denied" else "验证码已过期或登录未完成。"
-                self.fail(pending["id"], config_dir, message)
+                await self.fail(pending["id"], config_dir, message)
             # Other failures (network, 5xx) keep waiting until the pending login expires.
             return None
         finally:
@@ -282,12 +284,12 @@ class Login:
         email = str(account.get("email") or login.get("email") or "").strip().lower()
         if not isinstance(account_id, str) or not account_id or not email:
             await self.discard(config_dir)
-            self.fail(pending["id"], None, "无法确定 Dify 账户信息，请重试。")
+            await self.fail(pending["id"], None, "无法确定 Dify 账户信息，请重试。")
             return await self.show_failed(pending)
         if email not in self.settings.allowed_emails:
             log.warning("login refused for an account outside MCP_ALLOWED_EMAILS")
             await self.discard(config_dir)
-            self.fail(pending["id"], None, f"账号 {email} 不在允许列表中，已结束这次 Dify 登录。")
+            await self.fail(pending["id"], None, f"账号 {email} 不在允许列表中，已结束这次 Dify 登录。")
             return await self.show_failed(pending)
         now = int(time.time())
         sessions = await self.runner.run(["get", "account", "session", "--input", "@-", "--json"], config_dir=config_dir,
@@ -295,23 +297,20 @@ class Login:
         expires = session_expiry(sessions.json() if sessions.exit_code == 0 else None, self.hostname, now,
                                  self.settings.session_fallback_seconds)
         async with self.service.locks[account_id].write():
-            with self.adoption:
-                current = self.store.pending(pending["id"])
-                if current is None or current["status"] != "completing" or not config_dir.is_dir():
-                    # Cleanup removed this expired login meanwhile: adopt nothing, keep the previous session.
-                    valid = False
-                else:
-                    valid = True
-                    replaced = self.store.adopt_session(account_id, email, str(config_dir), expires)
-                    self.store.update_pending(pending["id"], status="approved", config_dir=None, user_code=None)
+            # Keep the account locked until the worker has finished switching directories.
+            self.service.clear_descriptors(account_id)
+            adoption = asyncio.create_task(asyncio.to_thread(self.adopt, pending["id"], config_dir, account_id, email, expires))
+            try:
+                valid, current = await asyncio.shield(adoption)
+            except asyncio.CancelledError:
+                await adoption
+                raise
             if not valid:
-                if config_dir.is_dir():
+                if await asyncio.to_thread(config_dir.is_dir):
                     await self.discard(config_dir)
                 if current is not None:
-                    self.fail(pending["id"], None, "授权请求已过期，请回到 MCP 客户端重新连接。")
+                    await self.fail(pending["id"], None, "授权请求已过期，请回到 MCP 客户端重新连接。")
                 return page("授权请求已失效", "<p>此授权请求已过期。请回到 MCP 客户端重新连接。</p>", status=404)
-            remove_tree(replaced, self.settings.sessions_dir)
-            self.service.clear_descriptors(account_id)
         if params.get("renew"):
             log.info("renewed the Dify login of account %s", account_id)
             note = ""
@@ -326,10 +325,20 @@ class Login:
                                                        iss=self.settings.issuer),
                                 status_code=303, headers={"Cache-Control": "no-store"})
 
+    def adopt(self, pending_id: str, config_dir: Path, account_id: str, email: str, expires: int) -> tuple[bool, dict | None]:
+        with self.adoption:
+            current = self.store.pending(pending_id)
+            if current is None or current["status"] != "completing" or not config_dir.is_dir():
+                return False, current
+            replaced = self.store.adopt_session(account_id, email, str(config_dir), expires)
+            self.store.update_pending(pending_id, status="approved", config_dir=None, user_code=None)
+        remove_tree(replaced, self.settings.sessions_dir)
+        return True, current
+
     async def discard(self, config_dir: Path) -> None:
         """End the Dify session on the server, then delete its local files."""
         await self.runner.run(["logout", "--json"], config_dir=config_dir, timeout=60, pool="approved")
-        remove_tree(config_dir, self.settings.sessions_dir)
+        await asyncio.to_thread(remove_tree, config_dir, self.settings.sessions_dir)
 
     async def show_failed(self, pending: dict) -> Response:
         current = self.store.pending(pending["id"]) or pending

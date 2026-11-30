@@ -53,9 +53,9 @@ MCP 客户端 → Nginx (HTTPS) → difyctl-mcp 容器 (0.0.0.0:8000, bridge) �
 | 刷新令牌 | 不超过 Dify 登录到期时间，每次刷新轮换 |
 
 - 令牌为 256 位随机数，数据库只存 SHA-256；客户端密钥同样只存哈希。
-- 刷新令牌被重复使用时撤销该客户端在该账号下的全部令牌。每个令牌家族只保留最近 5 个已轮换的刷新令牌用于检测重用，数据库不会随轮换次数无限增长。
+- 同一客户端在轮换后的 12 秒内再次提交旧刷新令牌会收到 `invalid_grant`，已签发的新令牌仍然有效。宽限期后的重用仍会撤销该客户端在该账号下的全部令牌。每个令牌家族保留最近 5 个已轮换的刷新令牌，用于检测重用。
 - Dify 登录到期（14 天，不能延长，无 refresh token）后 refresh 返回 `invalid_grant`，需要重新授权并在 Dify 再次批准。
-- 工具遇到 `auth_expired` / `not_logged_in` 时撤销该账号全部 MCP 令牌，下一次请求收到 401。
+- Dify 报告当前会话 `auth_expired` 或 `not_logged_in` 时，服务撤销该账号全部 MCP 令牌。续期后收到上一会话的错误时，新的会话和令牌继续有效。
 - 同一账号从多个客户端授权时共用最新的 Dify 登录。
 - 令牌只对本 MCP 有效：`resource` 参数必须是本服务，资源服务器校验令牌的 `resource`。
 - `/register`、`/token`、`/revoke`、`/authorize`、`/login` 按客户端 IP 限流。动态注册最多 1000 个客户端：满额时淘汰最早的从未完成授权的注册，超过 24 小时仍未使用的注册会被清理。
@@ -92,7 +92,7 @@ Dify 登录 14 天到期，不能延长，也没有 refresh token，所以无法
 | `difyctl_status` | read | 版本、账户、工作空间、登录到期时间；到期前 3 天和版本不一致时警告 |
 | `difyctl_help` | read | `help` 的地图、命名空间、搜索和单条 descriptor，并标注 `mcp_tool` |
 | `difyctl_guide` | read | 读取内置 Skill 文档及 CLI → MCP 的映射说明 |
-| `difyctl_get_file` | read | 分段读取本账号工作目录里的文件 |
+| `difyctl_get_file` | read | 分段读取本账号工作目录里的文件，也可通过 `query` 查找关键词上下文 |
 | `difyctl_refresh_catalog` | read | `refresh cache` 并清空 descriptor 缓存 |
 | `difyctl_read` | read | 执行 read 操作 |
 | `difyctl_write` | write | 执行 write 操作 |
@@ -104,7 +104,7 @@ Dify 登录 14 天到期，不能延长，也没有 refresh token，所以无法
 调用方式固定为 `DIFY_CONFIG_DIR=<该账号目录> difyctl <words> --input @- --json`：
 
 - 账号由访问令牌的 subject 确定，调用方不能指定配置目录；不经过 shell，业务参数全部用 JSON 走 stdin。
-- 操作名需匹配 `^[a-z0-9_]+([. ][a-z0-9_]+)*$`，且 `difyctl help <id> --json` 返回的 descriptor 必须带 `op`（本地命令如 `install skills`、`set config`、`login` 不能执行）。descriptor 缓存 5 分钟。
+- 操作名需匹配 `^[a-z0-9_]+([. ][a-z0-9_]+)*$`，且 `difyctl help <id> --json` 返回的 descriptor 必须带 `op`（本地命令如 `install skills`、`set config`、`login` 不能执行）。单条 descriptor 可由 `difyctl_help` 直接填充，下次执行时复用。缓存存活 1 小时，最多保留 2048 条，同一账号、同一操作的并发查找共享一次 CLI 调用。
 - 子进程环境变量只有 `PATH`、`HOME`、`DIFY_CONFIG_DIR`、`DIFY_OUTPUT=json` 和代理变量；不设置 `DIFY_TOKEN`、`DIFY_WORKSPACE_ID`。
 - 同一账号的登录切换、`use workspace`、`logout` 与普通调用用读写锁隔开；锁为写者优先，持续的调用不能阻止 logout 或重新授权。
 
@@ -114,7 +114,7 @@ Dify 登录 14 天到期，不能延长，也没有 refresh token，所以无法
 
 - 改成 read：`check.console_app.dsl`、`knowledge_fs.diff`
 - 改成 destructive：`reset.*`、`restore.console_app.version`，以及所有 `delete.`、`remove.`、`revoke.` 前缀
-- 禁止：`delete.account.current_session`（用 `difyctl_logout`）、任何 `include_secret` 非 false 的输入
+- `delete.account.current_session` 用 `difyctl_logout` 处理。部署默认关闭 `include_secret`，导出的 DSL 不包含明文密钥。
 - 不开放：`install skills`、`set/unset config`、`delete cache`、`--insecure` 及任何额外命令行参数
 
 ### 文件
@@ -122,10 +122,11 @@ Dify 登录 14 天到期，不能延长，也没有 refresh token，所以无法
 `run.console_app.*`、`test.console_app.*`、`test.node.*`、`submit.run.form`、`upload.console_app.file` 等操作中 `bind=file` 的字段会被 difyctl 当作本地路径读取并上传。
 
 - 先用 `difyctl_put_file` 上传，再在文件字段里写返回的相对路径。
-- 写入前检查存储配额：每个账户工作目录默认最多 256 MiB、1000 个文件，所有账户合计默认 2 GiB（`DIFYCTL_MAX_ACCOUNT_STORAGE_MB`、`DIFYCTL_MAX_TOTAL_STORAGE_MB`）。超限立即拒绝；大结果超限时只返回预览，不落盘。目录同样计入配额（每个按 1 个文件、4 KiB 计），上传路径最多 8 层。
+- 写入前检查存储配额：每个账户工作目录默认最多 256 MiB、1000 个文件，所有账户合计默认 2 GiB（`DIFYCTL_MAX_ACCOUNT_STORAGE_MB`、`DIFYCTL_MAX_TOTAL_STORAGE_MB`）。需要空间时先按最近读取时间淘汰本账号自动保存的 `outputs/` 结果。配额仍不足时，上传或下载返回错误，大结果只返回预览。失败或超时的下载会删除残缺文件。目录同样计入配额（每个按 1 个文件、4 KiB 计），上传路径最多 8 层。
 - 每个文件字段的值（路径、文件夹、列表、名称 → 路径映射）都用 realpath 校验必须位于本账号工作目录内；文件夹内不能有符号链接。子进程 cwd 为工作目录。
 - difyctl 还会把对象、列表、JSON 字段中以 `@` 开头的字符串当文件读取（`@-` 为 stdin），这类值一律拒绝。
-- MCP 请求体上限 36 MiB（25 MB 文件的 base64），Nginx 只对 `/mcp` 放宽到 40 MB。超过 1 MiB 的 `/mcp` 请求在读取请求体前占用并发名额：全局 4 个、单账户 2 个，超出立即返回 503。
+- MCP 请求体上限 36 MiB（25 MB 文件的 base64），Nginx 只对 `/mcp` 放宽到 40 MB。超过 1 MiB 的 `/mcp` 请求占用上传名额，全局 4 个、单账户 2 个。声明了长度的请求在读取前检查，分块请求在实际读取超过 1 MiB 时检查。名额用完时返回 503。
+- `difyctl_get_file` 的 `query` 在文本中区分大小写地查找从 `offset` 开始的首次匹配，返回按 `length` 限制的上下文和字节位置 `match_offset`。查无匹配时 `match_offset` 为 `null`。
 
 ### 结果
 
@@ -133,8 +134,10 @@ Dify 登录 14 天到期，不能延长，也没有 refresh token，所以无法
 
 - 需要关注：`status` 为 `suspended`/`incomplete`/`pending`/`failed`，`valid=false`，`ready=false`，`leaked_dependencies` 非空。
 - 退出码 4 + `auth_expired`/`not_logged_in`：撤销 MCP 令牌并提示重新授权；4 + `access_denied`：只报告权限问题。
-- 退出码 6：提示调用 `difyctl_refresh_catalog`；退出码 7：返回 `retry_after_seconds=60`。write 和 destructive 一律不自动重试。
-- 结果超过 `DIFYCTL_MAX_OUTPUT_CHARS` 时存入工作目录 `outputs/`，返回前 2000 字符预览和路径。
+- 退出码 6 会清空该账号的 descriptor 缓存并提示调用 `difyctl_refresh_catalog`。退出码 7 返回 `retry_after_seconds=60`。write 和 destructive 一律不自动重试。
+- CLI 只输出文本时，失败结果附上脱敏的 `cli_error` 摘要和输出片段，成功结果附上脱敏的 `raw_output` 预览。
+- 结果超过 `DIFYCTL_MAX_OUTPUT_CHARS` 时存入 `outputs/`，并返回路径和预览。可通过 `max_output_chars` 在单次调用中降低内联上限。
+- SSE 默认合并同一来源的连续 `text_chunk` / `message` 片段，并保留生命周期、节点和错误事件。需要原始事件序列时传 `raw_events=true`。
 - 超时（默认 90 秒，最长 600 秒）先发 SIGINT，5 秒后 SIGKILL（整个进程组）。流式运行被中断时返回 `status: incomplete` 和 `run_id`，之后用 `describe.run` 查询。`stop.run` 需要的 `task_id` 只在流式事件里，用 `stream=true`、`only=["workflow_started"]` 获取。
 - 审计日志写 stdout：时间、账号、客户端、工具、操作、`app_id`、退出码、耗时，不记录 input。
 
@@ -157,7 +160,8 @@ Dify 登录 14 天到期，不能延长，也没有 refresh token，所以无法
 | `DIFYCTL_MAX_EFFECT` | runtime.json | 默认 `destructive`；更低时不注册更高等级的工具，也不授予对应 scope |
 | `DIFYCTL_TIMEOUT_SECONDS`、`DIFYCTL_MAX_TIMEOUT_SECONDS` | runtime.json | 默认 90、600 |
 | `DIFYCTL_MAX_OUTPUT_CHARS` | runtime.json | 默认 100000 |
-| `DIFYCTL_MAX_CONCURRENT`、`DIFYCTL_MAX_ACCOUNT_CONCURRENT` | 可选环境变量 | 全局和单账户同时运行的 difyctl 进程上限，默认 16、4；超限立即返回 `busy` 和 `retry_after_seconds`，不排队 |
+| `DIFYCTL_ALLOW_INCLUDE_SECRET` | runtime.json | 默认 `false`，禁止通过 `include_secret` 导出明文密钥 |
+| `DIFYCTL_MAX_CONCURRENT`、`DIFYCTL_MAX_ACCOUNT_CONCURRENT` | 环境变量 | 全局和单账户进程上限默认 16、4，部署将单账户上限设为 12。超限返回 `busy` 和 `retry_after_seconds` |
 
 升级 difyctl：修改 Dockerfile 的 `DIFY_VERSION` 和 `DIFYCTL_SHA256`（取自新 release 的 checksums 文件），重新构建；数据卷保留登录信息。升级后要回归登录流程（依赖 `login --no-wait` 和 `--resume`）。
 

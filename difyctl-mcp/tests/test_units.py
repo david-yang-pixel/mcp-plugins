@@ -115,13 +115,13 @@ def test_runner_environment_is_allow_listed(tmp_path):
 
 
 def test_runner_kills_after_interrupt_grace(tmp_path, monkeypatch):
+    import sys
+
     import difyctl_mcp.runner as runner_module
     monkeypatch.setattr(runner_module, "INTERRUPT_GRACE_SECONDS", 0.5)
-    script = tmp_path / "stubborn.sh"
-    script.write_text("#!/bin/sh\ntrap '' INT\nsleep 30\n")
-    script.chmod(0o755)
+    command = ["-c", "import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(30)"]
     started = time.monotonic()
-    run = asyncio.run(Runner(str(script), tmp_path).run([], config_dir=tmp_path, timeout=0.5))
+    run = asyncio.run(Runner(sys.executable, tmp_path).run(command, config_dir=tmp_path, timeout=0.5))
     assert run.timed_out and run.exit_code == -9 and time.monotonic() - started < 10
 
 

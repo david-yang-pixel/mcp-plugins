@@ -24,6 +24,7 @@ from .store import Store, digest
 log = logging.getLogger("difyctl_mcp.oauth")
 PROBE_CLIENT = "deploy-probe"
 SERVICE_CLIENT = "service-token"
+REFRESH_REUSE_GRACE_SECONDS = 12
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
 # The /authorize wrapper hands the pending-login cookie to the response through this holder.
 authorize_cookie: contextvars.ContextVar[dict | None] = contextvars.ContextVar("authorize_cookie", default=None)
@@ -174,14 +175,19 @@ class Provider:
         return self._issue(client.client_id, authorization_code.subject, authorization_code.scopes,
                            authorization_code.resource or self.settings.resource, session_end)
 
+    def _revoke_on_refresh_reuse(self, row) -> None:
+        # Two requests may carry the same token, but only the first exchange can issue new tokens.
+        if row.rotated_at is not None and time.time() < row.rotated_at + REFRESH_REUSE_GRACE_SECONDS:
+            return
+        log.warning("refresh token reuse detected; revoking client tokens")
+        self.store.revoke_account(row.account_id, row.client_id)
+
     async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
         row = self.store.refresh_token(refresh_token)
         if row is None or row.client_id != client.client_id:
             return None
         if row.revoked_at is not None:
-            # A retired refresh token came back: assume theft and revoke everything this client holds.
-            log.warning("refresh token reuse detected; revoking client tokens")
-            self.store.revoke_account(row.account_id, row.client_id)
+            self._revoke_on_refresh_reuse(row)
             return None
         return RefreshToken(token=refresh_token, client_id=row.client_id, scopes=row.scopes, expires_at=row.expires_at,
                             resource=row.resource, subject=row.account_id)
@@ -190,7 +196,9 @@ class Provider:
                                      scopes: list[str]) -> OAuthToken:
         family = self.store.rotate_refresh(refresh_token.token)
         if family is None:
-            self.store.revoke_account(refresh_token.subject, client.client_id)
+            row = self.store.refresh_token(refresh_token.token)
+            if row is not None and row.client_id == client.client_id and row.revoked_at is not None:
+                self._revoke_on_refresh_reuse(row)
             raise TokenError("invalid_grant", "Refresh token was already used")
         session_end = self._session(refresh_token.subject)
         return self._issue(client.client_id, refresh_token.subject, scopes, refresh_token.resource or self.settings.resource,

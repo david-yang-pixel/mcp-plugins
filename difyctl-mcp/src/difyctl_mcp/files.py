@@ -8,6 +8,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -31,6 +32,8 @@ class Quota:
 
 DIRECTORY_COST = 4096
 MAX_PATH_DEPTH = 8
+QUERY_CHUNK_BYTES = 64 * 1024
+OUTPUT_NAME = re.compile(r"\d{8}T\d{6}Z-[a-z0-9_.-]{1,80}-[0-9a-f]{8}\.json")
 
 
 def usage(folder: Path) -> tuple[int, int]:
@@ -58,34 +61,67 @@ def missing_directories(root: Path, path: Path) -> int:
     return count
 
 
-def check_quota(quota: Quota | None, root: Path, adding: int, replacing: int | None = None, new_dirs: int = 0) -> None:
-    """Refuse a write that would exceed the account or server storage limit.
-
-    replacing: size of an overwritten file; new_dirs: directories the write creates, charged like usage() does.
-    """
+def check_quota(quota: Quota | None, root: Path, adding: int, replacing: int | None = None, new_dirs: int = 0,
+                *, destination: Path | None = None) -> None:
+    """Admit a write under STORAGE_LOCK, reclaiming this account's cached results when needed."""
     if quota is None:
         return
     used, files = usage(root)
-    freed = replacing or 0
-    adding += new_dirs * DIRECTORY_COST
+    delta = adding + new_dirs * DIRECTORY_COST - (replacing or 0)
     entries = new_dirs + (0 if replacing is not None else 1)
-    if used - freed + adding > quota.account_bytes or files + entries > quota.account_files:
+    account_over = used + delta - quota.account_bytes
+    files_over = files + entries - quota.account_files
+    total_over = usage(quota.users_dir)[0] + delta - quota.total_bytes
+    if max(account_over, files_over, total_over) <= 0:
+        return
+
+    candidates = []
+    folder = root / "outputs"
+    if folder.is_dir() and not folder.is_symlink():
+        for path in folder.iterdir():
+            if path == destination or not OUTPUT_NAME.fullmatch(path.name):
+                continue
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                candidates.append((info.st_atime_ns, path, info.st_size))
+
+    needed = max(account_over, total_over)
+    evict = []
+    freed = 0
+    for _, path, size in sorted(candidates):
+        evict.append(path)
+        freed += size
+        if freed >= needed and len(evict) >= files_over:
+            for old in evict:
+                old.unlink(missing_ok=True)
+            return
+    if account_over > freed or files_over > len(evict):
         raise PolicyError("quota_exceeded", f"This account's work directory is limited to {quota.account_bytes // (1024 * 1024)} MiB "
                           f"and {quota.account_files} files; files expire after 24 hours.")
-    if usage(quota.users_dir)[0] - freed + adding > quota.total_bytes:
-        raise PolicyError("quota_exceeded", "The server's work storage is full; try again later.")
+    raise PolicyError("quota_exceeded", "The server's work storage is full; try again later.")
+
+
+def prepare_download(quota: Quota, root: Path, path: Path) -> None:
+    with STORAGE_LOCK:
+        check_quota(quota, root, 0, new_dirs=missing_directories(root, path))
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
 
 def remove_if_over_quota(quota: Quota | None, root: Path, path: Path) -> bool:
-    """After a write whose size was unknown in advance (a download): delete it if limits are now exceeded."""
-    if quota is None or not path.is_file() or path.is_symlink():
-        return False
+    """After a write whose size was unknown in advance: reclaim cached results or delete the download."""
     with STORAGE_LOCK:
-        used, files = usage(root)
-        if used <= quota.account_bytes and files <= quota.account_files and usage(quota.users_dir)[0] <= quota.total_bytes:
+        if quota is None or path.is_symlink() or not path.is_file():
             return False
-        path.unlink()
-        return True
+        try:
+            # The download is already included in usage().
+            check_quota(quota, root, 0, replacing=0)
+        except PolicyError:
+            path.unlink(missing_ok=True)
+            return True
+    return False
 
 
 SEGMENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
@@ -152,7 +188,7 @@ def put_file(root: Path, value: str, content: str, encoding: str, overwrite: boo
         if path.exists() and not path.is_file():
             raise PolicyError("invalid_file_path", "A directory already uses that path.")
         check_quota(quota, root, len(data), path.stat().st_size if path.is_file() else None,
-                    missing_directories(root, path))
+                    missing_directories(root, path), destination=path)
         _publish(path, data, overwrite)
     relative = str(path.relative_to(root))
     return {"path": relative, "absolute_path": str(path), "size": len(data),
@@ -180,15 +216,52 @@ def _publish(path: Path, data: bytes, overwrite: bool) -> None:
             os.unlink(temporary)
 
 
-def get_file(root: Path, value: str, offset: int, length: int, encoding: str) -> dict:
-    path = resolve(root, value, must_exist=True)
-    size = path.stat().st_size
+def _find_offset(source, needle: bytes) -> int | None:
+    overlap = b""
+    position = source.tell()
+    while chunk := source.read(QUERY_CHUNK_BYTES):
+        window = overlap + chunk
+        index = window.find(needle)
+        if index != -1:
+            return position - len(overlap) + index
+        overlap = window[-(len(needle) - 1):] if len(needle) > 1 else b""
+        position += len(chunk)
+    return None
+
+
+def get_file(root: Path, value: str, offset: int, length: int, encoding: str, query: str | None = None) -> dict:
     if offset < 0 or length <= 0:
         raise PolicyError("invalid_range", "offset must be >= 0 and length > 0.")
     if encoding not in ("text", "base64"):
         raise PolicyError("invalid_content", "encoding must be text or base64.")
-    with open(path, "rb") as source:
+    if query is not None and (encoding != "text" or not 1 <= len(query) <= 256):
+        raise PolicyError("invalid_input", "query must be 1-256 characters and requires text encoding.")
+    with STORAGE_LOCK:
+        path = resolve(root, value, must_exist=True)
+        try:
+            source = path.open("rb")
+        except FileNotFoundError:
+            raise PolicyError("file_not_found", "No such file in this account's work directory.") from None
+    with source:
+        info = os.fstat(source.fileno())
+        size = info.st_size
+        if path.parent == root / "outputs" and OUTPUT_NAME.fullmatch(path.name):
+            os.utime(source.fileno(), ns=(time.time_ns(), info.st_mtime_ns))
         source.seek(offset)
+        match = None
+        if query is not None:
+            needle = query.encode()
+            match = _find_offset(source, needle)
+            if match is None:
+                offset = size
+            else:
+                before = min(length // 2, max(0, length - len(needle)))
+                offset = max(offset, match - before)
+                # Move the left edge forward if it lands inside a UTF-8 character.
+                source.seek(offset)
+                while offset < match and b"\x80" <= source.read(1) < b"\xc0":
+                    offset += 1
+            source.seek(offset)
         data = source.read(length)
         if encoding == "text" and offset + len(data) < size:
             # Never split a UTF-8 character: stop before an incomplete trailing sequence.
@@ -203,22 +276,21 @@ def get_file(root: Path, value: str, offset: int, length: int, encoding: str) ->
             data = data[:len(data) - pending]
     content = base64.b64encode(data).decode() if encoding == "base64" else redact(data.decode("utf-8", "replace"))
     end = offset + len(data)
-    return {"path": str(path.relative_to(root)), "size": size, "offset": offset, "length": len(data),
-            "next_offset": end if end < size else None, "eof": end >= size, "encoding": encoding, "content": content}
+    result = {"path": str(path.relative_to(root)), "size": size, "offset": offset, "length": len(data),
+              "next_offset": end if end < size else None, "eof": end >= size, "encoding": encoding, "content": content}
+    if query is not None:
+        result["match_offset"] = match
+    return result
 
 
 def save_output(root: Path, operation: str, text: str, quota: Quota | None = None) -> str:
-    folder = root / "outputs"
-    folder.mkdir(exist_ok=True, mode=0o700)
     name = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + re.sub(r"[^a-z0-9_.-]", "_", operation)[:80] + \
         "-" + os.urandom(4).hex() + ".json"
-    path = folder / name
+    path = root / "outputs" / name
     data = text.encode("utf-8")
     with STORAGE_LOCK:
-        check_quota(quota, root, len(data))
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as output:
-            output.write(data)
+        check_quota(quota, root, len(data), new_dirs=missing_directories(root, path))
+        _publish(path, data, overwrite=False)
     return str(path.relative_to(root))
 
 

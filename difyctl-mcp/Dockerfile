@@ -28,6 +28,6 @@ RUN pip install --no-cache-dir --no-deps . \
 USER 10001:10001
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     DIFYCTL_MCP_HOST=0.0.0.0 DIFYCTL_MCP_PORT=8000 DIFYCTL_MCP_DATA_DIR=/var/lib/mcp/difyctl \
-    DIFYCTL_BIN=/usr/local/bin/difyctl DIFYCTL_SKILLS_DIR=/opt/difyctl/skills DIFY_VERSION=${DIFY_VERSION}
+    DIFYCTL_BIN=/usr/local/bin/difyctl DIFYCTL_SKILLS_DIR=/opt/difyctl/skills
 EXPOSE 8000
 CMD ["difyctl-mcp"]

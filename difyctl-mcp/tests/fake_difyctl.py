@@ -174,6 +174,8 @@ def main():
     if "--stream" in args:
         only = [args[i + 1] for i, a in enumerate(args) if a == "--only"]
         events = [{"event": "workflow_started", "task_id": "task-1", "workflow_run_id": "run-1"},
+                  {"event": "text_chunk", "workflow_run_id": "run-1", "data": {"text": "hello "}},
+                  {"event": "text_chunk", "workflow_run_id": "run-1", "data": {"text": "world"}},
                   {"event": "workflow_finished", "workflow_run_id": "run-1", "data": {"status": "succeeded"}}]
         for event in events:
             if not only or event["event"] in only:
