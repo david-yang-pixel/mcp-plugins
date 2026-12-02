@@ -31,3 +31,13 @@ Dockerfile 使用本目录完整源码和容器实际依赖版本，不依赖服
 - 原功能说明见 [baseline/README.original.md](baseline/README.original.md)。
 
 项目声明补齐线上代码实际导入的 `httpx` 运行依赖；版本保持与容器一致。
+
+## 工单页预热（prewarm）
+
+`zendesk-saas-agent` 调查工单期间可调用 `POST /prepare`（Bearer 鉴权，body `{"ticket_id": 123}`）让 Relay 在共享的持久化浏览器上下文中预先打开该工单页，并完成原生消息渠道和 composer 切换。随后的 `POST /send` 若发现同一工单的预热页仍有效（未关闭、未过期、URL 仍是该工单、未跳转登录、composer 可见），直接复用而不再 `page.goto`；否则或复用页在填写前阶段（`channel`/`composer`/`fill`/`freshness`/`send_button`）失败时，丢弃预热页并回退到原有的全新导航流程。
+
+- 预热严格只读：只导航、处理登录恢复、切换渠道与 composer 模式，不填写文本、不点击发送、不修改工单。
+- `/send` 优先：预热只在获取上下文和新建标签页时短暂持有浏览器锁，慢速导航不持锁；同一工单的 `/send` 会在有限时间内接管进行中的预热，超时则取消它并走全新导航。
+- 预热池按 `ticket_id` 管理，超出 `ZENDESK_PREWARM_MAX_TABS`（默认 3，1–10）时关闭最久未用的标签页；超过 `ZENDESK_PREWARM_TTL_SECONDS`（默认 180 秒）未使用的标签页由后台清理任务和后续请求关闭。单次预热最长 `ZENDESK_PREWARM_TIMEOUT_SECONDS`（默认 60 秒）。
+- 为减少 Agent Workspace 中 Relay 账号“正在查看”的残留，`/send` 成功后会关闭该工单的标签页；人工接手或任务中止时调用 `DELETE /prepare/{ticket_id}` 立即释放（幂等，返回 `released`）。上下文始终保留一个 `about:blank` 锚点页，关闭工单页不会结束持久化上下文。
+- 设置 `ZENDESK_PREWARM_ENABLED=false` 时 `/prepare` 返回 `status="disabled"` 且不打开任何标签页。

@@ -84,6 +84,12 @@ class Settings(BaseSettings):
         ge=30,
         le=7_200,
     )
+    # Ticket-page prewarming: zendesk-saas-agent may ask the relay to open a
+    # ticket tab while it investigates so /send can reuse the hydrated page.
+    zendesk_prewarm_enabled: bool = True
+    zendesk_prewarm_max_tabs: int = Field(default=3, ge=1, le=10)
+    zendesk_prewarm_ttl_seconds: int = Field(default=180, ge=15, le=1_800)
+    zendesk_prewarm_timeout_seconds: int = Field(default=60, ge=10, le=300)
 
     @field_validator("zendesk_subdomain")
     @classmethod

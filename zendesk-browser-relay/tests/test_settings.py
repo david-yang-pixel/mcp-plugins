@@ -133,3 +133,25 @@ def test_whitespace_authorization_secret_is_rejected(tmp_path):
         assert "blank" in str(exc)
     else:
         raise AssertionError("blank authorization secret was accepted")
+
+
+def test_prewarm_settings_have_safe_defaults_and_bounds():
+    import pytest
+    from pydantic import ValidationError
+
+    from zendesk_browser_relay.settings import Settings
+
+    settings = Settings(relay_api_key="x" * 32)
+
+    assert settings.zendesk_prewarm_enabled is True
+    assert settings.zendesk_prewarm_max_tabs == 3
+    assert settings.zendesk_prewarm_ttl_seconds == 180
+    assert settings.zendesk_prewarm_timeout_seconds == 60
+    for field, value in (
+        ("zendesk_prewarm_max_tabs", 0),
+        ("zendesk_prewarm_max_tabs", 11),
+        ("zendesk_prewarm_ttl_seconds", 5),
+        ("zendesk_prewarm_ttl_seconds", 100_000),
+    ):
+        with pytest.raises(ValidationError):
+            Settings(relay_api_key="x" * 32, **{field: value})

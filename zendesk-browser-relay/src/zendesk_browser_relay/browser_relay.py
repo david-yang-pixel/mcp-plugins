@@ -6,10 +6,12 @@ import json
 import logging
 import re
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from playwright.async_api import Error as PlaywrightError
@@ -18,7 +20,7 @@ from playwright.async_api import Page, async_playwright
 from .coordination import TicketRunCoordinator
 from .feishu_notifications import FeishuStatusNotifier
 from .login_automation import generate_totp_code
-from .schemas import SendRequest, SendResponse, SessionResponse
+from .schemas import PrepareResponse, SendRequest, SendResponse, SessionResponse
 from .settings import Settings
 
 logger = logging.getLogger("uvicorn.error")
@@ -126,9 +128,32 @@ class BrowserResult:
     error: Optional[str] = None
 
 
+@dataclass(eq=False)
+class _PreparedTab:
+    """One prewarmed ticket tab inside the shared persistent context.
+
+    ``task`` is the in-flight prepare; ``ready`` flips to True once the page
+    shows the native messaging composer.  A ``/send`` checks a ready tab out of
+    the pool before using it, so the janitor, eviction and release paths never
+    touch a page that a send currently owns.
+    """
+
+    ticket_id: int
+    created_at: float
+    touched_at: float
+    page: Any | None = None
+    context: Any | None = None
+    task: Optional["asyncio.Task[PrepareResponse]"] = None
+    ready: bool = False
+
+
 class ZendeskBrowserRelay:
     _RECYCLE_AFTER_USES = 200
     _RECYCLE_AFTER_SECONDS = 6 * 60 * 60
+    # A /send that arrives while the same ticket is still being prepared waits
+    # this long to adopt the in-flight prepare before superseding it.
+    _PREPARE_ADOPT_TIMEOUT_SECONDS = 20.0
+    _PREPARED_COMPOSER_PROBE_TIMEOUT_MS = 1_500
     _RETRYABLE_SEND_FAILURE_STAGES = frozenset(
         (
             "channel",
@@ -161,6 +186,12 @@ class ZendeskBrowserRelay:
         self._auto_login_failures = 0
         self._next_auto_login_at = 0.0
         self._login_recovery_active = False
+        # Prewarmed ticket tabs keyed by ticket_id in LRU order (oldest first).
+        self._prepared: OrderedDict[int, _PreparedTab] = OrderedDict()
+        # Keeps the persistent context alive when every ticket tab is closed.
+        self._anchor_page: Any | None = None
+        # Sends waiting for the browser lock; prepares yield to them.
+        self._sends_waiting = 0
 
     async def check_session(self) -> SessionResponse:
         async with self._get_lock():
@@ -294,11 +325,25 @@ class ZendeskBrowserRelay:
         self._next_auto_login_at = 0.0
 
     async def send_message(self, request: SendRequest) -> SendResponse:
-        async with self._get_lock():
-            started = time.perf_counter()
+        started = time.perf_counter()
+        # Never wait behind another ticket's prepare. A same-ticket prepare is
+        # adopted (bounded) or superseded before taking the browser lock so a
+        # prepare that needs the lock for login recovery cannot deadlock us.
+        await self._settle_inflight_prepare(request.ticket_id)
+        lock = self._get_lock()
+        self._sends_waiting += 1
+        try:
+            await lock.acquire()
+        finally:
+            self._sends_waiting -= 1
+        info: dict[str, Any] = {
+            "reused_prepared_page": False,
+            "prepared_fallback": None,
+        }
+        try:
             try:
                 result, first_result, retried = await asyncio.wait_for(
-                    self._send_message_with_optional_retry(request),
+                    self._send_message_with_optional_retry(request, info),
                     timeout=self._settings.zendesk_browser_operation_timeout_seconds,
                 )
             except TimeoutError:
@@ -314,7 +359,7 @@ class ZendeskBrowserRelay:
             logger.info(
                 "browser_relay_send_timing ticket_id=%s status=%s total_ms=%s "
                 "reused_context=%s context_uses=%s retried=%s first_status=%s "
-                "first_error=%s",
+                "first_error=%s reused_prepared_page=%s prepared_fallback=%s",
                 request.ticket_id,
                 result.status,
                 total_ms,
@@ -323,7 +368,15 @@ class ZendeskBrowserRelay:
                 retried,
                 first_result.status if retried else None,
                 first_result.error if retried else None,
+                info["reused_prepared_page"],
+                info["prepared_fallback"],
             )
+        finally:
+            lock.release()
+        if result.ok:
+            # Do not leave the ticket open (and the relay account "viewing")
+            # after replying, even if a prepare raced in during the send.
+            await self.release_prepared(request.ticket_id)
         await self._notify_send_status(request, result)
         return SendResponse(
             ok=result.ok,
@@ -336,7 +389,13 @@ class ZendeskBrowserRelay:
     async def _send_message_with_optional_retry(
         self,
         request: SendRequest,
+        info: Optional[dict[str, Any]] = None,
     ) -> tuple[BrowserResult, BrowserResult, bool]:
+        if info is None:
+            info = {}
+        prepared_result = await self._send_with_prepared_page(request, info)
+        if prepared_result is not None:
+            return prepared_result, prepared_result, False
         result = await self._send_message_once(request)
         first_result = result
         retried = False
@@ -458,8 +517,7 @@ class ZendeskBrowserRelay:
         )
         self._context.set_default_timeout(self._settings.zendesk_navigation_timeout_ms)
         await self._install_resource_blocking(self._context)
-        for existing in list(self._context.pages):
-            await self._close_page(existing)
+        await self._adopt_anchor_page(self._context)
         self._context_started_at = time.monotonic()
         self._context_uses = 0
         logger.info(
@@ -467,6 +525,40 @@ class ZendeskBrowserRelay:
             round((time.perf_counter() - started) * 1000, 1),
             self._settings.zendesk_headless,
         )
+
+    async def _adopt_anchor_page(self, context) -> None:
+        """Keep exactly one blank page so closing ticket tabs never ends the
+        persistent context (Chromium may exit when its last page closes)."""
+        existing = list(getattr(context, "pages", []) or [])
+        anchor = existing[0] if existing else None
+        for extra in existing[1:]:
+            await self._close_page(extra)
+        if anchor is None:
+            anchor = await context.new_page()
+        self._anchor_page = anchor
+        try:
+            if getattr(anchor, "url", "about:blank") != "about:blank":
+                await anchor.goto("about:blank")
+        except PlaywrightError:
+            pass
+
+    async def _ensure_anchor_page(self) -> None:
+        context = self._context
+        if context is None:
+            return
+        anchor = self._anchor_page
+        if anchor is not None and not self._page_is_closed(anchor):
+            return
+        try:
+            page = await context.new_page()
+        except Exception as exc:  # noqa: BLE001 - anchor is best effort.
+            logger.warning(
+                "browser_relay_anchor_page_failed error_type=%s",
+                type(exc).__name__,
+            )
+            return
+        if self._context is context:
+            self._anchor_page = page
 
     async def _install_resource_blocking(self, context) -> None:
         async def handler(route, request):
@@ -557,8 +649,10 @@ class ZendeskBrowserRelay:
         self._context = None
         self._context_started_at = 0.0
         self._context_uses = 0
+        self._anchor_page = None
         timeout = self._settings.zendesk_context_close_timeout_seconds
         try:
+            await self._drop_prepared_tabs(reason=reason)
             if context is not None:
                 logger.info("browser_relay_context_close reason=%s", reason)
                 try:
@@ -583,6 +677,454 @@ class ZendeskBrowserRelay:
     async def close(self) -> None:
         async with self._get_lock():
             await self._close_context(reason="shutdown", stop_playwright=True)
+
+    # ------------------------------------------------------------------
+    # Ticket-page prewarm pool
+    # ------------------------------------------------------------------
+
+    def prepared_ticket_ids(self) -> list[int]:
+        """Ticket IDs with a ready or in-flight prepared tab (LRU order)."""
+        return list(self._prepared)
+
+    def _ticket_url(self, ticket_id: int) -> str:
+        return f"{self._settings.zendesk_base_url}/agent/tickets/{ticket_id}"
+
+    def _ticket_url_matches(self, url: Optional[str], ticket_id: int) -> bool:
+        parsed = urlparse(url or "")
+        expected_host = urlparse(self._settings.zendesk_base_url).netloc.lower()
+        if parsed.scheme != "https" or parsed.netloc.lower() != expected_host:
+            return False
+        path = parsed.path.rstrip("/")
+        expected = f"/agent/tickets/{ticket_id}"
+        return path == expected or path.startswith(expected + "/")
+
+    def _prepare_response(
+        self,
+        ticket_id: int,
+        status: str,
+        *,
+        ok: bool,
+        reused_page: bool = False,
+        current_url: Optional[str] = None,
+        error: Optional[str] = None,
+        timings: Optional[dict[str, float]] = None,
+    ) -> PrepareResponse:
+        return PrepareResponse(
+            ok=ok,
+            ticket_id=ticket_id,
+            status=status,
+            reused_page=reused_page,
+            current_url=current_url,
+            error=error,
+            timings=timings,
+        )
+
+    async def prepare_ticket(self, ticket_id: int) -> PrepareResponse:
+        """Open (read-only) and hydrate a ticket tab so a later /send can reuse it."""
+        if not self._settings.zendesk_prewarm_enabled:
+            return self._prepare_response(ticket_id, "disabled", ok=True)
+        await self.expire_prepared_tabs()
+
+        for _ in range(3):
+            existing = self._prepared.get(ticket_id)
+            if existing is None:
+                break
+            if existing.task is not None and not existing.task.done():
+                result = await self._await_prepare_task(existing)
+                if result.ok:
+                    return result.model_copy(
+                        update={"status": "already_prepared", "reused_page": True}
+                    )
+                return result
+            if existing.ready:
+                reason = await self._prepared_tab_unusable_reason(existing)
+                if reason is None and self._prepared.get(ticket_id) is existing:
+                    existing.touched_at = time.monotonic()
+                    self._prepared.move_to_end(ticket_id)
+                    return self._prepare_response(
+                        ticket_id,
+                        "already_prepared",
+                        ok=True,
+                        reused_page=True,
+                        current_url=existing.page.url,
+                    )
+            if self._prepared.get(ticket_id) is existing:
+                self._prepared.pop(ticket_id)
+                await self._discard_prepared_tab(existing, reason="stale")
+        else:
+            return self._prepare_response(
+                ticket_id, "busy", ok=False, error="prepare_contended"
+            )
+
+        # Capacity is checked and the new slot registered without awaiting in
+        # between, so concurrent prepares cannot overfill the pool.
+        max_tabs = self._settings.zendesk_prewarm_max_tabs
+        overflow = len(self._prepared) - max_tabs + 1
+        ready_entries = [entry for entry in self._prepared.values() if entry.ready]
+        if overflow > len(ready_entries):
+            # Every slot holds an in-flight prepare; never cancel another
+            # ticket's prepare just to start this one.
+            return self._prepare_response(
+                ticket_id, "busy", ok=False, error="prewarm_pool_full"
+            )
+        victims = ready_entries[: max(0, overflow)]
+        for victim in victims:
+            self._prepared.pop(victim.ticket_id, None)
+        now = time.monotonic()
+        entry = _PreparedTab(ticket_id=ticket_id, created_at=now, touched_at=now)
+        self._prepared[ticket_id] = entry
+        entry.task = asyncio.create_task(
+            self._run_prepare(entry),
+            name=f"zendesk-prepare-{ticket_id}",
+        )
+        for victim in victims:
+            await self._discard_prepared_tab(victim, reason="evicted")
+        return await self._await_prepare_task(entry)
+
+    async def _await_prepare_task(self, entry: _PreparedTab) -> PrepareResponse:
+        task = entry.task
+        assert task is not None
+        # asyncio.wait never cancels the task, so a disconnected caller leaves
+        # the prepare running for the follow-up /send.
+        await asyncio.wait({task})
+        if task.cancelled():
+            return self._prepare_response(
+                entry.ticket_id, "prepare_failed", ok=False, error="prepare_cancelled"
+            )
+        exc = task.exception()
+        if exc is not None:
+            return self._prepare_response(
+                entry.ticket_id, "prepare_failed", ok=False, error=type(exc).__name__
+            )
+        return task.result()
+
+    async def release_prepared(self, ticket_id: int) -> bool:
+        """Close a prepared tab or cancel an in-flight prepare. Idempotent."""
+        entry = self._prepared.pop(ticket_id, None)
+        if entry is None:
+            return False
+        await self._cancel_prepare_task(entry)
+        await self._discard_prepared_tab(entry, reason="released")
+        return True
+
+    async def expire_prepared_tabs(self) -> int:
+        """Close ready tabs past their TTL or whose page/context died."""
+        ttl = self._settings.zendesk_prewarm_ttl_seconds
+        now = time.monotonic()
+        victims: list[_PreparedTab] = []
+        for ticket_id, entry in list(self._prepared.items()):
+            if not entry.ready:
+                continue
+            if (
+                now - entry.touched_at >= ttl
+                or entry.page is None
+                or self._page_is_closed(entry.page)
+                or entry.context is not self._context
+            ):
+                self._prepared.pop(ticket_id, None)
+                victims.append(entry)
+        for entry in victims:
+            await self._discard_prepared_tab(entry, reason="expired")
+        return len(victims)
+
+    async def _cancel_prepare_task(self, entry: _PreparedTab) -> None:
+        task = entry.task
+        if task is None or task.done() or task is asyncio.current_task():
+            return
+        task.cancel()
+        await asyncio.wait(
+            {task}, timeout=self._settings.zendesk_context_close_timeout_seconds
+        )
+
+    async def _discard_prepared_tab(self, entry: _PreparedTab, *, reason: str) -> None:
+        page = entry.page
+        entry.page = None
+        entry.ready = False
+        if page is None:
+            return
+        if self._context is not None and entry.context is self._context:
+            await self._ensure_anchor_page()
+        await self._close_page(page)
+        logger.info(
+            "browser_relay_prepared_tab_closed ticket_id=%s reason=%s",
+            entry.ticket_id,
+            reason,
+        )
+
+    async def _drop_prepared_tabs(self, *, reason: str) -> None:
+        """Cancel in-flight prepares and close pooled tabs (context teardown)."""
+        current = asyncio.current_task()
+        entries: list[_PreparedTab] = []
+        for ticket_id, entry in list(self._prepared.items()):
+            # A prepare that triggers a scheduled recycle keeps its slot; it
+            # has no page yet and will open one in the new context.
+            if entry.task is not None and entry.task is current:
+                continue
+            self._prepared.pop(ticket_id, None)
+            entries.append(entry)
+        pending = [
+            entry.task
+            for entry in entries
+            if entry.task is not None and not entry.task.done()
+        ]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.wait(
+                pending,
+                timeout=self._settings.zendesk_context_close_timeout_seconds,
+            )
+        for entry in entries:
+            await self._discard_prepared_tab(entry, reason=f"context_{reason}")
+
+    async def _settle_inflight_prepare(self, ticket_id: int) -> None:
+        entry = self._prepared.get(ticket_id)
+        if entry is None or entry.task is None or entry.task.done():
+            return
+        done, _ = await asyncio.wait(
+            {entry.task}, timeout=self._PREPARE_ADOPT_TIMEOUT_SECONDS
+        )
+        if done:
+            logger.info("browser_relay_send_adopted_prepare ticket_id=%s", ticket_id)
+            return
+        logger.warning("browser_relay_send_superseded_prepare ticket_id=%s", ticket_id)
+        if self._prepared.get(ticket_id) is entry:
+            self._prepared.pop(ticket_id, None)
+        await self._cancel_prepare_task(entry)
+        await self._discard_prepared_tab(entry, reason="superseded")
+
+    async def _prepared_tab_unusable_reason(self, entry: _PreparedTab) -> Optional[str]:
+        page = entry.page
+        if page is None or self._page_is_closed(page):
+            return "closed"
+        if self._context is None or entry.context is not self._context:
+            return "context_recycled"
+        if (
+            time.monotonic() - entry.touched_at
+            >= self._settings.zendesk_prewarm_ttl_seconds
+        ):
+            return "expired"
+        try:
+            if not self._ticket_url_matches(page.url, entry.ticket_id):
+                return "url_mismatch"
+            if await self._is_login_required(page):
+                return "login_required"
+            composer = await self._first_visible_optional(
+                page,
+                self._native_composer_selectors(),
+                timeout=self._PREPARED_COMPOSER_PROBE_TIMEOUT_MS,
+            )
+        except Exception as exc:  # noqa: BLE001 - any probe failure means "do not reuse".
+            return f"probe_failed:{type(exc).__name__}"
+        if composer is None:
+            return "composer_missing"
+        return None
+
+    async def _send_with_prepared_page(
+        self,
+        request: SendRequest,
+        info: dict[str, Any],
+    ) -> BrowserResult | None:
+        """Send on a prepared tab, or return None to use the fresh-goto flow."""
+        if request.ticket_id not in self._prepared:
+            return None
+        # A scheduled recycle here drops the pool, which is the safe outcome.
+        await self._get_or_create_context()
+        entry = self._prepared.get(request.ticket_id)
+        if entry is None or not entry.ready:
+            return None
+        # Check the tab out so janitor/eviction/release cannot close it mid-send.
+        self._prepared.pop(request.ticket_id, None)
+        try:
+            reason = await self._prepared_tab_unusable_reason(entry)
+            if reason is not None:
+                info["prepared_fallback"] = reason
+                logger.info(
+                    "browser_relay_prepared_page_fallback ticket_id=%s reason=%s",
+                    request.ticket_id,
+                    reason,
+                )
+                return None
+            self._context_uses += 1
+            result = await self._send_message_page(entry.page, request, prepared=True)
+            if self._should_retry_send(result):
+                # Nothing was clicked yet: discard the tab and redo the
+                # existing fresh-navigation flow.
+                info["prepared_fallback"] = result.error
+                logger.warning(
+                    "browser_relay_prepared_page_fallback ticket_id=%s reason=%s",
+                    request.ticket_id,
+                    result.error,
+                )
+                return None
+            info["reused_prepared_page"] = True
+            return result
+        finally:
+            await self._discard_prepared_tab(entry, reason="checked_out")
+
+    async def _yield_to_pending_sends(self) -> None:
+        while self._sends_waiting > 0:
+            await asyncio.sleep(0.05)
+
+    async def _run_prepare(self, entry: _PreparedTab) -> PrepareResponse:
+        ticket_id = entry.ticket_id
+        timings: dict[str, float] = {}
+        state = {"stage": "context"}
+        started = time.perf_counter()
+        try:
+            result = await asyncio.wait_for(
+                self._run_prepare_steps(entry, timings, state),
+                timeout=self._settings.zendesk_prewarm_timeout_seconds,
+            )
+        except asyncio.CancelledError:
+            await self._abandon_prepare(entry, reason="cancelled")
+            raise
+        except TimeoutError:
+            result = self._prepare_response(
+                ticket_id,
+                "prepare_failed",
+                ok=False,
+                error=f"prepare_timeout:{state['stage']}",
+            )
+        except Exception as exc:  # noqa: BLE001 - prepare is best effort.
+            result = self._prepare_response(
+                ticket_id,
+                "prepare_failed",
+                ok=False,
+                error=f"{type(exc).__name__}:{state['stage']}",
+            )
+        timings["total_ms"] = round((time.perf_counter() - started) * 1000, 1)
+        if not result.ok:
+            current_url = result.current_url
+            if current_url is None and entry.page is not None:
+                current_url = getattr(entry.page, "url", None)
+            await self._abandon_prepare(entry, reason=result.status)
+            result = result.model_copy(update={"current_url": current_url})
+        logger.info(
+            "browser_relay_prepare_timing ticket_id=%s status=%s error=%s timings=%s",
+            ticket_id,
+            result.status,
+            result.error,
+            timings,
+        )
+        return result.model_copy(update={"timings": timings})
+
+    async def _abandon_prepare(self, entry: _PreparedTab, *, reason: str) -> None:
+        if self._prepared.get(entry.ticket_id) is entry:
+            self._prepared.pop(entry.ticket_id, None)
+        await self._discard_prepared_tab(entry, reason=f"prepare_{reason}")
+
+    async def _run_prepare_steps(
+        self,
+        entry: _PreparedTab,
+        timings: dict[str, float],
+        state: dict[str, str],
+    ) -> PrepareResponse:
+        """Strictly read-only: navigate and hydrate, never fill or click Send."""
+        ticket_id = entry.ticket_id
+        ticket_url = self._ticket_url(ticket_id)
+        released = self._prepare_response(
+            ticket_id, "prepare_failed", ok=False, error="prepare_released"
+        )
+
+        await self._yield_to_pending_sends()
+        started = time.perf_counter()
+        # Hold the lifecycle lock only to obtain the context and open a tab;
+        # the slow navigation below runs without it so /send is never blocked.
+        async with self._get_lock():
+            if self._prepared.get(ticket_id) is not entry:
+                return released
+            context = await self._get_or_create_context()
+            if self._prepared.get(ticket_id) is not entry:
+                return released
+            self._context_uses += 1
+            page = await context.new_page()
+            entry.page = page
+            entry.context = context
+        timings["context_ms"] = round((time.perf_counter() - started) * 1000, 1)
+
+        state["stage"] = "goto"
+        started = time.perf_counter()
+        try:
+            await page.goto(ticket_url, wait_until="domcontentloaded")
+        except PlaywrightError:
+            pass
+        timings["goto_ms"] = round((time.perf_counter() - started) * 1000, 1)
+
+        if await self._is_login_required(page):
+            state["stage"] = "login"
+            started = time.perf_counter()
+            login = await self._recover_login_for_prepare(page, ticket_url)
+            timings["login_ms"] = round((time.perf_counter() - started) * 1000, 1)
+            if not login.ok:
+                return self._prepare_response(
+                    ticket_id,
+                    "login_required",
+                    ok=False,
+                    current_url=page.url,
+                    error=login.error,
+                )
+
+        state["stage"] = "channel"
+        started = time.perf_counter()
+        await self._ensure_native_messaging_channel(page)
+        timings["channel_ms"] = round((time.perf_counter() - started) * 1000, 1)
+
+        state["stage"] = "composer"
+        started = time.perf_counter()
+        await self._ensure_native_composer_mode(page)
+        await self._first_visible(page, self._native_composer_selectors())
+        timings["composer_ms"] = round((time.perf_counter() - started) * 1000, 1)
+
+        if not self._ticket_url_matches(page.url, ticket_id):
+            return self._prepare_response(
+                ticket_id,
+                "prepare_failed",
+                ok=False,
+                current_url=page.url,
+                error="unexpected_url",
+            )
+        if self._prepared.get(ticket_id) is not entry or entry.context is not self._context:
+            return released
+        entry.ready = True
+        entry.touched_at = time.monotonic()
+        return self._prepare_response(
+            ticket_id, "prepared", ok=True, current_url=page.url
+        )
+
+    async def _recover_login_for_prepare(self, page: Page, ticket_url: str) -> BrowserResult:
+        """Recover an expired session under the lifecycle lock, honoring the
+        auto-login backoff so speculative prepares cannot hammer the login."""
+        async with self._get_lock():
+            # Another request may already have recovered the shared session.
+            try:
+                await page.goto(ticket_url, wait_until="domcontentloaded")
+            except PlaywrightError:
+                pass
+            if await self._is_login_required(page):
+                recovered = await self._recover_login_if_due(
+                    page,
+                    observed=BrowserResult(
+                        ok=False,
+                        status="login_required",
+                        current_url=page.url,
+                        error="login_required",
+                    ),
+                )
+                if not recovered.ok:
+                    return recovered
+                try:
+                    await page.goto(ticket_url, wait_until="domcontentloaded")
+                except PlaywrightError:
+                    pass
+        if await self._is_login_required(page):
+            return BrowserResult(
+                ok=False,
+                status="login_required",
+                current_url=page.url,
+                error="login_required",
+            )
+        return BrowserResult(ok=True, status="logged_in", current_url=page.url)
 
     async def _check_session_page(self, page: Page) -> BrowserResult:
         dashboard_url = f"{self._settings.zendesk_base_url}/agent/dashboard"
@@ -646,34 +1188,40 @@ class ZendeskBrowserRelay:
             )
 
     async def _send_message_page(
-        self, page: Page, request: SendRequest
+        self,
+        page: Page,
+        request: SendRequest,
+        *,
+        prepared: bool = False,
     ) -> BrowserResult:
-        ticket_url = (
-            f"{self._settings.zendesk_base_url}/agent/tickets/{request.ticket_id}"
-        )
+        ticket_url = self._ticket_url(request.ticket_id)
         timings: dict[str, float] = {}
         total_started = time.perf_counter()
-        try:
-            started = time.perf_counter()
-            await page.goto(ticket_url, wait_until="domcontentloaded")
-            timings["goto_ms"] = round((time.perf_counter() - started) * 1000, 1)
-        except PlaywrightError:
-            pass
-
-        if await self._is_login_required(page):
-            login_result = await self._try_auto_login(page)
-            if not login_result.ok:
-                return BrowserResult(
-                    ok=False, status="login_required", current_url=page.url
-                )
+        if prepared:
+            # The caller verified URL, login state and composer visibility.
+            timings["goto_ms"] = 0.0
+        else:
             try:
                 started = time.perf_counter()
                 await page.goto(ticket_url, wait_until="domcontentloaded")
-                timings["goto_after_login_ms"] = round(
-                    (time.perf_counter() - started) * 1000, 1
-                )
+                timings["goto_ms"] = round((time.perf_counter() - started) * 1000, 1)
             except PlaywrightError:
                 pass
+
+            if await self._is_login_required(page):
+                login_result = await self._try_auto_login(page)
+                if not login_result.ok:
+                    return BrowserResult(
+                        ok=False, status="login_required", current_url=page.url
+                    )
+                try:
+                    started = time.perf_counter()
+                    await page.goto(ticket_url, wait_until="domcontentloaded")
+                    timings["goto_after_login_ms"] = round(
+                        (time.perf_counter() - started) * 1000, 1
+                    )
+                except PlaywrightError:
+                    pass
 
         try:
             stage = "channel"
@@ -709,9 +1257,11 @@ class ZendeskBrowserRelay:
                     (time.perf_counter() - total_started) * 1000, 1
                 )
                 logger.info(
-                    "browser_relay_send_page_timing ticket_id=%s status=%s timings=%s",
+                    "browser_relay_send_page_timing ticket_id=%s status=%s "
+                    "reused_prepared_page=%s timings=%s",
                     request.ticket_id,
                     freshness.status,
+                    prepared,
                     timings,
                 )
                 return freshness
@@ -737,8 +1287,10 @@ class ZendeskBrowserRelay:
             stage = "confirm"
             if await self._locator_contains_text(composer, request.body):
                 logger.warning(
-                    "browser_relay_send_not_confirmed ticket_id=%s timings=%s",
+                    "browser_relay_send_not_confirmed ticket_id=%s "
+                    "reused_prepared_page=%s timings=%s",
                     request.ticket_id,
+                    prepared,
                     timings,
                 )
                 return BrowserResult(
@@ -748,8 +1300,10 @@ class ZendeskBrowserRelay:
                     error="composer_still_contains_body",
                 )
             logger.info(
-                "browser_relay_send_page_timing ticket_id=%s status=sent timings=%s",
+                "browser_relay_send_page_timing ticket_id=%s status=sent "
+                "reused_prepared_page=%s timings=%s",
                 request.ticket_id,
+                prepared,
                 timings,
             )
             return BrowserResult(ok=True, status="sent", current_url=page.url)
@@ -760,11 +1314,12 @@ class ZendeskBrowserRelay:
             error = f"{type(exc).__name__}:{stage}"
             logger.warning(
                 "browser_relay_send_page_failed ticket_id=%s status=send_failed "
-                "error=%s stage=%s message=%s timings=%s",
+                "error=%s stage=%s message=%s reused_prepared_page=%s timings=%s",
                 request.ticket_id,
                 type(exc).__name__,
                 stage,
                 str(exc)[:500],
+                prepared,
                 timings,
             )
             return BrowserResult(

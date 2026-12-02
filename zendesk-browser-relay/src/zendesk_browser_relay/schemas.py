@@ -151,6 +151,36 @@ class SendResponse(BaseModel):
     error: Optional[str] = None
 
 
+PrepareStatus = Literal[
+    "prepared",
+    "already_prepared",
+    "busy",
+    "disabled",
+    "login_required",
+    "prepare_failed",
+]
+
+
+class PrepareRequest(BaseModel):
+    ticket_id: int = Field(..., gt=0)
+
+
+class PrepareResponse(BaseModel):
+    ok: bool
+    ticket_id: int
+    status: PrepareStatus
+    reused_page: bool = False
+    current_url: Optional[str] = None
+    error: Optional[str] = None
+    timings: Optional[dict[str, float]] = None
+
+
+class ReleasePrepareResponse(BaseModel):
+    ok: bool = True
+    ticket_id: int
+    released: bool
+
+
 class ClaimTicketRunRequest(BaseModel):
     ticket_id: int = Field(..., gt=0)
     event_id: str = Field(..., min_length=1, max_length=512)
