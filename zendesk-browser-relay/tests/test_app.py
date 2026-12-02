@@ -525,3 +525,133 @@ def test_stale_codex_completion_starts_one_latest_cursor_continuation(
         run_token=current.run_token,
         job_id="22222222-2222-4222-8222-222222222222",
     ).reason == "already_bound"
+
+
+class PrewarmRelay(FakeRelay):
+    def __init__(self):
+        self.prepared = []
+        self.released = []
+
+    async def prepare_ticket(self, ticket_id):
+        from zendesk_browser_relay.schemas import PrepareResponse
+
+        self.prepared.append(ticket_id)
+        return PrepareResponse(
+            ok=True,
+            ticket_id=ticket_id,
+            status="prepared",
+            current_url=f"https://langgenius.zendesk.com/agent/tickets/{ticket_id}",
+            timings={"goto_ms": 1.0},
+        )
+
+    async def release_prepared(self, ticket_id):
+        self.released.append(ticket_id)
+        return ticket_id == 2861
+
+
+def _prewarm_client(monkeypatch):
+    monkeypatch.setenv("RELAY_API_KEY", "x" * 32)
+    from zendesk_browser_relay.app import create_app, get_relay
+    from zendesk_browser_relay.settings import get_settings
+
+    get_settings.cache_clear()
+    app = create_app()
+    relay = PrewarmRelay()
+    app.dependency_overrides[get_relay] = lambda: relay
+    return TestClient(app), relay
+
+
+def test_prepare_requires_api_key(monkeypatch):
+    client, relay = _prewarm_client(monkeypatch)
+
+    missing = client.post("/prepare", json={"ticket_id": 2861})
+    wrong = client.post(
+        "/prepare",
+        headers={"Authorization": "Bearer " + "y" * 32},
+        json={"ticket_id": 2861},
+    )
+
+    assert missing.status_code == 401
+    assert wrong.status_code == 403
+    assert relay.prepared == []
+
+
+def test_prepare_returns_relay_result_and_validates_ticket_id(monkeypatch):
+    client, relay = _prewarm_client(monkeypatch)
+    headers = {"Authorization": "Bearer " + "x" * 32}
+
+    response = client.post("/prepare", headers=headers, json={"ticket_id": 2861})
+    invalid = client.post("/prepare", headers=headers, json={"ticket_id": 0})
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": True,
+        "ticket_id": 2861,
+        "status": "prepared",
+        "reused_page": False,
+        "current_url": "https://langgenius.zendesk.com/agent/tickets/2861",
+        "error": None,
+        "timings": {"goto_ms": 1.0},
+    }
+    assert invalid.status_code == 422
+    assert relay.prepared == [2861]
+
+
+def test_release_prepare_requires_api_key_and_is_idempotent(monkeypatch):
+    client, relay = _prewarm_client(monkeypatch)
+    headers = {"Authorization": "Bearer " + "x" * 32}
+
+    missing = client.delete("/prepare/2861")
+    wrong = client.delete(
+        "/prepare/2861", headers={"Authorization": "Bearer " + "y" * 32}
+    )
+    released = client.delete("/prepare/2861", headers=headers)
+    absent = client.delete("/prepare/42", headers=headers)
+    invalid = client.delete("/prepare/0", headers=headers)
+
+    assert missing.status_code == 401
+    assert wrong.status_code == 403
+    assert released.status_code == 200
+    assert released.json() == {"ok": True, "ticket_id": 2861, "released": True}
+    assert absent.status_code == 200
+    assert absent.json() == {"ok": True, "ticket_id": 42, "released": False}
+    assert invalid.status_code == 422
+    assert relay.released == [2861, 42]
+
+
+def test_lifespan_starts_prepared_tab_janitor_only_when_prewarm_enabled(
+    monkeypatch,
+):
+    monkeypatch.setenv("RELAY_API_KEY", "x" * 32)
+    monkeypatch.setenv("ZENDESK_SESSION_SUPERVISOR_ENABLED", "false")
+    monkeypatch.setenv("ZENDESK_BROWSER_MEMORY_LIMIT_MB", "0")
+    from zendesk_browser_relay import app as app_module
+    from zendesk_browser_relay.settings import get_settings
+
+    started = []
+
+    class Relay:
+        async def expire_prepared_tabs(self):
+            return 0
+
+        async def close(self):
+            return None
+
+    async def janitor(current_relay, *, interval_seconds):
+        started.append(interval_seconds)
+        import asyncio
+
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(app_module, "get_relay", lambda: Relay())
+    monkeypatch.setattr(app_module, "run_prepared_tab_janitor", janitor)
+
+    get_settings.cache_clear()
+    with TestClient(app_module.create_app()):
+        pass
+    monkeypatch.setenv("ZENDESK_PREWARM_ENABLED", "false")
+    get_settings.cache_clear()
+    with TestClient(app_module.create_app()):
+        pass
+
+    assert started == [30.0]

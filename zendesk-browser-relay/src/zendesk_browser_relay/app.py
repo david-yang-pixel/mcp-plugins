@@ -6,6 +6,7 @@ from contextlib import suppress
 
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Path as ApiPath
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
@@ -24,12 +25,19 @@ from .schemas import (
     CodexCompletionRequest,
     CodexCompletionResponse,
     HealthResponse,
+    PrepareRequest,
+    PrepareResponse,
     ReadinessResponse,
+    ReleasePrepareResponse,
     SendRequest,
     SendResponse,
     SessionResponse,
 )
 from .settings import get_settings
+from .prewarm_janitor import (
+    prewarm_cleanup_interval_seconds,
+    run_prepared_tab_janitor,
+)
 from .resource_watchdog import run_browser_resource_watchdog
 from .session_supervisor import run_session_supervisor
 from .zendesk_freshness import ZendeskMcpFreshnessChecker
@@ -165,6 +173,18 @@ def create_app() -> FastAPI:
                         memory_limit_mb=settings.zendesk_browser_memory_limit_mb,
                     ),
                     name="zendesk-browser-resource-watchdog",
+                )
+            )
+        if settings.zendesk_prewarm_enabled:
+            background_tasks.append(
+                asyncio.create_task(
+                    run_prepared_tab_janitor(
+                        relay,
+                        interval_seconds=prewarm_cleanup_interval_seconds(
+                            settings.zendesk_prewarm_ttl_seconds
+                        ),
+                    ),
+                    name="zendesk-prepared-tab-janitor",
                 )
             )
         try:
@@ -410,6 +430,29 @@ def create_app() -> FastAPI:
         current_relay: ZendeskBrowserRelay = Depends(get_relay),
     ) -> SendResponse:
         return await current_relay.send_message(payload)
+
+    @app.post(
+        "/prepare",
+        response_model=PrepareResponse,
+        dependencies=[Depends(require_api_key)],
+    )
+    async def prepare(
+        payload: PrepareRequest,
+        current_relay: ZendeskBrowserRelay = Depends(get_relay),
+    ) -> PrepareResponse:
+        return await current_relay.prepare_ticket(payload.ticket_id)
+
+    @app.delete(
+        "/prepare/{ticket_id}",
+        response_model=ReleasePrepareResponse,
+        dependencies=[Depends(require_api_key)],
+    )
+    async def release_prepare(
+        ticket_id: int = ApiPath(..., gt=0),
+        current_relay: ZendeskBrowserRelay = Depends(get_relay),
+    ) -> ReleasePrepareResponse:
+        released = await current_relay.release_prepared(ticket_id)
+        return ReleasePrepareResponse(ticket_id=ticket_id, released=released)
 
     @app.post("/mcp", response_model=None, dependencies=[Depends(require_api_key)])
     async def mcp(
