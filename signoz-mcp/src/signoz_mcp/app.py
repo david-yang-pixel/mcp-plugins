@@ -10,17 +10,17 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Optional
 
-import httpx
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from .audit import configure_audit_logging, emit_tool_audit
 from .executor import execute_plan
+from .http_client import RebuildingClient
 from .settings import Settings, get_settings
 from .structured_tools import STRUCTURED_TOOLS, build_structured_plan
 from .sz_commands import help_payload, sz_run_description
-from .sz_runner import create_http_client, run_sz
+from .sz_runner import create_http_client, probe_sig_noz, run_sz
 
 
 _CACHE_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
@@ -57,7 +57,7 @@ class _InFlight:
 
 class _QueryRuntime:
     def __init__(self) -> None:
-        self.client: httpx.AsyncClient | None = None
+        self.client: RebuildingClient | None = None
         self.limiters: dict[int, asyncio.Semaphore] = {}
         self.cache: OrderedDict[tuple[Any, ...], _CacheEntry] = OrderedDict()
         self.cache_bytes = 0
@@ -275,7 +275,15 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        async with create_http_client(max(1, get_settings().max_concurrent_runs)) as client:
+        settings = get_settings()
+        # Queries are capped at max_concurrent_runs by the limiter; the extra
+        # connection keeps the /health probe from queueing behind busy queries.
+        pool_size = max(1, settings.max_concurrent_runs) + 1
+        client = RebuildingClient(
+            lambda: create_http_client(pool_size),
+            reset_after_failures=settings.client_reset_after_failures,
+        )
+        async with client:
             runtime.client = client
             try:
                 yield
@@ -287,8 +295,27 @@ def create_app() -> FastAPI:
     app = FastAPI(title="SigNoz MCP", version="0.2.0", lifespan=lifespan)
 
     @app.get("/health")
-    async def health() -> dict[str, Any]:
-        return {"ok": True}
+    async def health(settings: Settings = Depends(get_settings)) -> JSONResponse:
+        # The deployer's container health check calls this endpoint every 30s.
+        if not settings.signoz_api_key.strip():
+            # Nothing to probe; the image smoke test runs without SigNoz credentials.
+            return JSONResponse({"ok": True, "signoz": "unconfigured"})
+        client = runtime.client
+        if client is None:
+            return JSONResponse(
+                {"ok": False, "signoz": "failed", "code": "NO_CLIENT", "error": "HTTP client is not running"},
+                status_code=503,
+            )
+        result = await probe_sig_noz(settings, client=client)
+        if result.get("success"):
+            return JSONResponse({"ok": True, "signoz": "ok", "client_rebuilds": client.rebuilds})
+        return JSONResponse(
+            {
+                "ok": False, "signoz": "failed", "code": result.get("code"),
+                "error": result.get("error"), "client_rebuilds": client.rebuilds,
+            },
+            status_code=503,
+        )
 
     @app.get("/sse")
     @app.get("/mcp")

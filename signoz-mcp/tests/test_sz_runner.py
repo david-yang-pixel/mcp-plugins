@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 
 import httpx
 import pytest
 
+from signoz_mcp.http_client import RebuildingClient
 from signoz_mcp.settings import Settings
 from signoz_mcp.sz_runner import run_sz, validate_sql
 
@@ -15,13 +18,18 @@ SETTINGS = Settings(
 )
 
 
+def _signoz(handler) -> RebuildingClient:
+    return RebuildingClient(lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+
 @pytest.mark.parametrize("command", ["services", "errors", "traceback", "query", "schema"])
 async def test_run_sz_queries_sig_noz_in_process(command):
     def query_range(request):
         assert request.url == "https://signoz.example.invalid/api/v4/query_range"
         assert request.headers["SIGNOZ-API-KEY"] == "sn_test"
         assert "mcp_synthetic" not in str(request.headers)
-        assert request.extensions["timeout"] == {"connect": 5, "read": 8, "write": 8, "pool": 8}
+        # Waiting for a pooled connection has its own short cap, separate from slow queries.
+        assert request.extensions["timeout"] == {"connect": 5, "read": 8, "write": 8, "pool": 5}
         body = json.loads(request.content)
         assert body["compositeQuery"]["panelType"] == ("graph" if command == "query" else "list")
         sql = body["compositeQuery"]["chQueries"]["A"]["query"]
@@ -31,7 +39,7 @@ async def test_run_sz_queries_sig_noz_in_process(command):
         return httpx.Response(200, json={"data": {"result": [{"list": [{"data": {"n": 1}}]}]}})
 
     args = ["query", "SELECT 1", "--panel", "graph"] if command == "query" else [command]
-    async with httpx.AsyncClient(transport=httpx.MockTransport(query_range)) as client:
+    async with _signoz(query_range) as client:
         assert await run_sz(args, SETTINGS, client=client, timeout=8) == {
             "success": True, "data": [{"n": 1}],
         }
@@ -39,8 +47,7 @@ async def test_run_sz_queries_sig_noz_in_process(command):
 
 @pytest.mark.parametrize("status, retryable", [(403, False), (502, True)])
 async def test_run_sz_reports_http_failures(status, retryable):
-    transport = httpx.MockTransport(lambda req: httpx.Response(status, text="query failed"))
-    async with httpx.AsyncClient(transport=transport) as client:
+    async with _signoz(lambda req: httpx.Response(status, text="query failed")) as client:
         result = await run_sz(["query", "SELECT 1"], SETTINGS, client=client)
     assert result["code"] == "SZ_NONZERO"
     assert "query failed" in result["error"]
@@ -53,10 +60,51 @@ async def test_run_sz_reports_transport_failures(exception, code):
         assert request.extensions["timeout"]["connect"] == request.extensions["timeout"]["read"] == 0.2
         raise exception("unreachable")
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(query_range)) as client:
+    async with _signoz(query_range) as client:
         result = await run_sz(["services"], SETTINGS, client=client, timeout=0.2)
     assert result["code"] == code
     assert result.get("retryable", False) is (exception is httpx.ConnectError)
+
+
+async def test_exhausted_connection_pool_is_reported_separately_from_query_timeouts():
+    request_seen = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_signoz(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        request_seen.set()
+        await release.wait()
+        body = b'{"data":{"result":[]}}'
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Content-Length: %d\r\n\r\n%s" % (len(body), body)
+        )
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(slow_signoz, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    settings = Settings(
+        SIGNOZ_API_KEY="sn_test", SIGNOZ_URL=f"http://127.0.0.1:{port}",
+        SIGNOZ_MCP_TIMEOUT_SECONDS=10, SIGNOZ_MCP_POOL_TIMEOUT_SECONDS=0.2,
+    )
+
+    def one_connection() -> httpx.AsyncClient:
+        return httpx.AsyncClient(limits=httpx.Limits(max_connections=1), trust_env=False)
+
+    async with server, RebuildingClient(one_connection) as client:
+        slow = asyncio.create_task(run_sz(["services"], settings, client=client))
+        await request_seen.wait()
+        started = time.monotonic()
+        result = await run_sz(["services"], settings, client=client)
+        waited = time.monotonic() - started
+        release.set()
+        assert (await slow)["success"]
+
+    assert result["code"] == "SZ_POOL_TIMEOUT"
+    assert "pool" in result["error"]
+    assert result["retryable"] is True
+    assert waited < 2
 
 
 @pytest.mark.parametrize("args", ["query SELECT 1", ["services", "--he"], ["services", "--hours", "yesterday"]])
@@ -104,5 +152,5 @@ async def test_raw_query_with_leading_comment_reaches_sig_noz():
         assert json.loads(request.content)["compositeQuery"]["chQueries"]["A"]["query"] == sql
         return httpx.Response(200, json={"data": {"result": []}})
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(query_range)) as client:
+    async with _signoz(query_range) as client:
         assert (await run_sz(["query", sql, "--hours", "1"], SETTINGS, client=client))["success"]

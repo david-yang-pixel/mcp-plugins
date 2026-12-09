@@ -72,6 +72,9 @@ uv run --locked signoz-mcp
 | `SIGNOZ_MCP_CHUNK_CONCURRENCY` | `2` | 单次请求内子窗口并发数（同时受 `SIGNOZ_MCP_MAX_CONCURRENT_RUNS` 限制） |
 | `SIGNOZ_MCP_CHUNK_ROW_LIMIT` | `10000` | 每个子窗口的行上限 |
 | `SIGNOZ_MCP_TOTAL_TIMEOUT_SECONDS` | `50` | 分段查询总预算，包含排队、HTTP 请求与重试退避 |
+| `SIGNOZ_MCP_POOL_TIMEOUT_SECONDS` | `5` | 等待空闲连接的上限，超时返回 `SZ_POOL_TIMEOUT`（与查询超时 `SZ_TIMEOUT` 区分） |
+| `SIGNOZ_MCP_CLIENT_RESET_AFTER_FAILURES` | `3` | 连续出现几次连接池超时或请求超时后重建 HTTP client |
+| `SIGNOZ_MCP_HEALTH_TIMEOUT_SECONDS` | `3` | `/health` 中 `SELECT 1` 的超时，需小于容器健康检查的 4 秒 |
 | `SIGNOZ_MCP_HISTORY_CACHE_TTL_SECONDS` | `120` | 历史 UTC 自然日分片缓存时间，设为 0 禁用历史分片缓存 |
 | `SIGNOZ_MCP_CACHE_MAX_ENTRY_BYTES` | `524288`（512 KiB） | 每条缓存结果的最大 UTF-8 JSON 字节数，设为 0 禁用缓存 |
 | `SIGNOZ_MCP_CACHE_MAX_TOTAL_BYTES` | `16777216`（16 MiB） | 每个进程的缓存结果总字节预算，设为 0 禁用缓存 |
@@ -81,6 +84,14 @@ uv run --locked signoz-mcp
 | `SIGNOZ_MCP_LOG_MAX_RESPONSE_CHARS` | `50000` | 紧凑日志工具结果的字符预算 |
 
 所有工具都在 `tools/list` 中声明 `annotations.readOnlyHint: true`、`destructiveHint: false`。OpenConnector 等客户端据此判断读写，未声明时新工具会被当作 write 并要求确认。
+
+### 连接池与健康检查
+
+- 每个 SigNoz 请求使用 `httpx.Timeout(SIGNOZ_MCP_TIMEOUT_SECONDS, connect=5, pool=SIGNOZ_MCP_POOL_TIMEOUT_SECONDS)`。连接池耗尽时，请求在 5 秒内返回 `SZ_POOL_TIMEOUT`（可重试），不会等到 45 秒后被报成查询超时 `SZ_TIMEOUT`。
+- 同一个 client 连续出现 `SIGNOZ_MCP_CLIENT_RESET_AFTER_FAILURES` 次连接池超时或请求超时后，自动换用新 client，并在 stderr 输出一条 warning。旧 client 上正在执行的查询照常完成，最后一个结束后才关闭。只要收到 SigNoz 的任何 HTTP 响应（包括 4xx/5xx），计数就清零；连接被拒绝等网络错误不计入。
+- 连接池大小为 `SIGNOZ_MCP_MAX_CONCURRENT_RUNS + 1`。查询受并发限制最多占用 `SIGNOZ_MCP_MAX_CONCURRENT_RUNS` 个连接，多出的一个留给健康检查，避免繁忙时误报。
+- `/health` 用同一个 client 执行 `SELECT 1 AS ok`：成功返回 `200 {"ok": true, "signoz": "ok", "client_rebuilds": N}`，失败返回 `503 {"ok": false, "signoz": "failed", "code": ..., "error": ...}`。部署器把它作为 Docker 健康检查（每 30 秒），健康检查失败同样计入重建计数，所以没有业务流量时坏掉的 client 也能自动替换。未配置 `SIGNOZ_API_KEY` 时（例如镜像冒烟测试）跳过探测，返回 `{"ok": true, "signoz": "unconfigured"}`。
+- Docker 只标记 unhealthy，不会因此重启容器（`--restart always` 只在进程退出时生效）。
 
 ### 调用审计日志
 

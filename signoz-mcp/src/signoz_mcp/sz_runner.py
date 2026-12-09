@@ -7,9 +7,10 @@ from typing import Any
 
 import httpx
 
+from .http_client import RebuildingClient
 from .settings import Settings
 from .sz_commands import ALLOWED_COMMANDS, help_payload
-from .sz_query import DEFAULT_URL, Query, build_parser, build_query
+from .sz_query import DEFAULT_URL, Query, build_parser, build_query, time_window
 
 
 _ALLOWED_COMMANDS = ALLOWED_COMMANDS
@@ -112,39 +113,53 @@ def _failure(code: str, error: str, *, retryable: bool = False) -> dict[str, Any
 
 
 async def query_sig_noz(
-    query: Query, *, client: httpx.AsyncClient, url: str, api_key: str, timeout: float,
+    query: Query, *, client: RebuildingClient, url: str, api_key: str, timeout: float,
+    pool_timeout: float = 5.0,
 ) -> dict[str, Any]:
     if not api_key:
         return _failure("SZ_NONZERO", "SIGNOZ_API_KEY env is required")
-    try:
-        async with asyncio.timeout(timeout):
-            response = await client.post(
-                f"{url.rstrip('/')}/api/v4/query_range",
-                headers={"SIGNOZ-API-KEY": api_key},
-                json={
-                    "start": query.start_ms,
-                    "end": query.end_ms,
-                    "step": 60,
-                    "compositeQuery": {
-                        "queryType": "clickhouse_sql",
-                        "panelType": query.panel_type,
-                        "chQueries": {"A": {"name": "A", "query": query.sql, "disabled": False}},
+    # Waiting for a pooled connection gets its own short cap, so an exhausted
+    # pool fails fast as SZ_POOL_TIMEOUT instead of looking like a slow query.
+    pool_timeout = min(pool_timeout, timeout)
+    async with client.lease() as http:
+        try:
+            async with asyncio.timeout(timeout):
+                response = await http.post(
+                    f"{url.rstrip('/')}/api/v4/query_range",
+                    headers={"SIGNOZ-API-KEY": api_key},
+                    json={
+                        "start": query.start_ms,
+                        "end": query.end_ms,
+                        "step": 60,
+                        "compositeQuery": {
+                            "queryType": "clickhouse_sql",
+                            "panelType": query.panel_type,
+                            "chQueries": {"A": {"name": "A", "query": query.sql, "disabled": False}},
+                        },
                     },
-                },
-                timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
+                    timeout=httpx.Timeout(timeout, connect=min(5.0, timeout), pool=pool_timeout),
+                )
+        except httpx.PoolTimeout:
+            client.record(http, timed_out=True)
+            return _failure(
+                "SZ_POOL_TIMEOUT",
+                f"no free SigNoz connection within {pool_timeout:g}s: the HTTP connection pool is exhausted",
+                retryable=True,
             )
-    except (TimeoutError, httpx.TimeoutException) as exc:
-        return _failure(
-            "SZ_TIMEOUT", f"sz timed out after {timeout:g}s",
-            retryable=isinstance(exc, httpx.ConnectTimeout),
-        )
-    except httpx.RequestError as exc:
-        return _failure(
-            "SZ_NONZERO", f"Cannot reach SigNoz: {type(exc).__name__}",
-            retryable=isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError)),
-        )
-    except httpx.InvalidURL:
-        return _failure("SZ_NONZERO", "SIGNOZ_URL is invalid")
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            client.record(http, timed_out=True)
+            return _failure(
+                "SZ_TIMEOUT", f"sz timed out after {timeout:g}s",
+                retryable=isinstance(exc, httpx.ConnectTimeout),
+            )
+        except httpx.RequestError as exc:
+            return _failure(
+                "SZ_NONZERO", f"Cannot reach SigNoz: {type(exc).__name__}",
+                retryable=isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError)),
+            )
+        except httpx.InvalidURL:
+            return _failure("SZ_NONZERO", "SIGNOZ_URL is invalid")
+        client.record(http, timed_out=False)
 
     if not response.is_success:
         return _failure(
@@ -164,7 +179,7 @@ async def query_sig_noz(
 
 
 async def run_sz(
-    args: Any, settings: Settings, *, client: httpx.AsyncClient | None, timeout: float | None = None,
+    args: Any, settings: Settings, *, client: RebuildingClient | None, timeout: float | None = None,
 ) -> dict[str, Any]:
     help_result = help_payload(args)
     if help_result is not None:
@@ -183,4 +198,21 @@ async def run_sz(
         url=settings.signoz_url or DEFAULT_URL,
         api_key=settings.signoz_api_key.strip(),
         timeout=settings.timeout_seconds if timeout is None else timeout,
+        pool_timeout=settings.pool_timeout_seconds,
+    )
+
+
+HEALTH_SQL = "SELECT 1 AS ok"
+
+
+async def probe_sig_noz(settings: Settings, *, client: RebuildingClient) -> dict[str, Any]:
+    """Run SELECT 1 through the shared client, so a broken pool fails the health check."""
+    _, _, start_ms, end_ms = time_window(0.05)
+    return await query_sig_noz(
+        Query(HEALTH_SQL, start_ms, end_ms, "list", "health"),
+        client=client,
+        url=settings.signoz_url or DEFAULT_URL,
+        api_key=settings.signoz_api_key.strip(),
+        timeout=settings.health_timeout_seconds,
+        pool_timeout=settings.pool_timeout_seconds,
     )
