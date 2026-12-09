@@ -245,8 +245,8 @@ def test_real_server_startup_emits_audit_line_on_stdout(tmp_path: Path):
         "SIGNOZ_MCP_API_KEY": key,
         "SIGNOZ_MCP_HOST": "127.0.0.1",
         "SIGNOZ_MCP_PORT": str(port),
+        # Without SIGNOZ_API_KEY, /health skips its SELECT 1 probe, so startup needs no network.
         "SIGNOZ_URL": "https://signoz.example.invalid",
-        "SIGNOZ_API_KEY": "sn_synthetic",
     })
     proc = subprocess.Popen(
         [sys.executable, "-c", "from signoz_mcp.app import main; main()"],

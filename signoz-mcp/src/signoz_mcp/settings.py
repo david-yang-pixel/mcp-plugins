@@ -17,6 +17,18 @@ class Settings(BaseSettings):
     host: str = Field(default="127.0.0.1", validation_alias="SIGNOZ_MCP_HOST")
     port: int = Field(default=8098, validation_alias="SIGNOZ_MCP_PORT")
     timeout_seconds: float = Field(default=35.0, validation_alias="SIGNOZ_MCP_TIMEOUT_SECONDS")
+    # Longest wait for a free pooled connection; exhaustion fails as SZ_POOL_TIMEOUT.
+    pool_timeout_seconds: float = Field(
+        default=5.0, validation_alias="SIGNOZ_MCP_POOL_TIMEOUT_SECONDS", gt=0,
+    )
+    # Consecutive pool/request timeouts after which the shared HTTP client is rebuilt.
+    client_reset_after_failures: int = Field(
+        default=3, validation_alias="SIGNOZ_MCP_CLIENT_RESET_AFTER_FAILURES", ge=1,
+    )
+    # /health runs SELECT 1 through the shared client; the container probe waits 4s.
+    health_timeout_seconds: float = Field(
+        default=3.0, validation_alias="SIGNOZ_MCP_HEALTH_TIMEOUT_SECONDS", gt=0,
+    )
     max_concurrent_runs: int = Field(default=4, validation_alias="SIGNOZ_MCP_MAX_CONCURRENT_RUNS")
     cache_ttl_seconds: float = Field(default=300.0, validation_alias="SIGNOZ_MCP_CACHE_TTL_SECONDS")
     cache_max_entries: int = Field(default=128, validation_alias="SIGNOZ_MCP_CACHE_MAX_ENTRIES")

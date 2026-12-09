@@ -471,7 +471,8 @@ def test_source_mcp_query_contract_and_lifespan_pool(monkeypatch):
         return httpx.Response(200, json={"data": {"result": [{"list": rows}]}})
 
     def create_client(max_connections):
-        assert max_connections == 4
+        # SIGNOZ_MCP_MAX_CONCURRENT_RUNS=4 queries plus one connection kept for /health.
+        assert max_connections == 5
         client = httpx.AsyncClient(transport=httpx.MockTransport(query_range))
         created.append(client)
         return client
@@ -492,6 +493,95 @@ def test_source_mcp_query_contract_and_lifespan_pool(monkeypatch):
     sql = body["compositeQuery"]["chQueries"]["A"]["query"]
     assert f"timestamp >= {(1_790_000_000 - 3 * 3600) * 1_000_000_000} " in sql
     assert body["end"] == 1_790_000_000 * 1000
+
+
+def _app_with_signoz(monkeypatch, handler):
+    created: list[httpx.AsyncClient] = []
+
+    def create_client(max_connections):
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        created.append(client)
+        return client
+
+    monkeypatch.setattr("signoz_mcp.app.create_http_client", create_client)
+    return _app(monkeypatch), created
+
+
+def test_health_runs_select_1_through_the_shared_client(monkeypatch):
+    requests = []
+
+    def query_range(request):
+        requests.append(request)
+        return httpx.Response(200, json={"data": {"result": [{"list": [{"data": {"ok": 1}}]}]}})
+
+    app, created = _app_with_signoz(monkeypatch, query_range)
+    with TestClient(app) as client:
+        response = client.get("/health")
+        assert _tools_call(client, "sz_run", {"args": ["schema"]})["isError"] is False
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert len(created) == 1 and len(requests) == 2
+    probe = requests[0]
+    assert json.loads(probe.content)["compositeQuery"]["chQueries"]["A"]["query"] == "SELECT 1 AS ok"
+    assert probe.headers["SIGNOZ-API-KEY"] == "sn_test"
+    # Finishes within the deployer's 4s container health probe.
+    assert probe.extensions["timeout"] == {"connect": 3, "read": 3, "write": 3, "pool": 3}
+
+
+def test_health_returns_503_when_select_1_cannot_complete(monkeypatch):
+    def query_range(request):
+        raise httpx.ReadTimeout("no answer", request=request)
+
+    app, _ = _app_with_signoz(monkeypatch, query_range)
+    with TestClient(app) as client:
+        response = client.get("/health")
+
+    assert response.status_code == 503
+    assert response.json()["ok"] is False
+    assert response.json()["code"] == "SZ_TIMEOUT"
+
+
+def test_failing_health_checks_rebuild_the_client(monkeypatch):
+    attempts = 0
+
+    def query_range(request):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 3:
+            raise httpx.PoolTimeout("pool exhausted", request=request)
+        return httpx.Response(200, json={"data": {"result": [{"list": [{"data": {"ok": 1}}]}]}})
+
+    app, created = _app_with_signoz(monkeypatch, query_range)
+    with TestClient(app) as client:
+        statuses = [client.get("/health").status_code for _ in range(4)]
+        assert created[0].is_closed and not created[1].is_closed
+
+    assert statuses == [503, 503, 503, 200]
+    assert len(created) == 2
+
+
+def test_health_fails_when_the_http_client_is_not_running(monkeypatch):
+    response = _client(monkeypatch).get("/health")  # No lifespan, so no client.
+    assert response.status_code == 503
+    assert response.json()["code"] == "NO_CLIENT"
+
+
+def test_health_skips_the_probe_without_signoz_credentials(monkeypatch):
+    # The image smoke test starts the container with synthetic MCP credentials only.
+    from signoz_mcp.settings import get_settings
+
+    def query_range(request):
+        raise AssertionError("health must not query SigNoz without SIGNOZ_API_KEY")
+
+    app, _ = _app_with_signoz(monkeypatch, query_range)
+    monkeypatch.setenv("SIGNOZ_API_KEY", "")
+    get_settings.cache_clear()
+    with TestClient(app) as client:
+        response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "signoz": "unconfigured"}
 
 
 @pytest.mark.parametrize("args", [["--help"], ["help"], ["services", "--help"]])
