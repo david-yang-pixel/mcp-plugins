@@ -8,20 +8,25 @@ import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from .audit import configure_audit_logging, emit_tool_audit
+from .deadline import Deadline, retry_once
 from .executor import execute_plan
 from .http_client import RebuildingClient
+from .scheduler import QueryScheduler
 from .settings import Settings, get_settings
 from .structured_tools import STRUCTURED_TOOLS, build_structured_plan
 from .sz_commands import help_payload, sz_run_description
 from .sz_runner import create_http_client, probe_sig_noz, run_sz
+from .upstream import UpstreamState
 
+
+QueryKind = Literal["raw", "tool", "piece"]
 
 _CACHE_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
 
@@ -58,10 +63,19 @@ class _InFlight:
 class _QueryRuntime:
     def __init__(self) -> None:
         self.client: RebuildingClient | None = None
-        self.limiters: dict[int, asyncio.Semaphore] = {}
+        self.state = UpstreamState()
+        self.schedulers: dict[tuple[int, int], QueryScheduler] = {}
         self.cache: OrderedDict[tuple[Any, ...], _CacheEntry] = OrderedDict()
         self.cache_bytes = 0
         self.in_flight: dict[tuple[Any, ...], _InFlight] = {}
+
+    def scheduler_for(self, settings: Settings) -> QueryScheduler:
+        key = (max(1, settings.max_concurrent_runs), settings.queue_limit)
+        scheduler = self.schedulers.get(key)
+        if scheduler is None:
+            scheduler = QueryScheduler(max_running=key[0], queue_limit=key[1], state=self.state)
+            self.schedulers[key] = scheduler
+        return scheduler
 
     def clear_cache(self) -> None:
         self.cache.clear()
@@ -88,35 +102,41 @@ class _QueryRuntime:
         self.cache[key] = _CacheEntry(now + ttl, payload)
         self.cache_bytes += len(payload)
 
-    async def _run_limited(
-        self, args: Any, settings: Settings, deadline: float | None,
+    async def _run_scheduled(
+        self, args: Any, settings: Settings, deadline: Deadline, kind: QueryKind,
     ) -> dict[str, Any]:
-        limit = max(1, settings.max_concurrent_runs)
-        if limit not in self.limiters:
-            self.limiters[limit] = asyncio.Semaphore(limit)
-        async with self.limiters[limit]:
-            timeout = settings.timeout_seconds
-            if deadline is not None:
-                timeout = min(timeout, deadline - time.monotonic())
-                if timeout <= 0:
-                    return {"success": False, "code": "SZ_TOTAL_TIMEOUT", "error": "No time left to query SigNoz"}
-            payload = await run_sz(args, settings, client=self.client, timeout=timeout)
-            if (
-                payload.get("code") == "SZ_TIMEOUT" and timeout < settings.timeout_seconds
-                and deadline is not None and time.monotonic() >= deadline
-            ):
-                # Another waiter on this flight may still have budget to retry.
-                return {**payload, "code": "SZ_TOTAL_TIMEOUT", "retryable": True}
-            return payload
+        async def job(timeout: float) -> dict[str, Any]:
+            return await run_sz(args, settings, client=self.client, timeout=timeout, state=self.state)
+
+        payload = await self.scheduler_for(settings).run(
+            job, deadline, query_timeout=settings.timeout_seconds,
+        )
+        if kind == "piece" and payload.get("code") == "SZ_TIMEOUT" and deadline.expired:
+            # Another waiter on this flight may still have budget to retry.
+            return {**payload, "code": "SZ_TOTAL_TIMEOUT", "retryable": True}
+        return payload
 
     async def run(
         self, args: Any, settings: Settings, *,
-        remaining: float | None = None, historical: bool = False,
+        deadline: Deadline | None = None, historical: bool = False,
+        kind: QueryKind = "raw",
     ) -> dict[str, Any]:
-        deadline = None if remaining is None else time.monotonic() + remaining
+        if deadline is None:
+            deadline = Deadline(settings.total_timeout_seconds)
+        if kind == "piece":
+            # The chunk executor applies the retry rule to each piece itself.
+            return await self._run_cached(args, settings, deadline, historical, kind)
+        call_deadline = deadline  # Narrowed for the closure.
+        return await retry_once(
+            lambda: self._run_cached(args, settings, call_deadline, historical, kind), call_deadline,
+        )
+
+    async def _run_cached(
+        self, args: Any, settings: Settings, deadline: Deadline, historical: bool, kind: QueryKind,
+    ) -> dict[str, Any]:
         args_key = _args_key(args)
-        if args_key is None or (remaining is not None and not historical):
-            return await self._run_limited(args, settings, deadline)
+        if args_key is None or (kind == "piece" and not historical):
+            return await self._run_scheduled(args, settings, deadline, kind)
 
         ttl = settings.history_cache_ttl_seconds if historical else _cache_ttl(args_key, settings)
         key = (settings.signoz_url, settings.signoz_api_key, historical, *args_key)
@@ -129,7 +149,7 @@ class _QueryRuntime:
             self._remove_cache_entry(key)
 
         async def query() -> dict[str, Any]:
-            payload = await self._run_limited(args, settings, deadline)
+            payload = await self._run_scheduled(args, settings, deadline, kind)
             if cache_enabled and payload.get("success"):
                 encoded = _encode_cache_payload(payload, entry_limit)
                 if encoded is not None:
@@ -276,7 +296,10 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         settings = get_settings()
-        # Queries are capped at max_concurrent_runs by the limiter; the extra
+        runtime.state = UpstreamState(breaker_failures=settings.breaker_failures)
+        # Schedulers subscribe to the state they were built with.
+        runtime.schedulers.clear()
+        # Queries are capped at max_concurrent_runs by the scheduler; the extra
         # connection keeps the /health probe from queueing behind busy queries.
         pool_size = max(1, settings.max_concurrent_runs) + 1
         client = RebuildingClient(
@@ -290,7 +313,7 @@ def create_app() -> FastAPI:
             finally:
                 runtime.client = None
                 runtime.clear_cache()
-                runtime.limiters.clear()
+                runtime.schedulers.clear()
 
     app = FastAPI(title="SigNoz MCP", version="0.2.0", lifespan=lifespan)
 
@@ -392,6 +415,7 @@ def create_app() -> FastAPI:
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
         started = time.monotonic()
+        deadline = Deadline(settings.plain_total_timeout_seconds)
         payload: dict[str, Any] | None = None
         response: dict[str, Any] | None = None
         failure: BaseException | None = None
@@ -403,14 +427,14 @@ def create_app() -> FastAPI:
                     args = arguments.get("args")
                     payload = help_payload(args)
                     if payload is None:
-                        payload = await runtime.run(args, settings)
+                        payload = await runtime.run(args, settings, deadline=deadline)
                 else:
                     plan = build_structured_plan(str(tool_name or ""), arguments, settings=settings)
                     payload = await execute_plan(
-                        plan,
-                        settings,
-                        run_single=runtime.run,
-                        run_chunk=runtime.run,
+                        plan, settings, deadline=deadline,
+                        run_single=lambda a, s: runtime.run(a, s, deadline=deadline, kind="tool"),
+                        run_chunk=lambda a, s, *, remaining, historical: runtime.run(
+                            a, s, deadline=deadline, historical=historical, kind="piece"),
                     )
             except ValueError as e:
                 payload = {"success": False, "code": "BAD_ARGUMENTS", "error": str(e)}

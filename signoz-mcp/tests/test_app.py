@@ -910,29 +910,154 @@ async def test_cache_byte_limits_include_utf8_and_accept_exact_boundary(monkeypa
     assert runtime.cache_bytes == (32 if cached else 0)
 
 
-async def test_global_limiter_charges_queue_time_to_chunk_budget(monkeypatch):
+async def test_queue_time_is_charged_to_the_call_deadline(monkeypatch):
     from signoz_mcp.app import _QueryRuntime
+    from signoz_mcp.deadline import Deadline
     from signoz_mcp.settings import Settings
 
     runtime = _QueryRuntime()
-    settings = Settings(SIGNOZ_MCP_MAX_CONCURRENT_RUNS=1, SIGNOZ_MCP_TIMEOUT_SECONDS=35)
+    settings = Settings(SIGNOZ_MCP_MAX_CONCURRENT_RUNS=1)
     started = asyncio.Event()
-    unblock = asyncio.Event()
     observed = []
 
-    async def fake_run(args, settings, *, client, timeout):
-        observed.append(timeout)
+    async def fake_run(args, settings, **kwargs):
+        observed.append(kwargs["timeout"])
         if args == ["services"]:
             started.set()
-            await unblock.wait()
+            await asyncio.sleep(0.05)
         return {"success": True, "data": []}
 
     monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run)
     first = asyncio.create_task(runtime.run(["services"], settings))
     await started.wait()
-    second = asyncio.create_task(runtime.run(["query", "SELECT 1"], settings, remaining=1))
-    await asyncio.sleep(0.05)
-    unblock.set()
-    await asyncio.gather(first, second)
-    assert observed[0] == 35
-    assert 0 < observed[1] <= 0.97
+    deadline = Deadline(3)
+    await runtime.run(["query", "SELECT 1"], settings, deadline=deadline, kind="piece")
+    await first
+    assert observed[0] == settings.timeout_seconds and 0 < observed[1] < 3
+    assert deadline.queue_seconds > 0
+
+
+async def _occupy_the_only_slot(runtime, settings, release: asyncio.Event) -> asyncio.Task:
+    started = asyncio.Event()
+
+    async def blocker(timeout):
+        started.set()
+        await release.wait()
+        return {"success": True, "data": []}
+
+    task = asyncio.create_task(
+        runtime.scheduler_for(settings).run(blocker, _deadline(60), query_timeout=60),
+    )
+    await started.wait()
+    return task
+
+
+def _deadline(seconds, **kwargs):
+    from signoz_mcp.deadline import Deadline
+
+    return Deadline(seconds, **kwargs)
+
+
+async def test_single_calls_get_one_deadline_for_queue_and_query(monkeypatch):
+    from signoz_mcp.app import _QueryRuntime
+    from signoz_mcp.settings import Settings
+
+    runtime = _QueryRuntime()
+    settings = Settings(SIGNOZ_MCP_MAX_CONCURRENT_RUNS=1, SIGNOZ_MCP_TIMEOUT_SECONDS=90)
+    observed = []
+
+    async def fake_run(args, settings, **kwargs):
+        observed.append(kwargs["timeout"])
+        return {"success": True, "data": []}
+
+    monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run)
+    release = asyncio.Event()
+    blocker = await _occupy_the_only_slot(runtime, settings, release)
+    asyncio.get_running_loop().call_later(0.3, release.set)
+    result = await runtime.run(["query", "SELECT 1"], settings, deadline=_deadline(2))
+    await blocker
+    assert result["success"] is True
+    (observed_timeout,) = observed
+    assert observed_timeout <= 1.75
+
+
+async def test_single_call_that_never_starts_reports_total_timeout(monkeypatch):
+    from signoz_mcp.app import _QueryRuntime
+    from signoz_mcp.settings import Settings
+
+    runtime = _QueryRuntime()
+    settings = Settings(SIGNOZ_MCP_MAX_CONCURRENT_RUNS=1, SIGNOZ_MCP_QUEUE_LIMIT=4)
+
+    async def fake_run(args, settings, **kwargs):
+        raise AssertionError("the query must never start")
+
+    monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run)
+    release = asyncio.Event()
+    blocker = await _occupy_the_only_slot(runtime, settings, release)
+    try:
+        result = await runtime.run(["query", "SELECT 1"], settings, deadline=_deadline(0.2))
+    finally:
+        release.set()
+        await blocker
+    assert result["code"] == "SZ_TOTAL_TIMEOUT"
+
+
+@pytest.mark.parametrize(("kind", "code"), [
+    ("raw", "SZ_TIMEOUT"), ("tool", "SZ_TIMEOUT"), ("piece", "SZ_TOTAL_TIMEOUT"),
+])
+async def test_a_query_cut_by_the_deadline(monkeypatch, kind, code):
+    from signoz_mcp.app import _QueryRuntime
+    from signoz_mcp.settings import Settings
+
+    now = 0.0
+    deadline = _deadline(5, clock=lambda: now)
+    runtime = _QueryRuntime()
+
+    async def fake_run(args, settings, **kwargs):
+        nonlocal now
+        now = 6.0
+        return {"success": False, "code": "SZ_TIMEOUT", "error": "t"}
+
+    monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run)
+    result = await runtime.run(["query", "SELECT 1"], Settings(), deadline=deadline, kind=kind)
+    assert result["code"] == code
+
+
+async def test_single_calls_retry_a_connection_failure_once(monkeypatch):
+    from signoz_mcp.app import _QueryRuntime
+    from signoz_mcp.settings import Settings
+
+    runtime = _QueryRuntime()
+    calls = 0
+
+    async def fake_run(args, settings, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"success": False, "code": "SZ_NONZERO", "error": "x", "retryable": True}
+        return {"success": True, "data": []}
+
+    monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run)
+    result = await runtime.run(["query", "SELECT 1"], Settings(), deadline=_deadline(5))
+    assert result["success"] and calls == 2
+
+
+async def test_full_queue_reaches_the_caller_as_sz_busy(monkeypatch):
+    monkeypatch.setenv("SIGNOZ_MCP_QUEUE_LIMIT", "0")
+    app = _app(monkeypatch, max_concurrent_runs="1", cache_ttl_seconds="0")
+
+    async def fake_run_sz(args, settings, **kwargs):
+        await asyncio.sleep(0.1)
+        return {"success": True, "data": []}
+
+    monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run_sz)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        results = await asyncio.gather(
+            _call_sz(client, "busy-1", ["query", "SELECT 1"]),
+            _call_sz(client, "busy-2", ["query", "SELECT 2"]),
+        )
+
+    codes = [result.get("code") for result in results]
+    # str(None) sorts before "SZ_BUSY"; None is the call that succeeded.
+    assert sorted(codes, key=str) == [None, "SZ_BUSY"]

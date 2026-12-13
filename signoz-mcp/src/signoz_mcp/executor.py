@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Protocol
 
+from .deadline import Deadline, retry_once
 from .log_compact import limit_log_payload
 from .settings import Settings
 from .structured_tools import ChunkSpec, StructuredPlan
@@ -129,7 +130,11 @@ def _round_down_hours(hours: float) -> float:
     return max(0.25, math.floor(hours * 4) / 4)
 
 
-def single_query_suggestion(window: TimeWindow, settings: Settings) -> dict[str, Any]:
+def single_query_suggestion(
+    window: TimeWindow, settings: Settings, limit_seconds: float | None = None,
+) -> dict[str, Any]:
+    if limit_seconds is None:
+        limit_seconds = settings.timeout_seconds
     resolved = window.materialize()
     assert resolved.start is not None and resolved.end is not None
     max_hours = _round_down_hours(max(0.25, window.hours / 2))
@@ -137,7 +142,7 @@ def single_query_suggestion(window: TimeWindow, settings: Settings) -> dict[str,
     return {
         "message": (
             f"The {format_hours(round(window.hours, 2))}h window did not finish within the "
-            f"{format_hours(settings.timeout_seconds)}s query timeout. Narrow the window to at most "
+            f"{format_hours(limit_seconds)}s query timeout. Narrow the window to at most "
             f"{format_hours(max_hours)}h (e.g. the start/end pairs in windows, newest last) "
             "or add filters such as deployment, severity, or tenant."
         ),
@@ -149,6 +154,7 @@ def single_query_suggestion(window: TimeWindow, settings: Settings) -> dict[str,
 def _chunk_suggestion(
     *,
     settings: Settings,
+    budget_seconds: float,
     spec_hours: float,
     completed: list[tuple[datetime, datetime]],
     remaining: list[tuple[datetime, datetime]],
@@ -164,13 +170,13 @@ def _chunk_suggestion(
     else:
         done_hours = sum(_hours_between(s, e) for s, e in completed)
         if done_hours and elapsed > 0:
-            capacity = done_hours / elapsed * settings.total_timeout_seconds * 0.8
+            capacity = done_hours / elapsed * budget_seconds * 0.8
             max_hours = _round_down_hours(max(spec_hours, capacity))
         else:
             max_hours = _round_down_hours(spec_hours)
         reason = (
             f"the whole window did not finish within the "
-            f"{format_hours(settings.total_timeout_seconds)}s total budget"
+            f"{format_hours(budget_seconds)}s total budget"
         )
     pieces = _split_ranges(_contiguous(remaining), max_hours)
     return {
@@ -184,23 +190,16 @@ def _chunk_suggestion(
     }
 
 
-_RETRY_BACKOFF_SECONDS = 0.1
-
-
 async def _run_piece(
-    args: list[str], settings: Settings, run_chunk: ChunkRunner, *, deadline: float, historical: bool,
+    args: list[str], settings: Settings, run_chunk: ChunkRunner, *, deadline: Deadline, historical: bool,
 ) -> dict[str, Any]:
-    try:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+    async def attempt() -> dict[str, Any]:
+        if deadline.expired:
             return {"success": False, "code": "SZ_TOTAL_TIMEOUT", "error": "No time left to query SigNoz"}
-        payload = await run_chunk(args, settings, remaining=remaining, historical=historical)
-        if payload.get("retryable") and deadline - time.monotonic() > _RETRY_BACKOFF_SECONDS:
-            await asyncio.sleep(_RETRY_BACKOFF_SECONDS)
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                payload = await run_chunk(args, settings, remaining=remaining, historical=historical)
-        return payload
+        return await run_chunk(args, settings, remaining=deadline.remaining, historical=historical)
+
+    try:
+        return await retry_once(attempt, deadline)
     except Exception as exc:  # Report one failed window while other queries continue.
         return {"success": False, "code": "SZ_FAILED", "error": str(exc)}
 
@@ -231,6 +230,7 @@ async def _execute_chunked(
     settings: Settings,
     run_chunk: ChunkRunner,
     now: datetime,
+    deadline: Deadline,
 ) -> dict[str, Any]:
     spec = plan.chunk
     scan = plan.scan
@@ -241,8 +241,6 @@ async def _execute_chunked(
     results: dict[int, dict[str, Any]] = {}
     scanned_rows: list[dict[str, Any]] = []
     started = time.monotonic()
-    budget = max(0.0, settings.total_timeout_seconds)
-    deadline = started + budget
 
     async def run_piece(index: int, sql: str) -> dict[str, Any]:
         start, end = pieces[index]
@@ -262,7 +260,7 @@ async def _execute_chunked(
             await run_piece(index, spec.build_sql(index != 0))
 
     try:
-        async with asyncio.timeout(budget):
+        async with asyncio.timeout(deadline.remaining):
             if scan is not None:
                 for index in indices:
                     left = scan.limit - len(scanned_rows)
@@ -318,7 +316,7 @@ async def _execute_chunked(
     if total_timed_out:
         code = "SZ_TOTAL_TIMEOUT"
         error = (
-            f"chunked query exceeded the {format_hours(settings.total_timeout_seconds)}s total budget "
+            f"chunked query exceeded the {format_hours(deadline.seconds)}s total budget "
             f"after {len(completed_idx)}/{len(pieces)} sub-windows"
         )
     else:
@@ -345,6 +343,7 @@ async def _execute_chunked(
     if chunk_timed_out or total_timed_out:
         payload["suggestion"] = _chunk_suggestion(
             settings=settings,
+            budget_seconds=deadline.seconds,
             spec_hours=chunk_hours,
             completed=[pieces[i] for i in completed_idx],
             remaining=[pieces[i] for i in remaining_idx],
@@ -361,17 +360,22 @@ async def execute_plan(
     run_single: Runner,
     run_chunk: ChunkRunner,
     now: datetime | None = None,
+    deadline: Deadline | None = None,
 ) -> dict[str, Any]:
     now = now or utc_now()
+    if deadline is None:
+        deadline = Deadline(settings.total_timeout_seconds)
     threshold = max(0.0, float(settings.chunk_threshold_hours))
     long_window = plan.window.hours > threshold
     if (plan.chunk is not None and long_window) or plan.scan is not None:
-        return await _execute_chunked(plan, settings, run_chunk, now)
+        return await _execute_chunked(plan, settings, run_chunk, now, deadline)
 
     payload = dict(await run_single(plan.args, settings))
     payload["window"] = plan.window.echo(now)
     if long_window and plan.chunk_unavailable_reason:
         payload["chunking"] = {"applied": False, "reason": plan.chunk_unavailable_reason}
     if not payload.get("success") and payload.get("code") == "SZ_TIMEOUT":
-        payload["suggestion"] = single_query_suggestion(plan.window, settings)
+        payload["suggestion"] = single_query_suggestion(
+            plan.window, settings, limit_seconds=min(settings.timeout_seconds, deadline.seconds),
+        )
     return _finish_result(plan, payload) if payload.get("success") else payload

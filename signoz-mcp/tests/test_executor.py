@@ -457,3 +457,46 @@ async def test_log_budget_counts_full_structured_result():
     assert payload["data"][0]["id"] == 0
     assert payload["compaction"]["truncatedRows"] == 10 - len(payload["data"])
     assert len(json.dumps(payload, ensure_ascii=False)) <= 1024
+
+
+async def test_chunked_execution_uses_the_callers_deadline():
+    import time
+
+    from signoz_mcp.deadline import Deadline
+
+    settings = _settings()
+    assert settings.total_timeout_seconds == 180
+    plan = build_structured_plan(
+        "signoz_aggregate_logs", {**THIRTY_DAYS, "aggregation": "count"}, settings=settings
+    )
+
+    async def run_chunk(args, _settings, **kwargs):
+        await asyncio.sleep(10)
+        return {"success": True, "data": [{"value": 1}]}
+
+    started = time.monotonic()
+    payload = await execute_plan(
+        plan, settings, run_single=_never, run_chunk=run_chunk, now=NOW, deadline=Deadline(1),
+    )
+    elapsed = time.monotonic() - started
+    assert payload["code"] == "SZ_TOTAL_TIMEOUT" and "1s total budget" in payload["error"]
+    assert elapsed < 3
+
+
+async def test_single_timeout_suggestion_names_the_limit_that_applied():
+    from signoz_mcp.deadline import Deadline
+
+    settings = _settings(SIGNOZ_MCP_TIMEOUT_SECONDS=90)
+    plan = build_structured_plan(
+        "signoz_search_logs",
+        {"start": "2026-10-01T00:00:00Z", "end": "2026-10-08T00:00:00Z", "offset": 1},
+        settings=settings,
+    )
+
+    async def run_single(args, _settings):
+        return {"success": False, "code": "SZ_TIMEOUT", "error": "t"}
+
+    payload = await execute_plan(
+        plan, settings, run_single=run_single, run_chunk=_never, now=NOW, deadline=Deadline(50),
+    )
+    assert "50s query timeout" in payload["suggestion"]["message"]
