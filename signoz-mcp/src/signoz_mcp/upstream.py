@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 import httpx
@@ -148,3 +149,59 @@ class UpstreamState:
     def _notify(self, is_open: bool) -> None:
         for listener in self._listeners:
             listener(is_open)
+
+
+class Prober:
+    """Runs the SigNoz probe in the background so no health endpoint waits on SigNoz.
+
+    Probes at once, then every `interval` seconds, or every `retry_interval` seconds
+    while the last probe failed or the breaker is open; the breaker opening cuts the
+    current wait short. The probe records its own outcome on the state.
+    """
+
+    def __init__(
+        self, probe: Callable[[], Awaitable[Any]], state: UpstreamState, *,
+        interval: float, retry_interval: float,
+    ) -> None:
+        self._probe = probe
+        self._state = state
+        self._interval = interval
+        self._retry_interval = retry_interval
+        self._wake = asyncio.Event()
+        self._stopping = False
+        self.task: asyncio.Task[None] | None = None
+        state.subscribe(self._on_breaker_change)
+
+    def start(self) -> None:
+        self.task = asyncio.create_task(self._loop(), name="signoz-probe")
+
+    async def stop(self) -> None:
+        self._stopping = True
+        if self.task is None:
+            return
+        self.task.cancel()
+        # Waits for the loop to finish without re-raising its cancellation here.
+        await asyncio.wait({self.task})
+
+    @property
+    def stopped_unexpectedly(self) -> bool:
+        return self.task is not None and self.task.done() and not self._stopping
+
+    def _on_breaker_change(self, is_open: bool) -> None:
+        if is_open:
+            self._wake.set()
+
+    async def _loop(self) -> None:
+        while True:
+            try:
+                await self._probe()
+            except Exception:
+                logger.exception("SigNoz probe raised; the probe loop keeps running")
+            # A breaker that opened during this probe needs no extra probe.
+            self._wake.clear()
+            failing = self._state.probe_failing or self._state.breaker_open
+            try:
+                async with asyncio.timeout(self._retry_interval if failing else self._interval):
+                    await self._wake.wait()
+            except TimeoutError:
+                pass

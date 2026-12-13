@@ -136,3 +136,107 @@ def test_breaker_transitions_are_logged(caplog):
         state.record_query("ok")
     lines = [r.getMessage() for r in caplog.records]
     assert len(lines) == 2 and "open" in lines[0] and "closed" in lines[1]
+
+
+import asyncio
+
+from signoz_mcp.upstream import Prober
+
+
+def _counting_probe(state: UpstreamState, outcomes=None):
+    """A probe that records the next outcome on `state`; "ok" once outcomes run out."""
+    calls = {"count": 0}
+    outcomes = list(outcomes or [])
+
+    async def probe():
+        calls["count"] += 1
+        outcome = outcomes.pop(0) if outcomes else "ok"
+        if isinstance(outcome, BaseException):
+            raise outcome
+        if outcome == "ok":
+            state.record_probe("ok")
+        else:
+            state.record_probe(outcome, code="SZ_TIMEOUT", error="sz timed out after 5s")
+
+    return probe, calls
+
+
+async def test_prober_probes_immediately_then_at_the_interval():
+    state = UpstreamState()
+    probe, calls = _counting_probe(state)
+    prober = Prober(probe, state, interval=0.05, retry_interval=0.01)
+    prober.start()
+    try:
+        await asyncio.sleep(0.02)
+        assert calls["count"] == 1
+        await asyncio.sleep(0.11)
+        assert calls["count"] >= 3
+    finally:
+        await prober.stop()
+
+
+async def test_prober_speeds_up_after_a_failed_probe():
+    state = UpstreamState()
+    probe, calls = _counting_probe(state, ["timeout"] * 100)
+    prober = Prober(probe, state, interval=10, retry_interval=0.02)
+    prober.start()
+    try:
+        await asyncio.sleep(0.2)
+        assert calls["count"] >= 4
+    finally:
+        await prober.stop()
+
+
+async def test_prober_probes_at_once_when_the_breaker_opens():
+    state = UpstreamState()
+    probe, calls = _counting_probe(state)
+    prober = Prober(probe, state, interval=10, retry_interval=10)
+    prober.start()
+    try:
+        await asyncio.sleep(0.01)
+        assert calls["count"] == 1
+        for _ in range(3):
+            state.record_query("unreachable")
+        await asyncio.sleep(0.1)
+        assert calls["count"] >= 2
+    finally:
+        await prober.stop()
+
+
+async def test_prober_survives_a_probe_that_raises(caplog):
+    state = UpstreamState()
+    probe, calls = _counting_probe(state, [RuntimeError("boom")])
+    prober = Prober(probe, state, interval=0.02, retry_interval=0.02)
+    with caplog.at_level(logging.ERROR, logger="signoz_mcp.runtime"):
+        prober.start()
+        try:
+            await asyncio.sleep(0.1)
+            assert calls["count"] >= 2
+            assert not prober.stopped_unexpectedly
+        finally:
+            await prober.stop()
+    assert any("boom" in (r.exc_text or r.getMessage()) for r in caplog.records)
+
+
+async def test_stop_is_not_reported_as_unexpected():
+    state = UpstreamState()
+    probe, _ = _counting_probe(state)
+    prober = Prober(probe, state, interval=10, retry_interval=10)
+    assert prober.task is None
+    prober.start()
+    await asyncio.sleep(0)
+    await prober.stop()
+    assert prober.task is not None and prober.task.done()
+    assert not prober.stopped_unexpectedly
+
+
+async def test_a_cancelled_loop_is_reported_as_unexpected():
+    state = UpstreamState()
+    probe, _ = _counting_probe(state)
+    prober = Prober(probe, state, interval=10, retry_interval=10)
+    prober.start()
+    await asyncio.sleep(0)
+    prober.task.cancel()
+    await asyncio.sleep(0)
+    assert prober.stopped_unexpectedly
+    await prober.stop()

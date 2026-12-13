@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 import httpx
 import pytest
@@ -466,12 +467,14 @@ def test_source_mcp_query_contract_and_lifespan_pool(monkeypatch):
     created = []
 
     def query_range(request):
+        if _is_probe(request):
+            return httpx.Response(200, json=_PROBE_OK)
         requests.append(request)
         rows = [{"data": {"image_tag": "1.2.3", "log_count": 42}}]
         return httpx.Response(200, json={"data": {"result": [{"list": rows}]}})
 
     def create_client(max_connections):
-        # SIGNOZ_MCP_MAX_CONCURRENT_RUNS=4 queries plus one connection kept for /health.
+        # SIGNOZ_MCP_MAX_CONCURRENT_RUNS=4 queries plus one connection kept for the probe.
         assert max_connections == 5
         client = httpx.AsyncClient(transport=httpx.MockTransport(query_range))
         created.append(client)
@@ -507,42 +510,115 @@ def _app_with_signoz(monkeypatch, handler):
     return _app(monkeypatch), created
 
 
-def test_health_runs_select_1_through_the_shared_client(monkeypatch):
+PROBE_SQL = "SELECT 1 AS ok"
+_PROBE_OK = {"data": {"result": [{"list": [{"data": {"ok": 1}}]}]}}
+
+
+def _is_probe(request) -> bool:
+    return json.loads(request.content)["compositeQuery"]["chQueries"]["A"]["query"] == PROBE_SQL
+
+
+def _fast_probes(monkeypatch):
+    monkeypatch.setenv("SIGNOZ_MCP_PROBE_INTERVAL_SECONDS", "0.05")
+    monkeypatch.setenv("SIGNOZ_MCP_PROBE_RETRY_SECONDS", "0.02")
+
+
+def _poll(client, path, status, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        response = client.get(path)
+        if response.status_code == status or time.monotonic() >= deadline:
+            return response
+        time.sleep(0.01)
+
+
+def test_health_stays_ok_and_instant_while_signoz_times_out(monkeypatch):
+    _fast_probes(monkeypatch)
+    probes = []
+
+    def query_range(request):
+        probes.append(request)
+        raise httpx.ReadTimeout("no answer", request=request)
+
+    app, _ = _app_with_signoz(monkeypatch, query_range)
+    responses, durations = [], []
+    with TestClient(app) as client:
+        assert _poll(client, "/ready", 503).json()["code"] == "SZ_TIMEOUT"
+        for _ in range(5):
+            started = time.monotonic()
+            responses.append(client.get("/health"))
+            durations.append(time.monotonic() - started)
+
+    assert probes  # SigNoz really was failing while /health answered.
+    assert all(r.status_code == 200 and r.json()["ok"] is True for r in responses)
+    assert responses[-1].json()["signoz"] == "failing"
+    assert max(durations) < 0.2
+
+
+def test_ready_reports_the_last_probe(monkeypatch):
+    _fast_probes(monkeypatch)
+    requests = []
+    failing = False
+
+    def query_range(request):
+        requests.append(request)
+        if failing:
+            raise httpx.ReadTimeout("no answer", request=request)
+        return httpx.Response(200, json=_PROBE_OK)
+
+    app, _ = _app_with_signoz(monkeypatch, query_range)
+    with TestClient(app) as client:
+        ready = _poll(client, "/ready", 200)
+        assert ready.status_code == 200
+        body = ready.json()
+        assert body["ok"] is True and body["signoz"] == "ok" and body["probe"]["kind"] == "ok"
+        assert {"breaker", "running", "queued", "client_rebuilds"} <= body.keys()
+        assert requests and all(_is_probe(r) for r in requests)
+        assert requests[0].headers["SIGNOZ-API-KEY"] == "sn_test"
+
+        failing = True
+        not_ready = _poll(client, "/ready", 503)
+        assert not_ready.status_code == 503
+        body = not_ready.json()
+        assert body["ok"] is False and body["code"] == "SZ_TIMEOUT" and body["error"]
+        assert body["probe"]["code"] == "SZ_TIMEOUT"
+
+
+def test_ready_reports_starting_before_the_first_probe_result(monkeypatch):
+    released = False
+
+    async def query_range(request):
+        while not released:
+            await asyncio.sleep(0.01)
+        return httpx.Response(200, json=_PROBE_OK)
+
+    app, _ = _app_with_signoz(monkeypatch, query_range)
+    with TestClient(app) as client:
+        response = client.get("/ready")
+        released = True
+
+    assert response.status_code == 503
+    assert response.json()["code"] == "STARTING" and response.json()["probe"] is None
+
+
+def test_probe_request_uses_the_probe_timeout(monkeypatch):
     requests = []
 
     def query_range(request):
         requests.append(request)
-        return httpx.Response(200, json={"data": {"result": [{"list": [{"data": {"ok": 1}}]}]}})
-
-    app, created = _app_with_signoz(monkeypatch, query_range)
-    with TestClient(app) as client:
-        response = client.get("/health")
-        assert _tools_call(client, "sz_run", {"args": ["schema"]})["isError"] is False
-
-    assert response.status_code == 200
-    assert response.json()["ok"] is True
-    assert len(created) == 1 and len(requests) == 2
-    probe = requests[0]
-    assert json.loads(probe.content)["compositeQuery"]["chQueries"]["A"]["query"] == "SELECT 1 AS ok"
-    assert probe.headers["SIGNOZ-API-KEY"] == "sn_test"
-    # Finishes within the deployer's 4s container health probe.
-    assert probe.extensions["timeout"] == {"connect": 5, "read": 5, "write": 5, "pool": 5}
-
-
-def test_health_returns_503_when_select_1_cannot_complete(monkeypatch):
-    def query_range(request):
-        raise httpx.ReadTimeout("no answer", request=request)
+        return httpx.Response(200, json=_PROBE_OK)
 
     app, _ = _app_with_signoz(monkeypatch, query_range)
     with TestClient(app) as client:
-        response = client.get("/health")
+        assert _poll(client, "/ready", 200).status_code == 200
 
-    assert response.status_code == 503
-    assert response.json()["ok"] is False
-    assert response.json()["code"] == "SZ_TIMEOUT"
+    probe = requests[0]
+    assert _is_probe(probe)
+    assert probe.extensions["timeout"] == {"connect": 5, "read": 5, "write": 5, "pool": 5}
 
 
-def test_failing_health_checks_rebuild_the_client(monkeypatch):
+def test_failing_probes_rebuild_the_client(monkeypatch):
+    _fast_probes(monkeypatch)
     attempts = 0
 
     def query_range(request):
@@ -550,38 +626,60 @@ def test_failing_health_checks_rebuild_the_client(monkeypatch):
         attempts += 1
         if attempts <= 3:
             raise httpx.PoolTimeout("pool exhausted", request=request)
-        return httpx.Response(200, json={"data": {"result": [{"list": [{"data": {"ok": 1}}]}]}})
+        return httpx.Response(200, json=_PROBE_OK)
 
     app, created = _app_with_signoz(monkeypatch, query_range)
     with TestClient(app) as client:
-        statuses = [client.get("/health").status_code for _ in range(4)]
-        assert created[0].is_closed and not created[1].is_closed
+        ready = _poll(client, "/ready", 200)
+        health = client.get("/health").json()
 
-    assert statuses == [503, 503, 503, 200]
-    assert len(created) == 2
-
-
-def test_health_fails_when_the_http_client_is_not_running(monkeypatch):
-    response = _client(monkeypatch).get("/health")  # No lifespan, so no client.
-    assert response.status_code == 503
-    assert response.json()["code"] == "NO_CLIENT"
+    assert ready.status_code == 200
+    assert health["client_rebuilds"] == 1
+    assert len(created) == 2 and created[0].is_closed
 
 
-def test_health_skips_the_probe_without_signoz_credentials(monkeypatch):
+def test_health_and_ready_without_signoz_credentials(monkeypatch):
     # The image smoke test starts the container with synthetic MCP credentials only.
     from signoz_mcp.settings import get_settings
 
     def query_range(request):
-        raise AssertionError("health must not query SigNoz without SIGNOZ_API_KEY")
+        raise AssertionError("nothing may query SigNoz without SIGNOZ_API_KEY")
 
     app, _ = _app_with_signoz(monkeypatch, query_range)
     monkeypatch.setenv("SIGNOZ_API_KEY", "")
     get_settings.cache_clear()
     with TestClient(app) as client:
+        assert app.state.runtime.prober is None
+        health = client.get("/health")
+        ready = client.get("/ready")
+
+    assert health.status_code == 200 and health.json()["ok"] is True and health.json()["signoz"] == "unconfigured"
+    assert ready.status_code == 503 and ready.json()["code"] == "NOT_CONFIGURED"
+
+
+def test_health_fails_only_for_faults_a_restart_can_fix(monkeypatch):
+    def query_range(request):
+        return httpx.Response(200, json=_PROBE_OK)
+
+    app, _ = _app_with_signoz(monkeypatch, query_range)
+    response = TestClient(app).get("/health")  # No lifespan, so no client.
+    assert response.status_code == 503
+    assert response.json()["code"] == "NO_CLIENT"
+
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+
+        async def kill_the_loop():
+            app.state.runtime.prober.task.cancel()
+            await asyncio.sleep(0)
+
+        client.portal.call(kill_the_loop)
         response = client.get("/health")
 
-    assert response.status_code == 200
-    assert response.json() == {"ok": True, "signoz": "unconfigured"}
+    assert response.status_code == 503
+    assert response.json() == {
+        "ok": False, "code": "PROBE_STOPPED", "error": "SigNoz probe loop stopped",
+    }
 
 
 @pytest.mark.parametrize("args", [["--help"], ["help"], ["services", "--help"]])
@@ -737,6 +835,8 @@ async def test_chunk_history_is_singleflight_cached_and_expires(monkeypatch):
     clients = []
 
     async def query_range(request):
+        if _is_probe(request):
+            return httpx.Response(200, json=_PROBE_OK)
         body = json.loads(request.content)
         calls[body["start"]] += 1
         assert 0 < request.extensions["timeout"]["read"] <= 90

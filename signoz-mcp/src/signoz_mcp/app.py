@@ -23,7 +23,7 @@ from .settings import Settings, get_settings
 from .structured_tools import STRUCTURED_TOOLS, build_structured_plan
 from .sz_commands import help_payload, sz_run_description
 from .sz_runner import create_http_client, probe_sig_noz, run_sz
-from .upstream import UpstreamState
+from .upstream import Prober, UpstreamState
 
 
 QueryKind = Literal["raw", "tool", "piece"]
@@ -64,6 +64,7 @@ class _QueryRuntime:
     def __init__(self) -> None:
         self.client: RebuildingClient | None = None
         self.state = UpstreamState()
+        self.prober: Prober | None = None
         self.schedulers: dict[tuple[int, int], QueryScheduler] = {}
         self.cache: OrderedDict[tuple[Any, ...], _CacheEntry] = OrderedDict()
         self.cache_bytes = 0
@@ -300,43 +301,83 @@ def create_app() -> FastAPI:
         # Schedulers subscribe to the state they were built with.
         runtime.schedulers.clear()
         # Queries are capped at max_concurrent_runs by the scheduler; the extra
-        # connection keeps the /health probe from queueing behind busy queries.
+        # connection keeps the background probe from queueing behind busy queries.
         pool_size = max(1, settings.max_concurrent_runs) + 1
         client = RebuildingClient(
             lambda: create_http_client(pool_size),
             reset_after_failures=settings.client_reset_after_failures,
         )
+        runtime.prober = None
+        if settings.signoz_api_key.strip():
+            runtime.prober = Prober(
+                lambda: probe_sig_noz(settings, client=client, state=runtime.state),
+                runtime.state,
+                interval=settings.probe_interval_seconds,
+                retry_interval=settings.probe_retry_seconds,
+            )
         async with client:
             runtime.client = client
+            if runtime.prober is not None:
+                runtime.prober.start()
             try:
                 yield
             finally:
+                # Stop probing before the client closes under it.
+                if runtime.prober is not None:
+                    await runtime.prober.stop()
                 runtime.client = None
                 runtime.clear_cache()
                 runtime.schedulers.clear()
 
     app = FastAPI(title="SigNoz MCP", version="0.2.0", lifespan=lifespan)
+    app.state.runtime = runtime
+
+    def runtime_status(settings: Settings) -> dict[str, Any]:
+        snapshot = runtime.state.snapshot()
+        scheduler = runtime.scheduler_for(settings)
+        return {
+            "signoz": snapshot["signoz"] if settings.signoz_api_key.strip() else "unconfigured",
+            "breaker": snapshot["breaker"],
+            "running": scheduler.running,
+            "queued": scheduler.queued,
+            "client_rebuilds": runtime.client.rebuilds if runtime.client is not None else 0,
+        }
 
     @app.get("/health")
     async def health(settings: Settings = Depends(get_settings)) -> JSONResponse:
-        # The deployer's container health check calls this endpoint every 30s.
-        if not settings.signoz_api_key.strip():
-            # Nothing to probe; the image smoke test runs without SigNoz credentials.
-            return JSONResponse({"ok": True, "signoz": "unconfigured"})
-        client = runtime.client
-        if client is None:
+        # Liveness for the deployer's container health check: reports only faults a
+        # restart can fix and never waits on SigNoz (that is /ready's job).
+        if runtime.client is None:
             return JSONResponse(
-                {"ok": False, "signoz": "failed", "code": "NO_CLIENT", "error": "HTTP client is not running"},
+                {"ok": False, "code": "NO_CLIENT", "error": "HTTP client is not running"},
                 status_code=503,
             )
-        result = await probe_sig_noz(settings, client=client)
-        if result.get("success"):
-            return JSONResponse({"ok": True, "signoz": "ok", "client_rebuilds": client.rebuilds})
+        if runtime.prober is not None and runtime.prober.stopped_unexpectedly:
+            return JSONResponse(
+                {"ok": False, "code": "PROBE_STOPPED", "error": "SigNoz probe loop stopped"},
+                status_code=503,
+            )
+        return JSONResponse({"ok": True, **runtime_status(settings)})
+
+    @app.get("/ready")
+    async def ready(settings: Settings = Depends(get_settings)) -> JSONResponse:
+        # Readiness from the background probe's last result; never queries SigNoz itself.
+        status = {**runtime_status(settings), "probe": runtime.state.snapshot()["probe"]}
+        if not settings.signoz_api_key.strip():
+            return JSONResponse(
+                {"ok": False, "code": "NOT_CONFIGURED", "error": "SIGNOZ_API_KEY is not configured", **status},
+                status_code=503,
+            )
+        probe = status["probe"]
+        if probe is None:
+            return JSONResponse(
+                {"ok": False, "code": "STARTING", "error": "no SigNoz probe has completed yet", **status},
+                status_code=503,
+            )
+        if runtime.state.ready:
+            return JSONResponse({"ok": True, **status})
         return JSONResponse(
-            {
-                "ok": False, "signoz": "failed", "code": result.get("code"),
-                "error": result.get("error"), "client_rebuilds": client.rebuilds,
-            },
+            {"ok": False, "code": probe["code"], "error": probe["error"], **status},
             status_code=503,
         )
 
