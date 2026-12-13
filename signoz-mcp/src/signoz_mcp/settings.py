@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     api_key: str = Field(default="", validation_alias="SIGNOZ_MCP_API_KEY")
     host: str = Field(default="127.0.0.1", validation_alias="SIGNOZ_MCP_HOST")
     port: int = Field(default=8098, validation_alias="SIGNOZ_MCP_PORT")
-    timeout_seconds: float = Field(default=35.0, validation_alias="SIGNOZ_MCP_TIMEOUT_SECONDS")
+    timeout_seconds: float = Field(default=90.0, validation_alias="SIGNOZ_MCP_TIMEOUT_SECONDS")
     # Longest wait for a free pooled connection; exhaustion fails as SZ_POOL_TIMEOUT.
     pool_timeout_seconds: float = Field(
         default=5.0, validation_alias="SIGNOZ_MCP_POOL_TIMEOUT_SECONDS", gt=0,
@@ -25,11 +25,31 @@ class Settings(BaseSettings):
     client_reset_after_failures: int = Field(
         default=3, validation_alias="SIGNOZ_MCP_CLIENT_RESET_AFTER_FAILURES", ge=1,
     )
-    # /health runs SELECT 1 through the shared client; the container probe waits 4s.
-    health_timeout_seconds: float = Field(
-        default=3.0, validation_alias="SIGNOZ_MCP_HEALTH_TIMEOUT_SECONDS", gt=0,
+    # Callers waiting for a free execution slot; 0 rejects as soon as all slots are busy.
+    queue_limit: int = Field(default=32, validation_alias="SIGNOZ_MCP_QUEUE_LIMIT", ge=0)
+    max_concurrent_runs: int = Field(default=8, validation_alias="SIGNOZ_MCP_MAX_CONCURRENT_RUNS")
+    # Total budget for a plain JSON caller; kept below the 60s proxy read timeout.
+    plain_total_timeout_seconds: float = Field(
+        default=50.0, validation_alias="SIGNOZ_MCP_PLAIN_TOTAL_TIMEOUT_SECONDS", gt=0,
     )
-    max_concurrent_runs: int = Field(default=4, validation_alias="SIGNOZ_MCP_MAX_CONCURRENT_RUNS")
+    # Keep-alive interval for event-stream callers on long calls.
+    heartbeat_seconds: float = Field(
+        default=15.0, validation_alias="SIGNOZ_MCP_HEARTBEAT_SECONDS", gt=0,
+    )
+    # Background SELECT 1 probe: regular interval, interval after a failure, and per-probe timeout.
+    probe_interval_seconds: float = Field(
+        default=30.0, validation_alias="SIGNOZ_MCP_PROBE_INTERVAL_SECONDS", gt=0,
+    )
+    probe_retry_seconds: float = Field(
+        default=5.0, validation_alias="SIGNOZ_MCP_PROBE_RETRY_SECONDS", gt=0,
+    )
+    probe_timeout_seconds: float = Field(
+        default=5.0, validation_alias="SIGNOZ_MCP_PROBE_TIMEOUT_SECONDS", gt=0,
+    )
+    # Consecutive upstream failures that open the circuit; 0 never opens it.
+    breaker_failures: int = Field(default=3, validation_alias="SIGNOZ_MCP_BREAKER_FAILURES", ge=0)
+    # Ask ClickHouse to enforce the query time limit server-side as well.
+    server_side_limit: bool = Field(default=False, validation_alias="SIGNOZ_MCP_SERVER_SIDE_LIMIT")
     cache_ttl_seconds: float = Field(default=300.0, validation_alias="SIGNOZ_MCP_CACHE_TTL_SECONDS")
     cache_max_entries: int = Field(default=128, validation_alias="SIGNOZ_MCP_CACHE_MAX_ENTRIES")
     cache_max_entry_bytes: int = Field(
@@ -58,12 +78,11 @@ class Settings(BaseSettings):
         validation_alias="SIGNOZ_MCP_CHUNK_THRESHOLD_HOURS",
     )
     chunk_hours: float = Field(default=24.0, validation_alias="SIGNOZ_MCP_CHUNK_HOURS")
-    chunk_concurrency: int = Field(default=2, validation_alias="SIGNOZ_MCP_CHUNK_CONCURRENCY")
+    chunk_concurrency: int = Field(default=4, validation_alias="SIGNOZ_MCP_CHUNK_CONCURRENCY")
     chunk_row_limit: int = Field(default=10000, validation_alias="SIGNOZ_MCP_CHUNK_ROW_LIMIT")
-    # Kept below the 60s proxy read timeout in front of the legacy route, so a
-    # long aggregation returns its partial result instead of a gateway 504.
+    # Total budget for event-stream callers; plain JSON callers use plain_total_timeout_seconds.
     total_timeout_seconds: float = Field(
-        default=50.0,
+        default=180.0,
         validation_alias="SIGNOZ_MCP_TOTAL_TIMEOUT_SECONDS",
     )
     # Adds ts_bucket_start predicates (SigNoz logs v2 / traces v3 primary key)

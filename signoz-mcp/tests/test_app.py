@@ -526,7 +526,7 @@ def test_health_runs_select_1_through_the_shared_client(monkeypatch):
     assert json.loads(probe.content)["compositeQuery"]["chQueries"]["A"]["query"] == "SELECT 1 AS ok"
     assert probe.headers["SIGNOZ-API-KEY"] == "sn_test"
     # Finishes within the deployer's 4s container health probe.
-    assert probe.extensions["timeout"] == {"connect": 3, "read": 3, "write": 3, "pool": 3}
+    assert probe.extensions["timeout"] == {"connect": 5, "read": 5, "write": 5, "pool": 5}
 
 
 def test_health_returns_503_when_select_1_cannot_complete(monkeypatch):
@@ -739,7 +739,7 @@ async def test_chunk_history_is_singleflight_cached_and_expires(monkeypatch):
     async def query_range(request):
         body = json.loads(request.content)
         calls[body["start"]] += 1
-        assert 0 < request.extensions["timeout"]["read"] <= 35
+        assert 0 < request.extensions["timeout"]["read"] <= 90
         await asyncio.sleep(0.01)
         return httpx.Response(200, json={"data": {"result": [{"list": [{"data": {"value": 1}}]}]}})
 

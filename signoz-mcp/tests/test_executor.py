@@ -330,8 +330,8 @@ async def test_chunk_runner_exception_is_reported_not_treated_as_budget_timeout(
     assert "query exploded" in payload["error"]
 
 
-def test_deployed_budgets_return_before_a_60s_proxy_timeout():
-    """The legacy route's proxy may cut responses at 60s; partial results must beat it."""
+def test_deployed_budgets_keep_plain_callers_under_the_60s_proxy_timeout():
+    """The legacy route's proxy may cut responses at 60s; plain JSON callers must beat it."""
     import json
     from pathlib import Path
 
@@ -339,7 +339,9 @@ def test_deployed_budgets_return_before_a_60s_proxy_timeout():
         "environment"
     ]
     settings = Settings(SIGNOZ_MCP_API_KEY="x" * 32, **env)
-    assert settings.timeout_seconds <= settings.total_timeout_seconds < 60
+    assert settings.plain_total_timeout_seconds < 60
+    assert settings.heartbeat_seconds < 60
+    assert (settings.max_concurrent_runs, settings.timeout_seconds, settings.total_timeout_seconds) == (8, 90, 180)
 
 
 @pytest.mark.parametrize("tool", ["signoz_search_logs", "signoz_search_traces"])

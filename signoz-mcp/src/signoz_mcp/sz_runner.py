@@ -213,6 +213,6 @@ async def probe_sig_noz(settings: Settings, *, client: RebuildingClient) -> dict
         client=client,
         url=settings.signoz_url or DEFAULT_URL,
         api_key=settings.signoz_api_key.strip(),
-        timeout=settings.health_timeout_seconds,
+        timeout=settings.probe_timeout_seconds,
         pool_timeout=settings.pool_timeout_seconds,
     )
