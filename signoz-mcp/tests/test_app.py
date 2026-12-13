@@ -1161,3 +1161,149 @@ async def test_full_queue_reaches_the_caller_as_sz_busy(monkeypatch):
     codes = [result.get("code") for result in results]
     # str(None) sorts before "SZ_BUSY"; None is the call that succeeded.
     assert sorted(codes, key=str) == [None, "SZ_BUSY"]
+
+
+# ---- transport: budgets, event streams, shared flights ------------------------
+
+STREAM_ACCEPT = "application/json, text/event-stream"
+
+
+async def _post_sz(client: httpx.AsyncClient, accept: str, args: list[str]) -> httpx.Response:
+    return await client.post(
+        "/mcp",
+        headers={**AUTH_HEADER, "Accept": accept},
+        json={
+            "jsonrpc": "2.0", "id": "t-1", "method": "tools/call",
+            "params": {"name": "sz_run", "arguments": {"args": args}},
+        },
+    )
+
+
+@pytest.mark.parametrize(("accept", "expected"), [(STREAM_ACCEPT, 90), ("application/json", 50)])
+async def test_budget_depends_on_whether_the_caller_accepts_an_event_stream(monkeypatch, accept, expected):
+    app = _app(monkeypatch, cache_ttl_seconds="0")
+    observed = []
+
+    async def fake_run_sz(args, settings, **kwargs):
+        observed.append(kwargs["timeout"])
+        return {"success": True, "data": []}
+
+    monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run_sz)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await _post_sz(client, accept, ["query", "SELECT 1"])
+
+    assert response.status_code == 200
+    (observed_timeout,) = observed
+    assert expected - 1 < observed_timeout <= expected
+
+
+async def test_long_tool_call_streams_the_same_result_as_the_json_path(monkeypatch):
+    monkeypatch.setenv("SIGNOZ_MCP_HEARTBEAT_SECONDS", "0.05")
+    app = _app(monkeypatch, cache_ttl_seconds="0")
+
+    async def fake_run_sz(args, settings, **kwargs):
+        await asyncio.sleep(0.15)
+        return {"success": True, "data": [{"text": "中文"}]}
+
+    monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run_sz)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        sse = await _post_sz(client, STREAM_ACCEPT, ["query", "SELECT 1"])
+        plain = await _post_sz(client, "application/json", ["query", "SELECT 1"])
+
+    assert sse.status_code == 200 and sse.headers["content-type"].startswith("text/event-stream")
+    assert ": ping\n\n" in sse.text
+    data_lines = [line[len("data: "):] for line in sse.text.split("\n") if line.startswith("data: ")]
+    sse_final_message = json.loads(data_lines[-1])
+    assert plain.headers["content-type"].startswith("application/json")
+    json_response = plain.json()
+    assert sse_final_message["id"] == json_response["id"] == "t-1"
+    assert sse_final_message["result"]["structuredContent"] == json_response["result"]["structuredContent"]
+
+
+async def _joined_flight(monkeypatch, joiner_seconds: float):
+    """Start a query with a long deadline, then join it with a short one; return the pieces."""
+    from signoz_mcp.app import _QueryRuntime
+    from signoz_mcp.settings import Settings
+
+    runtime = _QueryRuntime()
+    settings = Settings()
+    release = asyncio.Event()
+    started = asyncio.Event()
+    flight_cancelled = asyncio.Event()
+    calls = 0
+
+    async def fake_run(args, settings, **kwargs):
+        nonlocal calls
+        calls += 1
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            flight_cancelled.set()
+            raise
+        return {"success": True, "data": ["shared"]}
+
+    monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run)
+    first = asyncio.create_task(runtime.run(["query", "SELECT 1"], settings, deadline=_deadline(30)))
+    await started.wait()
+    joined_at = time.monotonic()
+    try:
+        second = await asyncio.wait_for(
+            runtime.run(["query", "SELECT 1"], settings, deadline=_deadline(joiner_seconds)), timeout=3,
+        )
+    except TimeoutError:
+        release.set()
+        await first
+        raise
+    waited = time.monotonic() - joined_at
+    return first, second, waited, release, flight_cancelled, lambda: calls
+
+
+async def test_a_joiner_waits_no_longer_than_its_own_deadline(monkeypatch):
+    first, second, waited, release, _, calls = await _joined_flight(monkeypatch, 1.2)
+    assert waited < 1.5
+    assert second == {"success": False, "code": "SZ_TIMEOUT", "error": "sz timed out after 1.2s"}
+    assert not first.done()
+    release.set()
+    assert await first == {"success": True, "data": ["shared"]}
+    assert calls() == 1
+
+
+async def test_a_timed_out_joiner_does_not_cancel_the_flight(monkeypatch):
+    first, second, _, release, flight_cancelled, _ = await _joined_flight(monkeypatch, 0.2)
+    assert second["code"] == "SZ_TIMEOUT"
+    await asyncio.sleep(0.05)
+    assert not flight_cancelled.is_set() and not first.done()
+    release.set()
+    assert (await first)["success"] is True
+    assert not flight_cancelled.is_set()
+
+
+async def test_a_joining_piece_reports_total_timeout(monkeypatch):
+    from signoz_mcp.app import _QueryRuntime
+    from signoz_mcp.settings import Settings
+
+    runtime = _QueryRuntime()
+    settings = Settings()
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def fake_run(args, settings, **kwargs):
+        started.set()
+        await release.wait()
+        return {"success": True, "data": []}
+
+    monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run)
+    args = ["query", "SELECT 1"]
+    first = asyncio.create_task(runtime.run(args, settings, deadline=_deadline(30), historical=True, kind="piece"))
+    await started.wait()
+    try:
+        second = await asyncio.wait_for(
+            runtime.run(args, settings, deadline=_deadline(0.2), historical=True, kind="piece"), timeout=3,
+        )
+    finally:
+        release.set()
+    await first
+    assert second == {"success": False, "code": "SZ_TOTAL_TIMEOUT", "error": "No time left to query SigNoz"}

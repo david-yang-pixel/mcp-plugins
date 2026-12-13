@@ -75,6 +75,7 @@ def emit_tool_audit(
     payload: dict[str, Any] | None,
     response_text: str | None,
     exception: BaseException | None = None,
+    queue_ms: int = 0,
 ) -> None:
     """Write one audit line. Never raises: auditing must not break a tool call."""
     try:
@@ -96,6 +97,7 @@ def emit_tool_audit(
             "outcome": "success" if success else "failed",
             "error": error,
             "response_chars": len(response_text) if isinstance(response_text, str) else 0,
+            "queue_ms": queue_ms,
             "args": summarize_arguments(tool_name, arguments),
         }, ensure_ascii=False))
     except Exception:  # noqa: BLE001 - auditing is best effort by design

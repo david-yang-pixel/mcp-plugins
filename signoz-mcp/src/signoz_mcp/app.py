@@ -23,6 +23,7 @@ from .settings import Settings, get_settings
 from .structured_tools import STRUCTURED_TOOLS, build_structured_plan
 from .sz_commands import help_payload, sz_run_description
 from .sz_runner import create_http_client, probe_sig_noz, run_sz
+from .transport import accepts_event_stream, read_progress_token, respond
 from .upstream import Prober, UpstreamState
 
 
@@ -161,12 +162,21 @@ class _QueryRuntime:
             return copy.deepcopy(await query())
 
         flight = self.in_flight.get(key)
+        joined = flight is not None
         if flight is None:
             flight = _InFlight(asyncio.create_task(query()))
             self.in_flight[key] = flight
         flight.waiters += 1
         try:
-            return copy.deepcopy(await asyncio.shield(flight.task))
+            if not joined:
+                # The flight already runs under this caller's deadline.
+                return copy.deepcopy(await asyncio.shield(flight.task))
+            # A joiner may have a shorter budget than the flight's creator.
+            try:
+                payload = await asyncio.wait_for(asyncio.shield(flight.task), timeout=deadline.remaining)
+            except TimeoutError:
+                return _deadline_payload(deadline, kind)
+            return copy.deepcopy(payload)
         finally:
             flight.waiters -= 1
             if flight.waiters == 0:
@@ -174,6 +184,12 @@ class _QueryRuntime:
                 if not flight.task.done():
                     flight.task.cancel()
                     await asyncio.gather(flight.task, return_exceptions=True)
+
+
+def _deadline_payload(deadline: Deadline, kind: QueryKind) -> dict[str, Any]:
+    if kind == "piece":
+        return {"success": False, "code": "SZ_TOTAL_TIMEOUT", "error": "No time left to query SigNoz"}
+    return {"success": False, "code": "SZ_TIMEOUT", "error": f"sz timed out after {deadline.seconds:g}s"}
 
 
 def _check_auth(
@@ -456,45 +472,57 @@ def create_app() -> FastAPI:
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
         started = time.monotonic()
-        deadline = Deadline(settings.plain_total_timeout_seconds)
-        payload: dict[str, Any] | None = None
-        response: dict[str, Any] | None = None
-        failure: BaseException | None = None
-        try:
+        stream = accepts_event_stream(request)
+        deadline = Deadline(
+            settings.total_timeout_seconds if stream else settings.plain_total_timeout_seconds,
+        )
+
+        async def call_tool() -> dict[str, Any]:
+            payload: dict[str, Any] | None = None
+            response: dict[str, Any] | None = None
+            failure: BaseException | None = None
             try:
-                if not isinstance(arguments, dict):
-                    raise ValueError("arguments must be an object")
-                if tool_name == "sz_run":
-                    args = arguments.get("args")
-                    payload = help_payload(args)
-                    if payload is None:
-                        payload = await runtime.run(args, settings, deadline=deadline)
-                else:
-                    plan = build_structured_plan(str(tool_name or ""), arguments, settings=settings)
-                    payload = await execute_plan(
-                        plan, settings, deadline=deadline,
-                        run_single=lambda a, s: runtime.run(a, s, deadline=deadline, kind="tool"),
-                        run_chunk=lambda a, s, *, remaining, historical: runtime.run(
-                            a, s, deadline=deadline, historical=historical, kind="piece"),
-                    )
-            except ValueError as e:
-                payload = {"success": False, "code": "BAD_ARGUMENTS", "error": str(e)}
-            payload.pop("retryable", None)
-            response = _tool_result(request_id, payload)
-            return response
-        except BaseException as exc:
-            failure = exc
-            raise
-        finally:
-            emit_tool_audit(
-                tool=tool_name if isinstance(tool_name, str) else "",
-                known_tools=KNOWN_TOOLS,
-                arguments=arguments,
-                started=started,
-                payload=payload,
-                response_text=_response_text(response),
-                exception=failure,
-            )
+                try:
+                    if not isinstance(arguments, dict):
+                        raise ValueError("arguments must be an object")
+                    if tool_name == "sz_run":
+                        args = arguments.get("args")
+                        payload = help_payload(args)
+                        if payload is None:
+                            payload = await runtime.run(args, settings, deadline=deadline)
+                    else:
+                        plan = build_structured_plan(str(tool_name or ""), arguments, settings=settings)
+                        payload = await execute_plan(
+                            plan, settings, deadline=deadline,
+                            run_single=lambda a, s: runtime.run(a, s, deadline=deadline, kind="tool"),
+                            run_chunk=lambda a, s, *, remaining, historical: runtime.run(
+                                a, s, deadline=deadline, historical=historical, kind="piece"),
+                        )
+                except ValueError as e:
+                    payload = {"success": False, "code": "BAD_ARGUMENTS", "error": str(e)}
+                payload.pop("retryable", None)
+                response = _tool_result(request_id, payload)
+                return response
+            except BaseException as exc:
+                failure = exc
+                raise
+            finally:
+                emit_tool_audit(
+                    tool=tool_name if isinstance(tool_name, str) else "",
+                    known_tools=KNOWN_TOOLS,
+                    arguments=arguments,
+                    started=started,
+                    payload=payload,
+                    response_text=_response_text(response),
+                    exception=failure,
+                    queue_ms=int(deadline.queue_seconds * 1000),
+                )
+
+        return await respond(
+            request, call_tool, request_id=request_id,
+            heartbeat_seconds=settings.heartbeat_seconds, stream=stream,
+            progress_token=read_progress_token(params),
+        )
 
     return app
 

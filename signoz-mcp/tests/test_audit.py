@@ -62,7 +62,9 @@ def test_successful_sz_run_emits_one_audit_line(monkeypatch, audit_caplog):
     result = _call(client, "sz_run", {"args": ["query", sql, "--hours", "3"]})
 
     [line] = _audit_lines(audit_caplog)
-    assert set(line) == {"time", "tool", "duration_ms", "outcome", "error", "response_chars", "args"}
+    assert set(line) == {
+        "time", "tool", "duration_ms", "outcome", "error", "response_chars", "queue_ms", "args",
+    }
     assert TIME_FORMAT.fullmatch(line["time"])
     assert line["tool"] == "sz_run"
     assert isinstance(line["duration_ms"], int) and line["duration_ms"] >= 0
@@ -158,6 +160,69 @@ def test_unknown_tool_name_is_not_echoed(monkeypatch, audit_caplog):
     assert line["error"] == "BAD_ARGUMENTS"
     assert line["args"] == {"keys": ["x"], "values": {}}
     assert "secret" not in audit_caplog.records[-1].getMessage()
+
+
+def test_audit_line_reports_queue_time(monkeypatch, audit_caplog):
+    client = TestClient(_app(monkeypatch))
+
+    async def fake_run_sz(args, settings, **kwargs):
+        return {"success": True, "data": []}
+
+    monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run_sz)
+    _call(client, "sz_run", {"args": ["query", "SELECT 1"]})
+    [line] = _audit_lines(audit_caplog)
+    assert isinstance(line["queue_ms"], int) and line["queue_ms"] >= 0
+    assert list(line)[list(line).index("response_chars") + 1] == "queue_ms"
+
+
+async def test_a_call_cancelled_by_a_disconnect_is_audited_once(monkeypatch, audit_caplog):
+    import asyncio
+
+    app = _app(monkeypatch)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def fake_run_sz(args, settings, **kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr("signoz_mcp.app.run_sz", fake_run_sz)
+    body = json.dumps({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "sz_run", "arguments": {"args": ["query", "SELECT 1"]}},
+    }).encode()
+    body_sent = False
+    sent = []
+
+    async def receive():
+        nonlocal body_sent
+        if not body_sent:
+            body_sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await started.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "POST", "scheme": "http", "path": "/mcp", "raw_path": b"/mcp", "root_path": "",
+        "query_string": b"", "server": ("test", 80), "client": ("client", 1234),
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"authorization", AUTH_HEADER["Authorization"].encode()),
+        ],
+    }
+    await asyncio.wait_for(app(scope, receive, send), timeout=2)
+    assert cancelled.is_set()
+    assert sent[0]["status"] == 499
+    [line] = _audit_lines(audit_caplog)
+    assert (line["outcome"], line["error"]) == ("failed", "CANCELLED")
 
 
 def test_non_tool_methods_do_not_emit_audit(monkeypatch, audit_caplog):
