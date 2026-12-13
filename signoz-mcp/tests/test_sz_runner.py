@@ -154,3 +154,36 @@ async def test_raw_query_with_leading_comment_reaches_sig_noz():
 
     async with _signoz(query_range) as client:
         assert (await run_sz(["query", sql, "--hours", "1"], SETTINGS, client=client))["success"]
+
+
+async def test_gateway_timeout_is_a_query_timeout_that_is_not_retried():
+    async with _signoz(lambda req: httpx.Response(504, text="<html>gateway timeout</html>")) as client:
+        result = await run_sz(["query", "SELECT 1"], SETTINGS, client=client)
+    assert result["code"] == "SZ_TIMEOUT" and "504" in result["error"] and "retryable" not in result
+
+
+async def test_signoz_error_body_on_5xx_is_not_a_gateway_failure():
+    body = {"status": "error", "errorType": "internal", "error": "Memory limit exceeded"}
+    async with _signoz(lambda req: httpx.Response(500, json=body)) as client:
+        result = await run_sz(["query", "SELECT 1"], SETTINGS, client=client)
+    assert result["code"] == "SZ_NONZERO" and "Memory limit exceeded" in result["error"]
+    assert "retryable" not in result
+
+
+async def test_html_with_status_200_is_bad_json():
+    async with _signoz(lambda req: httpx.Response(200, text="<html>challenge</html>")) as client:
+        result = await run_sz(["query", "SELECT 1"], SETTINGS, client=client)
+    assert result["code"] == "SZ_BAD_JSON"
+
+
+@pytest.mark.parametrize(("timeout", "header"), [(8, "8"), (8.2, "9")])
+async def test_query_requests_carry_the_timeout_header(timeout, header):
+    seen = []
+
+    def query_range(request):
+        seen.append(request.headers["timeout"])
+        return httpx.Response(200, json={"data": {"result": []}})
+
+    async with _signoz(query_range) as client:
+        await run_sz(["query", "SELECT 1"], SETTINGS, client=client, timeout=timeout)
+    assert seen == [header]

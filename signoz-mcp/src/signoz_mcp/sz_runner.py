@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 from collections.abc import Iterator
 from typing import Any
@@ -11,6 +12,7 @@ from .http_client import RebuildingClient
 from .settings import Settings
 from .sz_commands import ALLOWED_COMMANDS, help_payload
 from .sz_query import DEFAULT_URL, Query, build_parser, build_query, time_window
+from .upstream import classify_response
 
 
 _ALLOWED_COMMANDS = ALLOWED_COMMANDS
@@ -126,7 +128,7 @@ async def query_sig_noz(
             async with asyncio.timeout(timeout):
                 response = await http.post(
                     f"{url.rstrip('/')}/api/v4/query_range",
-                    headers={"SIGNOZ-API-KEY": api_key},
+                    headers={"SIGNOZ-API-KEY": api_key, "timeout": str(math.ceil(timeout))},
                     json={
                         "start": query.start_ms,
                         "end": query.end_ms,
@@ -161,10 +163,13 @@ async def query_sig_noz(
             return _failure("SZ_NONZERO", "SIGNOZ_URL is invalid")
         client.record(http, timed_out=False)
 
-    if not response.is_success:
+    kind = classify_response(response)
+    if kind == "timeout":
+        return _failure("SZ_TIMEOUT", f"SigNoz timed out the query (HTTP {response.status_code})")
+    if kind in ("rejected", "gateway") and not response.is_success:
         return _failure(
             "SZ_NONZERO", f"HTTP {response.status_code} from SigNoz: {response.text[:1500]}",
-            retryable=response.is_server_error,
+            retryable=kind == "gateway",
         )
     try:
         data = response.json()
