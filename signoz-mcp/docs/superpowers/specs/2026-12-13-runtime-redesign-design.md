@@ -55,7 +55,10 @@
 - **SigNoz 前面有 Cloudflare Access**：单条请求约 100 秒无响应会被切断。这是 Cloudflare 默认值，实际设置未确认。所以单条查询上限定为 90 秒。
 - **Docker 健康检查由部署器生成**：每 30 秒在容器内请求 `/health`，4 秒超时，响应必须是 JSON 且 `ok` 不为 `false`，连续 3 次失败标记 unhealthy。部署器在替换容器前也会对旧容器检查 `/health`。
 - **镜像冒烟测试只有合成的 MCP 密钥**，没有 `SIGNOZ_API_KEY`，此时 `/health` 必须返回正常。
-- **调用方**：`source-mcp` 通过本机 `http://127.0.0.1:8098/mcp` 调用 `sz_run`，自身超时 35 秒，依赖 `{"success": true, "data": [...]}` 格式。Zendesk SaaS Agent 和 OpenConnector 经公网入口调用，它们的超时设置未知。
+- **调用方**：
+  - `source-mcp` 通过本机 `http://127.0.0.1:8098/mcp` 调用 `sz_run`，依赖 `{"success": true, "data": [...]}` 格式。它发送 `Accept: application/json, text/event-stream`，并且能解析事件流响应（`source-mcp/src/source_mcp/runtime.py` 的 `_load_json_or_sse`）。它自身约 40 秒超时，所以会先于 180 秒预算断开，断开后调用被取消。
+  - Zendesk SaaS Agent 和 OpenConnector 经公网入口调用，它们的超时设置未知。
+- **单条查询从未部署过 60 秒以上**：`4a0dd05` 之前是 60 秒，之后是 45 秒，CLI 写死 60 秒。一条查询能否经 SigNoz 跑过 60 秒没有验证过（见第 10 节）。
 - 运行环境不变：Python 3.12、FastAPI、httpx、单进程单事件循环、host 网络、端口 8098。
 - 仓库规范（`AGENTS.md`）：业务代码改动要通过 `uv run --locked pytest -q`、镜像构建和冒烟测试；依赖不变则不动 `uv.lock`。
 
@@ -118,33 +121,42 @@ tools/call 进来
 
 ### 5.5 上游状态：结果分类、client 重建、熔断
 
-每次 SigNoz 请求（查询和探测）的结果归为以下一类：
+每次 SigNoz 请求（查询和探测）的结果归为以下一类。
 
-| 类别 | 含义 | SigNoz 是否存活 |
-|---|---|---|
-| `ok` | 2xx 且响应有效 | 是 |
-| `rejected` | 4xx、SigNoz 返回查询错误、响应不是有效 JSON | 是 |
-| `timeout` | 连接、读、写超时，或被截止时间切断 | 未知 |
-| `pool_timeout` | 等不到空闲连接 | 未知 |
-| `unreachable` | 连接被拒、DNS 失败、连接中断 | 否 |
-| `gateway` | 5xx，或 3xx 跳转（例如 Cloudflare Access 登录页） | 否 |
+【我的判断】分类看“是谁回答的”，不只看状态码。响应体是 SigNoz 格式的 JSON（带 `status` 字段）就算 SigNoz 自己的回答，不论状态码是多少。这样慢查询和写错的 SQL 不会被当成 SigNoz 不可用。
 
-**client 重建**（保持 PR #54 的行为）：同一个 client 连续 3 次 `timeout` 或 `pool_timeout` 后换新 client；旧 client 上的请求跑完再关闭；任何 HTTP 响应清零计数。
+| 类别 | 判定 | SigNoz 是否存活 | 对外错误码 |
+|---|---|---|---|
+| `ok` | 2xx 且结果有效 | 是 | 成功 |
+| `rejected` | SigNoz 格式的错误响应（任何状态码，例如 SQL 写错、内存超限）；其他 4xx；2xx 但内容不是有效 JSON | 是 | `SZ_NONZERO` / `SZ_BAD_JSON` |
+| `timeout` | 客户端的连接、读、写超时，或被截止时间切断；HTTP 504、524、408；SigNoz 错误响应的 `errorType` 为 `timeout` 或 `canceled` | 未知 | `SZ_TIMEOUT` |
+| `pool_timeout` | 等不到空闲连接 | 未知 | `SZ_POOL_TIMEOUT` |
+| `unreachable` | 连接被拒、DNS 失败、连接中断 | 否 | `SZ_NONZERO` |
+| `gateway` | 不带 SigNoz 格式响应体的其他 5xx（例如 Cloudflare 的 502、52x 页面）；3xx 跳转（例如 Cloudflare Access 登录页） | 否 | `SZ_NONZERO` |
+
+- `errorType` 的取值按 SigNoz 的错误类型命名，没有在生产验证过。匹配不上时按 `rejected` 处理。
+- 重试（见 5.3）只针对 `unreachable`、`gateway`、`pool_timeout` 和连接超时。HTTP 504、524、408 属于 `timeout`，不重试。
+
+**`timeout` 请求头**【我的判断】：每条查询请求带请求头 `timeout: <单条查询超时，向上取整的秒数>`。据我了解 SigNoz 的查询服务默认只允许请求跑 60 秒，可以用这个请求头调高；这一点在本仓库无法验证。SigNoz 不认识这个头就会忽略，没有副作用。
+
+**client 重建**（保持 PR #54 的行为）：同一个 client 连续 3 次 `timeout` 或 `pool_timeout` 后换新 client；旧 client 上的请求跑完再关闭；任何 HTTP 响应清零计数。这里的 `timeout` 只算客户端自己的超时，不算 HTTP 504、524、408（它们是收到了响应）。
 
 **熔断**：
 
 - 计入的失败：探测的任何非 `rejected` 失败；查询的 `unreachable`、`gateway`、`pool_timeout` 和连接超时。
-- 查询的读超时不计入，也不清零。慢查询不等于 SigNoz 不可用。
-- 任何 `ok` 或 `rejected`（来自探测或查询）清零并关闭熔断。
+- 查询的 `timeout`（读超时、504、524、408）不计入，也不清零。慢查询不等于 SigNoz 不可用。
 - 连续计入 `SIGNOZ_MCP_BREAKER_FAILURES`（3）次后打开。设为 0 表示禁用熔断。
-- 打开期间：新提交和仍在排队的查询立即返回 `SZ_UNAVAILABLE`；已经在执行的查询跑到自己的超时为止。
-- 只由探测来恢复：探测成功一次即关闭。
+- 打开期间：
+  - 新提交和仍在排队的查询立即返回 `SZ_UNAVAILABLE`，不放行任何试探性查询；
+  - 已经在执行的查询跑到自己的超时为止。
+- 【我的判断】关闭：任何 `ok` 或 `rejected` 都清零并关闭熔断，不论来自探测，还是来自打开时已在执行的查询。
+- 【我的判断】打开的那一刻立即触发一次探测，之后按 `SIGNOZ_MCP_PROBE_RETRY_SECONDS` 的间隔探测，直到关闭。这样误触发或瞬时故障后，恢复只需要一次探测往返。
 
 ### 5.6 后台探测、`/health`、`/ready`
 
 **后台探测**
 
-- 服务启动时开始，立即执行一次，之后每 `SIGNOZ_MCP_PROBE_INTERVAL_SECONDS`（30）一次；上一次失败时改为每 `SIGNOZ_MCP_PROBE_RETRY_SECONDS`（5）一次。
+- 服务启动时开始，立即执行一次，之后每 `SIGNOZ_MCP_PROBE_INTERVAL_SECONDS`（30）一次；上一次探测失败或熔断处于打开状态时，改为每 `SIGNOZ_MCP_PROBE_RETRY_SECONDS`（5）一次。熔断打开时立即补一次探测。
 - 用共享 client 执行 `SELECT 1 AS ok`，超时 `SIGNOZ_MCP_PROBE_TIMEOUT_SECONDS`（5）。
 - 不经过调度器。连接池大小为 `SIGNOZ_MCP_MAX_CONCURRENT_RUNS + 1`，多出的一个留给探测。
 - 探测结果计入 client 重建和熔断。
@@ -246,7 +258,9 @@ tools/call 进来
   - 截止时间贯穿排队和执行；排队等到截止时间；剩余不足 1 秒不发起；
   - 队满立即 `SZ_BUSY`；取消等待者不泄漏名额；先进先出；
   - 断开取消（JSON 路径和心跳路径）；共享查询只在最后一个等待者离开时取消；
-  - 结果分类；熔断的打开、快速失败、探测恢复；查询读超时不触发熔断；
+  - 结果分类：504、524、408 记为 `timeout` 且不重试、不计入熔断；带 SigNoz 错误体的 5xx 记为 `rejected`；不带的 5xx 和 3xx 记为 `gateway`；
+  - 查询请求带 `timeout` 请求头；
+  - 熔断的打开、快速失败；打开时立即探测；探测成功关闭；打开时已在执行的查询返回响应也能关闭；查询读超时不触发熔断；
   - 探测循环遇到异常不退出；
   - `/health` 在 SigNoz 卡住、拒绝连接、返回 302 时都保持 200 且立即返回；`/ready` 相应变化；
   - 心跳：15 秒内完成返回普通 JSON；超过后切换为事件流；带 `progressToken` 时发进度通知；最终消息与 JSON 路径一致；
@@ -260,7 +274,10 @@ tools/call 进来
 
 - 部署器替换前会检查旧容器的 `/health`。线上当前版本的 `/health` 依赖 SigNoz，所以要在 SigNoz 可用时部署，否则会在预检阶段被拒绝。
 - 上线后检查：`/ready` 返回 200；公网入口正确密钥的工具发现和错误密钥拒绝；用一次超过 60 秒的长聚合验证心跳确实穿过了公网入口。
-- 之后再验证并决定是否打开 `SIGNOZ_MCP_SERVER_SIDE_LIMIT`。
+- 用一条约 75 秒的查询同时验证两件事：`sz_run ["query", "SELECT sleepEachRow(3) FROM numbers(25) SETTINGS max_block_size = 1"]`。
+  - 约 75 秒后成功：单条查询能跑过 60 秒，并且 SigNoz 会传递 `SETTINGS`，可以打开 `SIGNOZ_MCP_SERVER_SIDE_LIMIT`。
+  - 约 60 秒处失败：SigNoz 一侧还有 60 秒限制，把 `SIGNOZ_MCP_TIMEOUT_SECONDS` 调回 55。
+  - 立即报“睡眠时间超限”：SigNoz 没有传递 `SETTINGS`，`SIGNOZ_MCP_SERVER_SIDE_LIMIT` 保持关闭；单条查询能否过 60 秒需要换别的慢查询再验证。
 - 监控脚本无需改动：`/health` 不再因 SigNoz 故障变为 unhealthy。如果希望 SigNoz 不可用时收到通知但不重启，可以让它另外检查 `/ready`。
 
 ## 9. 留给实现者决定的
@@ -280,3 +297,4 @@ tools/call 进来
 3. ClickHouse 能否承受 8 个并发查询。
 4. 旧 Nginx 路由是否尊重 `X-Accel-Buffering: no`（Nginx 默认尊重）。
 5. SigNoz 是否原样传递 `SETTINGS max_execution_time`。
+6. 单条查询能否经 SigNoz 跑过 60 秒，以及 `timeout` 请求头是否生效。如果不能，90 秒的上限实际只有 60 秒，需要把 `SIGNOZ_MCP_TIMEOUT_SECONDS` 调回 55。验证方法见第 8 节。
