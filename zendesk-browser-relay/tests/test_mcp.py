@@ -1,3 +1,5 @@
+import json
+
 from fastapi.testclient import TestClient
 
 from zendesk_browser_relay.customer_reply import CUSTOMER_REPLY_FOOTER
@@ -737,3 +739,49 @@ def test_mcp_relay_exception_does_not_cancel_the_superseding_worker(
     assert superseding["run_token"] != claim["run_token"]
     assert superseding["should_process"] is True
     assert superseding["customer_last_message_id"] == "message-refund"
+
+
+def _text_summary_and_json(result):
+    text = result["content"][0]["text"]
+    summary, _, payload = text.partition("\n")
+    return summary, json.loads(payload)
+
+
+def test_mcp_claim_text_carries_full_result_json(monkeypatch, tmp_path):
+    # Clients that read only the text block (e.g. the Claude app) need run_token.
+    client, _ = _client(monkeypatch, tmp_path)
+
+    result = _call_tool(
+        client,
+        "claim_zendesk_ticket_run",
+        {
+            "ticket_id": 6013,
+            "event_id": "message-1",
+            "customer_last_message_id": "message-1",
+            "customer_message_count": 1,
+        },
+    )["result"]
+
+    summary, payload = _text_summary_and_json(result)
+    assert summary == "Ticket #6013 generation 1: claimed"
+    assert payload == result["structuredContent"]
+    assert payload["run_token"]
+
+
+def test_mcp_check_text_carries_full_result_json(monkeypatch, tmp_path):
+    client, _ = _client(monkeypatch, tmp_path)
+
+    result = _call_tool(
+        client,
+        "check_zendesk_ticket_run",
+        {
+            "ticket_id": 6013,
+            "run_token": "r" * 32,
+            "customer_last_message_id": "message-1",
+            "customer_message_count": 1,
+        },
+    )["result"]
+
+    summary, payload = _text_summary_and_json(result)
+    assert summary == "Ticket #6013 run check: missing"
+    assert payload == result["structuredContent"]
