@@ -158,6 +158,7 @@ def test_resolve_runtime_ref_preserves_git_transport_errors(monkeypatch, tmp_pat
 
 def test_runtime_telemetry_transport_failure_is_not_an_empty_alias(monkeypatch, mock_signoz_http):
     monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_URL", "https://signoz.invalid/mcp")
+    monkeypatch.setenv("SOURCE_MCP_SIGNOZ_API_KEY", "synthetic-signoz-key")
     settings = Settings()
 
     def fail(request: httpx.Request) -> httpx.Response:

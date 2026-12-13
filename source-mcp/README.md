@@ -14,6 +14,12 @@ uv run --locked source-mcp
 
 使用 Python 3.12。需要 Git；源码仓库缓存位置由 SOURCE_MCP_REPOS_BASE_DIR 配置。
 
+## 运行版本查询
+
+服务直接调用 Dify 原生 SigNoz MCP，通过 `signoz_execute_builder_query` 执行固定的只读聚合查询。查询按部署名、环境、镜像标签分组，将最后一条日志的纳秒时间戳作为字符串传输，避免精度丢失。
+
+将 `SOURCE_MCP_SIGNOZ_MCP_URL` 设为 `https://signoz.dify.dev/mcp`，`SOURCE_MCP_SIGNOZ_API_KEY` 填写有日志查询权限的 SigNoz 原生只读密钥。请求头为 `SIGNOZ-API-KEY`，值不加 Bearer 前缀。首次发布前配置 GitHub Actions Secret `MCP_SOURCE_MCP__SOURCE_MCP_SIGNOZ_API_KEY`。原代理的 Bearer 密钥不能用于原生接口。发布后用 `list_runtime_deployments` 和 `source_runtime_ref` 确认能查到镜像，后者应返回 `source: "signoz"` 且无缓存降级提示。
+
 ## 工具行为要点
 
 - **ref 默认值**：`source_search`、`source_read`、`source_log`、`source_tree` 省略 `ref`（或传 `ref=runtime`）时解析 Dify SaaS 运行时版本，默认环境为 production。返回结果会带 `ref_defaulted: true` 和 `ref_warning`。Enterprise/私有部署必须显式传入客户版本对应的 tag 或锁定提交。
@@ -27,7 +33,7 @@ uv run --locked source-mcp
   - **组件反查**：`SOURCE_MCP_REPO_COMPONENT_DEPLOYMENTS`（JSON：仓库 → deployment 列表）把单仓库的其他组件（如 `dify-marketplace-scheduler`）映射回仓库，只用于 `list_runtime_deployments` 的反查。`dify-knowledge-fs-*-worker` 运行的是 `langgenius/dify-api` 镜像，默认映射回 `dify`，而不是 `knowledge-fs`。
   - **dify-sandbox**：SaaS 生产的代码沙箱运行在 AWS App Runner（saas-deploy `dify-shared-sandbox-config` 的 `CODE_EXECUTION_ENDPOINT`），不在 k8s，也不向 SigNoz 上报日志，无法确定线上版本，请显式传 ref。这类说明由 `SOURCE_MCP_RUNTIME_NOTES` 配置，附在不可用错误中。
 - **工具注解**：除 `refresh_repos` 外，所有工具都在 `tools/list` 中声明 `annotations.readOnlyHint: true`、`destructiveHint: false`。OpenConnector 等客户端据此判断读写；未声明时，`source_tree`、`list_runtime_deployments` 曾被判为 write 并要求确认。`refresh_repos` 会克隆、拉取、deepen/unshallow 服务器上的共享克隆缓存，占用磁盘、CPU 和网络，因此声明 `readOnlyHint: false`（不删除数据，`destructiveHint: false`），调用时需要确认；日常更新由后台定时刷新完成。
-- **list_runtime_deployments**：通过同一 SigNoz `sz_run query` 通道列出最近 `hours`（默认 `SOURCE_MCP_RUNTIME_HOURS`，最大 168）内上报过 `container.image.tag` 的 `k8s.deployment.name`，每行含 `deployment`、`environment`、`image_tag`、`log_count`、`latest_ts`/`latest_at` 和映射到的 `repos`。可选 `name_contains`（仅 `[a-z0-9.-]`）、`environment`（不传则不过滤环境）、`limit`（默认 200，最大 500，超出时 `truncated: true`）。同时返回已配置的 repo→deployment 映射、路径映射、deployment→repo 反查，以及 `configured_without_logs`：只统计名称匹配 `name_contains` 的已配置 deployment；结果被 `limit` 截断时为 `null`（缺席不能说明没有日志）。
+- **list_runtime_deployments**：通过同一 SigNoz 原生接口列出最近 `hours`（默认 `SOURCE_MCP_RUNTIME_HOURS`，最大 168）内上报过 `container.image.tag` 的 `k8s.deployment.name`，每行含 `deployment`、`environment`、`image_tag`、`log_count`、`latest_ts`/`latest_at` 和映射到的 `repos`。可选 `name_contains`（仅 `[a-z0-9.-]`）、`environment`（不传则不过滤环境）、`limit`（默认 200，最大 500，超出时 `truncated: true`）。同时返回已配置的 repo→deployment 映射、路径映射、deployment→repo 反查，以及 `configured_without_logs`：只统计名称匹配 `name_contains` 的已配置 deployment；结果被 `limit` 截断时为 `null`（缺席不能说明没有日志）。
 - **仓库列表**：生产 `deploy/runtime.json` 的 `SOURCE_MCP_REPOS` 共 15 个仓库。marketplace 代码在单仓库 `dify-marketplace`，旧的 `dify-marketplace-backend`、`dify-marketplace-frontend` 仓库已移除（`dify-marketplace-backend` 仍是 `dify-marketplace` 仓库的 deployment 名，出现在 `SOURCE_MCP_RUNTIME_DEPLOYMENTS` 等映射中）。
 - **未配置的仓库**：`UNKNOWN_REPO` 会列出已配置仓库，并说明如何通过 `SOURCE_MCP_REPOS`（langgenius 仓库名，逗号分隔）和 `SOURCE_MCP_REPO_URLS`（非 langgenius 仓库的克隆地址）添加。`SOURCE_MCP_REPO_HINTS`（JSON：名称 → 提示文本，或 `{repo, paths, note}` 列表）为不是独立仓库的模块给出“位于 X 仓库的 Y 路径”的建议；默认包含 `billing`→`dify-billing`，`ops`/`ops-backend`/`ops-web`→`dify-marketplace` 的 `ops/`，`gateway`→`dify-enterprise` 的 `server/cmd/gateway/`、`server/pkg/gateway/`（未确认），`sandbox-gateway`→`dify-enterprise` 的 `server/cmd/sandbox-gateway/`。名称带 `dify-` 前缀时也会匹配去掉前缀的提示。
 - **浅克隆与补取**：读取类工具遇到本地没有的完整 40 位提交 SHA 时，会自动从 origin 按 SHA 拉取，存放在 `refs/source-mcp/commits/<sha>`，不受 `fetch --prune` 影响。缩写 SHA 无法从远端按 ID 拉取，`REF_NOT_FOUND` 会说明仓库是浅克隆，并提示改用完整 SHA 或 `unshallow`。`repo_status`、`source_log` 返回 `shallow`；浅克隆下历史不完整时，`source_log` 会附带 `warning`。

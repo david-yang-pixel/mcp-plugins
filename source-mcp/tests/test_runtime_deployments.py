@@ -112,17 +112,110 @@ def test_runtime_sql_environment_filter():
 
 
 def _signoz_response(rows: list[dict[str, Any]]) -> str:
-    return json.dumps(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "result": {"content": [{"type": "text", "text": json.dumps({"success": True, "data": rows})}]},
+    columns = ["deployment", "environment", "image_tag", "log_count", "latest_ts"]
+    table = {
+        "queryName": "A",
+        "columns": [{"name": name} for name in columns],
+        "data": [[row.get(name) for name in columns] for row in rows],
+    }
+    data = {"status": "success", "data": {"type": "scalar", "data": {"results": [table]}}}
+    return json.dumps({
+        "jsonrpc": "2.0", "id": 1,
+        "result": {"content": [{"type": "text", "text": json.dumps(data)}]},
+    })
+
+
+def test_native_query_resolves_latest_image_using_named_columns(mock_signoz_http):
+    def handler(request):
+        assert request.headers["SIGNOZ-API-KEY"] == "synthetic-signoz-key"
+        assert "authorization" not in request.headers
+        query = json.loads(request.content)["params"]["arguments"]["query"]
+        sql = query["compositeQuery"]["queries"][0]["spec"]["query"]
+        assert "IN ('dify-api-oltp')" in sql and "{start_ns}" not in sql
+        table = {
+            "queryName": "A",
+            "columns": [{"name": k} for k in ("image_tag", "latest_ts", "log_count", "environment", "deployment")],
+            "data": [
+                ["1.0.0", "1793577600000000000", 50, "production", "dify-api-oltp"],
+                ["1.0.1", "1793577600000000001", 1, "production", "dify-api-oltp"],
+            ],
         }
-    )
+        data = {"status": "success", "data": {"type": "scalar", "data": {"results": [table]}}}
+        return httpx.Response(200, json={"result": {"structuredContent": data}})
+
+    mock_signoz_http(handler)
+    settings = Settings(_env_file=None, SOURCE_MCP_SIGNOZ_MCP_URL="https://signoz.invalid/mcp")
+
+    async def resolve():
+        return await runtime.resolve_runtime_ref(
+            repo="dify", deployment="dify-api-oltp", settings=settings, rev_parse_func=_rev_parse_ok,
+        )
+
+    result = anyio.run(resolve)
+    assert result["ref"] == "1.0.1"
+    assert result["source"] == "signoz" and "source_warning" not in result
+
+
+@pytest.mark.parametrize("error", [
+    {"error": {"message": "private-detail"}},
+    {"result": {"isError": True, "structuredContent": {"status": 401, "upstreamMessage": "private-detail"}}},
+    {"result": {"content": [{"text": "private-detail"}]}},
+    {"result": {"structuredContent": {"status": "success", "data": {"type": "scalar", "data": {"results": []}}}}},
+])
+def test_native_errors_are_not_cached_as_empty_results(mock_signoz_http, error):
+    responses = iter([httpx.Response(200, json=error), httpx.Response(200, text=_signoz_response([]))])
+    mock_signoz_http(lambda _: next(responses))
+    settings = Settings(_env_file=None, SOURCE_MCP_SIGNOZ_MCP_URL="https://signoz.invalid/mcp")
+
+    async def exercise():
+        with pytest.raises(SourceError) as exc:
+            await runtime.list_runtime_deployments(settings=settings)
+        assert exc.value.code == "RUNTIME_TELEMETRY_FAILED"
+        assert "private-detail" not in exc.value.message
+        assert (await runtime.list_runtime_deployments(settings=settings))["returned"] == 0
+
+    anyio.run(exercise)
+
+
+@pytest.mark.parametrize("endpoint,key", [
+    ("http://signoz.invalid/mcp", "synthetic-signoz-key"),
+    ("https://signoz.invalid/mcp", ""),
+])
+def test_native_auth_fails_closed_before_sending(monkeypatch, mock_signoz_http, endpoint, key):
+    def unexpected(_request):
+        raise AssertionError("must not use the retired proxy token or send a key over HTTP")
+
+    mock_signoz_http(unexpected)
+    monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_API_KEY", "retired-proxy-token")
+    settings = Settings(_env_file=None, SOURCE_MCP_SIGNOZ_MCP_URL=endpoint, SOURCE_MCP_SIGNOZ_API_KEY=key)
+
+    async def call():
+        await runtime.list_runtime_deployments(settings=settings)
+
+    with pytest.raises(SourceError) as exc:
+        anyio.run(call)
+    assert exc.value.code == "RUNTIME_TELEMETRY_FAILED"
+
+
+def test_native_key_not_sent_to_login_redirect(mock_signoz_http):
+    def handler(request):
+        assert request.url.host == "signoz.invalid"
+        return httpx.Response(302, headers={"Location": "https://login.invalid/"})
+
+    mock_signoz_http(handler)
+    settings = Settings(_env_file=None, SOURCE_MCP_SIGNOZ_MCP_URL="https://signoz.invalid/mcp")
+
+    async def call():
+        async with httpx.AsyncClient(follow_redirects=True) as client:
+            with runtime.use_runtime_cache(runtime.RuntimeCache(client)):
+                await runtime.list_runtime_deployments(settings=settings)
+
+    with pytest.raises(SourceError, match="HTTP 302"):
+        anyio.run(call)
 
 
 def test_list_runtime_deployments_reports_rows_and_mappings(monkeypatch, mock_signoz_http):
-    monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_URL", "http://signoz.invalid")
+    monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_URL", "https://signoz.invalid")
     monkeypatch.delenv("SOURCE_MCP_RUNTIME_DEPLOYMENTS", raising=False)
     monkeypatch.delenv("SOURCE_MCP_RUNTIME_PATH_DEPLOYMENTS", raising=False)
     sent: list[dict[str, Any]] = []
@@ -141,11 +234,17 @@ def test_list_runtime_deployments_reports_rows_and_mappings(monkeypatch, mock_si
             "log_count": 7,
             "latest_ts": 1793577600000000000,
         },
-        {"deployment": "dify-extra", "environment": "production", "image_tag": "x", "log_count": 1},
+        {
+            "deployment": "dify-extra",
+            "environment": "production",
+            "image_tag": "x",
+            "log_count": 1,
+            "latest_ts": "1793577600000000001",
+        },
     ]
 
     def handler(request: httpx.Request) -> httpx.Response:
-        assert str(request.url) == "http://signoz.invalid/mcp"
+        assert str(request.url) == "https://signoz.invalid/mcp"
         sent.append(json.loads(request.content))
         return httpx.Response(200, text=_signoz_response(rows))
 
@@ -158,9 +257,18 @@ def test_list_runtime_deployments_reports_rows_and_mappings(monkeypatch, mock_si
 
     data = anyio.run(call)
 
-    args = sent[0]["params"]["arguments"]["args"]
-    sql = args[1]
-    assert args[2:] == ["--hours", "3"]
+    assert sent[0]["method"] == "tools/call"
+    assert sent[0]["params"]["name"] == "signoz_execute_builder_query"
+    query = sent[0]["params"]["arguments"]["query"]
+    assert query["requestType"] == "scalar"
+    assert query["schemaVersion"] == "v1"
+    assert query["end"] - query["start"] == 3 * 3_600_000
+    item, = query["compositeQuery"]["queries"]
+    assert item["type"] == "clickhouse_sql" and item["spec"]["name"] == "A"
+    sql = item["spec"]["query"]
+    assert f"timestamp >= {query['start'] * 1_000_000}" in sql
+    assert f"timestamp < {query['end'] * 1_000_000}" in sql
+    assert "toString(max(timestamp)) AS latest_ts" in sql
     assert "LIKE '%dify%'" in sql
     assert "deployment.environment'] =" not in sql
     assert "LIMIT 3" in sql
@@ -179,7 +287,7 @@ def test_list_runtime_deployments_reports_rows_and_mappings(monkeypatch, mock_si
 
 
 def test_configured_without_logs_respects_name_filter(monkeypatch, mock_signoz_http):
-    monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_URL", "http://signoz.invalid")
+    monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_URL", "https://signoz.invalid")
     monkeypatch.delenv("SOURCE_MCP_RUNTIME_DEPLOYMENTS", raising=False)
     monkeypatch.delenv("SOURCE_MCP_RUNTIME_PATH_DEPLOYMENTS", raising=False)
     rows = [
@@ -188,6 +296,7 @@ def test_configured_without_logs_respects_name_filter(monkeypatch, mock_signoz_h
             "environment": "production",
             "image_tag": "2.3.2",
             "log_count": 5,
+            "latest_ts": "1793577600000000000",
         },
     ]
     mock_signoz_http(lambda _request: httpx.Response(200, text=_signoz_response(rows)))
@@ -206,12 +315,14 @@ def test_configured_without_logs_respects_name_filter(monkeypatch, mock_signoz_h
 
 
 def test_list_runtime_deployments_filters_environment(monkeypatch, mock_signoz_http):
-    monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_URL", "http://signoz.invalid")
+    monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_URL", "https://signoz.invalid")
     sent: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
-        sent.append(payload["params"]["arguments"]["args"][1])
+        query = payload["params"]["arguments"]["query"]
+        assert query["end"] - query["start"] == 24 * 3_600_000
+        sent.append(query["compositeQuery"]["queries"][0]["spec"]["query"])
         return httpx.Response(200, text=_signoz_response([]))
 
     mock_signoz_http(handler)
@@ -240,7 +351,7 @@ def test_list_runtime_deployments_filters_environment(monkeypatch, mock_signoz_h
     ],
 )
 def test_list_runtime_deployments_validates_inputs(monkeypatch, kwargs):
-    monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_URL", "http://signoz.invalid")
+    monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_URL", "https://signoz.invalid")
 
     async def query(*_args: Any):
         raise AssertionError("must not query SigNoz with invalid input")
@@ -302,13 +413,13 @@ def test_lifespan_reuses_and_closes_http_client(monkeypatch, mock_signoz_http):
     from source_mcp.app import create_app
 
     monkeypatch.setenv("SOURCE_MCP_API_KEY", "synthetic-source-key")
-    monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_URL", "http://signoz.invalid")
-    monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_API_KEY", "synthetic-signoz-key")
+    monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_URL", "https://signoz.invalid")
     requests = []
 
     def handler(request):
         requests.append(request)
-        assert request.headers["Authorization"] == "Bearer synthetic-signoz-key"
+        assert request.headers["SIGNOZ-API-KEY"] == "synthetic-signoz-key"
+        assert "authorization" not in request.headers
         return httpx.Response(200, text="data: " + _signoz_response([]) + "\n\n")
 
     clients = mock_signoz_http(handler)

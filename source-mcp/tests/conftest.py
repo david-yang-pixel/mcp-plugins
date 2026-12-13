@@ -9,7 +9,7 @@ import pytest
 def _isolate_background_refresh(monkeypatch):
     # Tests must never start the background fetch loop or reach the network.
     monkeypatch.setenv("SOURCE_MCP_BACKGROUND_REFRESH_SECONDS", "0")
-    for name in ("SOURCE_MCP_API_KEY", "SOURCE_MCP_GITHUB_TOKEN", "SOURCE_MCP_SIGNOZ_MCP_API_KEY"):
+    for name in ("SOURCE_MCP_API_KEY", "SOURCE_MCP_GITHUB_TOKEN", "SOURCE_MCP_SIGNOZ_API_KEY"):
         monkeypatch.setenv(name, "")
     monkeypatch.setenv("SOURCE_MCP_SIGNOZ_MCP_URL", "")
     from source_mcp import git_ops, runtime
@@ -53,6 +53,7 @@ def mock_signoz_http(monkeypatch):
     new_client = httpx.AsyncClient
 
     def install(handler):
+        monkeypatch.setenv("SOURCE_MCP_SIGNOZ_API_KEY", "synthetic-signoz-key")
         clients = []
 
         def client_factory(*args, **kwargs):
