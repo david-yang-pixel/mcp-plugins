@@ -209,22 +209,35 @@ async def test_cloudflare_login_redirect_makes_the_service_not_ready_but_alive(f
 async def test_gateway_timeout_on_a_query_is_not_retried_and_does_not_open_the_breaker(fake, make_app):
     fake.mode = "gateway_timeout"
     fake.probe_mode = "ok"
-    async with serve(make_app()) as base_url, _client(base_url) as client:
+    # One miscounted failure would open the breaker.
+    app = make_app(SIGNOZ_MCP_BREAKER_FAILURES="1")
+    async with serve(app) as base_url, _client(base_url) as client:
+        # An ok probe would close a wrongly opened breaker within milliseconds,
+        # so watch the breaker's transitions instead of sampling /health.
+        breaker_events: list[bool] = []
+        app.state.runtime.state.subscribe(breaker_events.append)
         result = await _sz_run(client)
         query_requests = len(_query_requests(fake))
         health = await client.get("/health")
         assert result["code"] == "SZ_TIMEOUT" and query_requests == 1
         assert health.json()["breaker"] == "closed"
+        assert breaker_events == []
 
 
 async def test_wrong_sql_does_not_open_the_breaker(fake, make_app):
     fake.mode = "query_error"
     fake.probe_mode = "ok"
-    async with serve(make_app()) as base_url, _client(base_url) as client:
+    # One miscounted failure would open the breaker.
+    app = make_app(SIGNOZ_MCP_BREAKER_FAILURES="1")
+    async with serve(app) as base_url, _client(base_url) as client:
+        # Watch transitions: an ok probe would close a wrongly opened breaker at once.
+        breaker_events: list[bool] = []
+        app.state.runtime.state.subscribe(breaker_events.append)
         results = [await _sz_run(client, request_id=i) for i in range(5)]
         health = await client.get("/health")
         assert all(r["code"] == "SZ_NONZERO" for r in results) and health.json()["breaker"] == "closed"
         assert "Memory limit exceeded" in results[0]["error"]
+        assert breaker_events == []
 
 
 async def test_third_concurrent_call_is_told_the_service_is_busy(fake, make_app):
