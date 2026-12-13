@@ -239,7 +239,11 @@ HEALTH_SQL = "SELECT 1 AS ok"
 async def probe_sig_noz(
     settings: Settings, *, client: RebuildingClient, state: UpstreamState | None = None,
 ) -> dict[str, Any]:
-    """Run SELECT 1 through the shared client, so a broken pool fails the health check."""
+    """Run SELECT 1 through the shared client for the background probe.
+
+    The outcome feeds readiness (/ready), client rebuilds and the circuit breaker;
+    it never affects /health.
+    """
     _, _, start_ms, end_ms = time_window(0.05)
     return await query_sig_noz(
         Query(HEALTH_SQL, start_ms, end_ms, "list", "health"),
