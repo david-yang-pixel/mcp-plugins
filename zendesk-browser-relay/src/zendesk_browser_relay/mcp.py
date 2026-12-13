@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import asdict
 from typing import Any, Optional, TypeVar
@@ -565,10 +566,14 @@ def _tool_result(
     *,
     is_error: bool = False,
 ) -> JSONResponse:
+    # Keep the summary as the first line and append the full result as JSON:
+    # some MCP clients only show the text block, and they need fields such as
+    # run_token that otherwise live only in structuredContent.
+    full_text = f"{text}\n{json.dumps(structured, ensure_ascii=False)}"
     return _jsonrpc_result(
         request_id,
         {
-            "content": [{"type": "text", "text": text}],
+            "content": [{"type": "text", "text": full_text}],
             "structuredContent": structured,
             "isError": is_error,
         },
