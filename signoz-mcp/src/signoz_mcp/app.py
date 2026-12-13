@@ -108,7 +108,10 @@ class _QueryRuntime:
         self, args: Any, settings: Settings, deadline: Deadline, kind: QueryKind,
     ) -> dict[str, Any]:
         async def job(timeout: float) -> dict[str, Any]:
-            return await run_sz(args, settings, client=self.client, timeout=timeout, state=self.state)
+            return await run_sz(
+                args, settings, client=self.client, timeout=timeout, state=self.state,
+                generated=kind != "raw",
+            )
 
         payload = await self.scheduler_for(settings).run(
             job, deadline, query_timeout=settings.timeout_seconds,

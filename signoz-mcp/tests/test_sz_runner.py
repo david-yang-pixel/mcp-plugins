@@ -218,3 +218,34 @@ async def test_failed_probe_records_code_and_error_but_not_as_query():
         await probe_sig_noz(SETTINGS, client=client, state=state)
     assert state.probe_failing and not state.breaker_open
     assert state.snapshot()["probe"]["code"] == "SZ_BAD_JSON"
+
+
+LIMIT_ON = SETTINGS.model_copy(update={"server_side_limit": True})
+
+
+async def _sent_sql(args, settings, **kwargs):
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.content)["compositeQuery"]["chQueries"]["A"]["query"])
+        return httpx.Response(200, json={"data": {"result": [{"list": [{"data": {"n": 1}}]}]}})
+
+    async with _signoz(handler) as client:
+        await run_sz(args, settings, client=client, **kwargs)
+    return seen[0]
+
+
+async def test_server_side_limit_is_off_by_default():
+    sql = await _sent_sql(["services"], SETTINGS, timeout=8)
+    assert "max_execution_time" not in sql
+
+
+@pytest.mark.parametrize(("args", "generated"), [(["services"], False), (["query", "SELECT 1"], True)])
+async def test_server_side_limit_bounds_sql_the_service_wrote(args, generated):
+    sql = await _sent_sql(args, LIMIT_ON, timeout=8.2, generated=generated)
+    assert sql.endswith(" SETTINGS max_execution_time = 9")
+
+
+async def test_server_side_limit_never_touches_caller_sql():
+    sql = await _sent_sql(["query", "SELECT 1"], LIMIT_ON, timeout=8, generated=False)
+    assert sql == "SELECT 1"

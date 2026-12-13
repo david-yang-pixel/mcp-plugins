@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+from dataclasses import replace
 from collections.abc import Iterator
 from typing import Any
 
@@ -204,7 +205,7 @@ def _parse_result(response: httpx.Response) -> dict[str, Any]:
 
 async def run_sz(
     args: Any, settings: Settings, *, client: RebuildingClient | None, timeout: float | None = None,
-    state: UpstreamState | None = None,
+    state: UpstreamState | None = None, generated: bool = False,
 ) -> dict[str, Any]:
     help_result = help_payload(args)
     if help_result is not None:
@@ -217,12 +218,16 @@ async def run_sz(
     query = build_query(parsed, settings.max_window_days)
     if client is None:
         raise RuntimeError("SigNoz HTTP client is outside its application lifespan")
+    effective_timeout = settings.timeout_seconds if timeout is None else timeout
+    if settings.server_side_limit and (argv[0] != "query" or generated):
+        # Let ClickHouse stop work the caller has abandoned; never applied to caller-written SQL.
+        query = replace(query, sql=f"{query.sql} SETTINGS max_execution_time = {math.ceil(effective_timeout)}")
     return await query_sig_noz(
         query,
         client=client,
         url=settings.signoz_url or DEFAULT_URL,
         api_key=settings.signoz_api_key.strip(),
-        timeout=settings.timeout_seconds if timeout is None else timeout,
+        timeout=effective_timeout,
         pool_timeout=settings.pool_timeout_seconds,
         state=state,
     )
