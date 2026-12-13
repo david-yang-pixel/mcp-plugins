@@ -187,3 +187,34 @@ async def test_query_requests_carry_the_timeout_header(timeout, header):
     async with _signoz(query_range) as client:
         await run_sz(["query", "SELECT 1"], SETTINGS, client=client, timeout=timeout)
     assert seen == [header]
+
+
+async def test_query_outcomes_reach_the_upstream_state():
+    from signoz_mcp.upstream import UpstreamState
+
+    state = UpstreamState(breaker_failures=3)
+    async with _signoz(lambda req: httpx.Response(502, text="bad gateway")) as client:
+        for _ in range(3):
+            await run_sz(["services"], SETTINGS, client=client, state=state)
+    assert state.breaker_open
+
+
+async def test_probe_outcome_sets_readiness():
+    from signoz_mcp.sz_runner import probe_sig_noz
+    from signoz_mcp.upstream import UpstreamState
+
+    state = UpstreamState()
+    async with _signoz(lambda req: httpx.Response(200, json={"data": {"result": []}})) as client:
+        await probe_sig_noz(SETTINGS, client=client, state=state)
+    assert state.ready
+
+
+async def test_failed_probe_records_code_and_error_but_not_as_query():
+    from signoz_mcp.sz_runner import probe_sig_noz
+    from signoz_mcp.upstream import UpstreamState
+
+    state = UpstreamState(breaker_failures=1)
+    async with _signoz(lambda req: httpx.Response(200, text="<html>")) as client:
+        await probe_sig_noz(SETTINGS, client=client, state=state)
+    assert state.probe_failing and not state.breaker_open
+    assert state.snapshot()["probe"]["code"] == "SZ_BAD_JSON"

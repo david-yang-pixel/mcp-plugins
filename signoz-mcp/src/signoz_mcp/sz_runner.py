@@ -12,7 +12,7 @@ from .http_client import RebuildingClient
 from .settings import Settings
 from .sz_commands import ALLOWED_COMMANDS, help_payload
 from .sz_query import DEFAULT_URL, Query, build_parser, build_query, time_window
-from .upstream import classify_response
+from .upstream import Kind, UpstreamState, classify_exception, classify_response
 
 
 _ALLOWED_COMMANDS = ALLOWED_COMMANDS
@@ -114,9 +114,22 @@ def _failure(code: str, error: str, *, retryable: bool = False) -> dict[str, Any
     return result
 
 
+def _report(
+    state: UpstreamState | None, probe: bool, kind: Kind, result: dict[str, Any],
+    *, connect_timeout: bool = False,
+) -> dict[str, Any]:
+    """Record one outcome on the upstream state and pass the result through."""
+    if state is not None:
+        if probe:
+            state.record_probe(kind, code=result.get("code"), error=result.get("error"))
+        else:
+            state.record_query(kind, connect_timeout=connect_timeout)
+    return result
+
+
 async def query_sig_noz(
     query: Query, *, client: RebuildingClient, url: str, api_key: str, timeout: float,
-    pool_timeout: float = 5.0,
+    pool_timeout: float = 5.0, state: UpstreamState | None = None, probe: bool = False,
 ) -> dict[str, Any]:
     if not api_key:
         return _failure("SZ_NONZERO", "SIGNOZ_API_KEY env is required")
@@ -141,36 +154,42 @@ async def query_sig_noz(
                     },
                     timeout=httpx.Timeout(timeout, connect=min(5.0, timeout), pool=pool_timeout),
                 )
-        except httpx.PoolTimeout:
+        except httpx.PoolTimeout as exc:
             client.record(http, timed_out=True)
-            return _failure(
+            return _report(state, probe, classify_exception(exc), _failure(
                 "SZ_POOL_TIMEOUT",
                 f"no free SigNoz connection within {pool_timeout:g}s: the HTTP connection pool is exhausted",
                 retryable=True,
-            )
+            ))
         except (TimeoutError, httpx.TimeoutException) as exc:
             client.record(http, timed_out=True)
-            return _failure(
-                "SZ_TIMEOUT", f"sz timed out after {timeout:g}s",
-                retryable=isinstance(exc, httpx.ConnectTimeout),
-            )
+            connect_timeout = isinstance(exc, httpx.ConnectTimeout)
+            return _report(state, probe, classify_exception(exc), _failure(
+                "SZ_TIMEOUT", f"sz timed out after {timeout:g}s", retryable=connect_timeout,
+            ), connect_timeout=connect_timeout)
         except httpx.RequestError as exc:
-            return _failure(
+            return _report(state, probe, classify_exception(exc), _failure(
                 "SZ_NONZERO", f"Cannot reach SigNoz: {type(exc).__name__}",
                 retryable=isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError)),
-            )
+            ))
         except httpx.InvalidURL:
             return _failure("SZ_NONZERO", "SIGNOZ_URL is invalid")
         client.record(http, timed_out=False)
 
     kind = classify_response(response)
     if kind == "timeout":
-        return _failure("SZ_TIMEOUT", f"SigNoz timed out the query (HTTP {response.status_code})")
+        return _report(state, probe, kind, _failure(
+            "SZ_TIMEOUT", f"SigNoz timed out the query (HTTP {response.status_code})",
+        ))
     if kind in ("rejected", "gateway") and not response.is_success:
-        return _failure(
+        return _report(state, probe, kind, _failure(
             "SZ_NONZERO", f"HTTP {response.status_code} from SigNoz: {response.text[:1500]}",
             retryable=kind == "gateway",
-        )
+        ))
+    return _report(state, probe, kind, _parse_result(response))
+
+
+def _parse_result(response: httpx.Response) -> dict[str, Any]:
     try:
         data = response.json()
         if data.get("status") == "error":
@@ -185,6 +204,7 @@ async def query_sig_noz(
 
 async def run_sz(
     args: Any, settings: Settings, *, client: RebuildingClient | None, timeout: float | None = None,
+    state: UpstreamState | None = None,
 ) -> dict[str, Any]:
     help_result = help_payload(args)
     if help_result is not None:
@@ -204,13 +224,16 @@ async def run_sz(
         api_key=settings.signoz_api_key.strip(),
         timeout=settings.timeout_seconds if timeout is None else timeout,
         pool_timeout=settings.pool_timeout_seconds,
+        state=state,
     )
 
 
 HEALTH_SQL = "SELECT 1 AS ok"
 
 
-async def probe_sig_noz(settings: Settings, *, client: RebuildingClient) -> dict[str, Any]:
+async def probe_sig_noz(
+    settings: Settings, *, client: RebuildingClient, state: UpstreamState | None = None,
+) -> dict[str, Any]:
     """Run SELECT 1 through the shared client, so a broken pool fails the health check."""
     _, _, start_ms, end_ms = time_window(0.05)
     return await query_sig_noz(
@@ -220,4 +243,6 @@ async def probe_sig_noz(settings: Settings, *, client: RebuildingClient) -> dict
         api_key=settings.signoz_api_key.strip(),
         timeout=settings.probe_timeout_seconds,
         pool_timeout=settings.pool_timeout_seconds,
+        state=state,
+        probe=True,
     )
