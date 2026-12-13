@@ -15,7 +15,7 @@
     "SOURCE_MCP_RUNTIME_HOURS": "3",
     "SOURCE_MCP_RUNTIME_PATH_DEPLOYMENTS": "{\"dify\":{\"web/\":\"dify-web\"},\"dify-marketplace\":{\"ops/\":\"dify-marketplace-ops-backend\",\"frontend/\":\"dify-marketplace-web\",\"creators/\":\"dify-marketplace-creators-backend\"}}",
     "SOURCE_MCP_SIGNOZ_MCP_TIMEOUT_SECONDS": "35",
-    "SOURCE_MCP_SIGNOZ_MCP_URL": "http://127.0.0.1:8098/mcp"
+    "SOURCE_MCP_SIGNOZ_MCP_URL": "https://signoz.dify.dev/mcp"
   },
   "secrets": {
     "SOURCE_MCP_API_KEY": {
@@ -26,8 +26,8 @@
       "name": "MCP_SOURCE_MCP__SOURCE_MCP_GITHUB_TOKEN",
       "required": true
     },
-    "SOURCE_MCP_SIGNOZ_MCP_API_KEY": {
-      "name": "MCP_SOURCE_MCP__SOURCE_MCP_SIGNOZ_MCP_API_KEY",
+    "SOURCE_MCP_SIGNOZ_API_KEY": {
+      "name": "MCP_SOURCE_MCP__SOURCE_MCP_SIGNOZ_API_KEY",
       "required": true
     }
   },

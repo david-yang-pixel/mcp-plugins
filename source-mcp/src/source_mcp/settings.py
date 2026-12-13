@@ -61,7 +61,7 @@ class Settings(BaseSettings):
     )
 
     signoz_mcp_url: str = Field(default="", validation_alias="SOURCE_MCP_SIGNOZ_MCP_URL")
-    signoz_mcp_api_key: str = Field(default="", validation_alias="SOURCE_MCP_SIGNOZ_MCP_API_KEY")
+    signoz_api_key: str = Field(default="", repr=False, validation_alias="SOURCE_MCP_SIGNOZ_API_KEY")
     signoz_mcp_timeout_seconds: float = Field(
         default=35.0,
         validation_alias="SOURCE_MCP_SIGNOZ_MCP_TIMEOUT_SECONDS",

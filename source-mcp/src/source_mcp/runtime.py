@@ -147,7 +147,7 @@ def _cache() -> RuntimeCache:
 
 
 def _telemetry_scope(settings: Settings, hours: int) -> tuple:
-    return _mcp_endpoint(settings.signoz_mcp_url), hash(settings.signoz_mcp_api_key), hours
+    return _mcp_endpoint(settings.signoz_mcp_url), hash(settings.signoz_api_key), hours
 
 
 async def resolve_runtime_ref(
@@ -612,6 +612,65 @@ def _validate_environment(environment: str) -> None:
         raise RuntimeRefUnavailable(f"invalid deployment environment: {environment!r}")
 
 
+def _builder_query(sql: str, hours: int) -> dict[str, Any]:
+    # The native MCP takes milliseconds, while the log table stores nanoseconds.
+    end = time.time_ns() // 1_000_000
+    start = end - hours * 3_600_000
+    query = sql.format(start_ns=start * 1_000_000, end_ns=end * 1_000_000)
+    return {
+        "schemaVersion": "v1",
+        "start": start,
+        "end": end,
+        "requestType": "scalar",
+        "compositeQuery": {"queries": [{
+            "type": "clickhouse_sql",
+            "spec": {"name": "A", "query": query, "disabled": False},
+        }]},
+        "formatOptions": {"formatTableResultForUI": False, "fillGaps": False},
+        "variables": {},
+    }
+
+
+def _signoz_rows(payload: dict[str, Any], label: str) -> list[dict[str, Any]]:
+    try:
+        if "error" in payload:
+            raise _runtime_telemetry_error(label, "SigNoz MCP request failed")
+        result = payload["result"]
+        if result.get("isError"):
+            detail = result.get("structuredContent")
+            if isinstance(detail, dict) and detail.get("status") in (401, 403):
+                raise _runtime_telemetry_error(label, "SigNoz tool access denied")
+            raise _runtime_telemetry_error(label, "SigNoz tool query failed")
+        data = result.get("structuredContent")
+        if data is None:
+            data = json.loads(result["content"][0]["text"])
+        if data["status"] != "success" or data["data"]["type"] != "scalar":
+            raise ValueError
+        (table,) = data["data"]["data"]["results"]
+        columns = [column["name"] for column in table["columns"]]
+        expected = {"deployment", "environment", "image_tag", "log_count", "latest_ts"}
+        if table["queryName"] != "A" or len(columns) != len(expected) or set(columns) != expected:
+            raise ValueError
+        if not isinstance(table["data"], list):
+            raise ValueError
+        rows = []
+        for values in table["data"]:
+            if not isinstance(values, list):
+                raise ValueError
+            row = dict(zip(columns, values, strict=True))
+            if not all(isinstance(row[k], str) and row[k] for k in ("deployment", "image_tag")):
+                raise ValueError
+            if not isinstance(row["environment"], str) or any(
+                not str(row[k]).isdecimal() for k in ("latest_ts", "log_count")
+            ):
+                raise ValueError
+            rows.append(row)
+        return rows
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        # Never propagate query text, log data or upstream error bodies to callers.
+        raise _runtime_telemetry_error(label, "Invalid SigNoz query response") from None
+
+
 async def _signoz_query(
     sql: str,
     hours: int,
@@ -621,21 +680,24 @@ async def _signoz_query(
     endpoint = _mcp_endpoint(settings.signoz_mcp_url)
     if not endpoint:
         raise _runtime_telemetry_error(label, "SigNoz MCP URL is not configured")
+    api_key = settings.signoz_api_key.strip()
+    if not api_key or not api_key.isascii() or not api_key.isprintable():
+        raise _runtime_telemetry_error(label, "SigNoz API key is missing or invalid")
+    if not endpoint.startswith("https://"):
+        raise _runtime_telemetry_error(label, "SigNoz MCP requires HTTPS")
     payload = {
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
         "params": {
-            "name": "sz_run",
-            "arguments": {"args": ["query", sql, "--hours", str(hours)]},
+            "name": "signoz_execute_builder_query",
+            "arguments": {"query": _builder_query(sql, hours)},
         },
     }
     headers = {
         "Accept": "application/json, text/event-stream",
-        "Content-Type": "application/json",
+        "SIGNOZ-API-KEY": api_key,
     }
-    if settings.signoz_mcp_api_key:
-        headers["Authorization"] = f"Bearer {settings.signoz_mcp_api_key}"
     try:
         async with asyncio.timeout(settings.signoz_mcp_timeout_seconds + 5):
             timeout = settings.signoz_mcp_timeout_seconds + 5
@@ -644,32 +706,18 @@ async def _signoz_query(
                 async with httpx.AsyncClient() as temporary_client:
                     response = await temporary_client.post(endpoint, json=payload, headers=headers, timeout=timeout)
             else:
-                response = await client.post(endpoint, json=payload, headers=headers, timeout=timeout)
+                response = await client.post(
+                    endpoint, json=payload, headers=headers, timeout=timeout, follow_redirects=False
+                )
     except (httpx.RequestError, httpx.InvalidURL, TimeoutError) as exc:
         raise _runtime_telemetry_error(label, f"SigNoz MCP request failed ({type(exc).__name__})") from exc
-    if response.status_code >= 400:
+    if not response.is_success:
         raise _runtime_telemetry_error(label, f"SigNoz MCP returned HTTP {response.status_code}")
     try:
         data = _load_json_or_sse(response.text)
     except (json.JSONDecodeError, TypeError, ValueError) as e:
         raise _runtime_telemetry_error(label, "SigNoz MCP returned invalid JSON") from e
-    raw = data.get("result", {}) if isinstance(data, dict) else {}
-    content = raw.get("content") if isinstance(raw, dict) else None
-    if not isinstance(content, list) or not content:
-        raise _runtime_telemetry_error(label, "SigNoz MCP response has no content")
-    first = content[0]
-    if not isinstance(first, dict):
-        raise _runtime_telemetry_error(label, "SigNoz MCP content is invalid")
-    try:
-        parsed = json.loads(first.get("text") or "{}")
-    except (json.JSONDecodeError, TypeError):
-        raise _runtime_telemetry_error(label, "SigNoz tool returned invalid JSON") from None
-    if not isinstance(parsed, dict) or not parsed.get("success"):
-        raise _runtime_telemetry_error(label, "SigNoz tool query failed")
-    rows = parsed.get("data")
-    if not isinstance(rows, list):
-        raise _runtime_telemetry_error(label, "SigNoz tool returned invalid rows")
-    return [row for row in rows if isinstance(row, dict)]
+    return _signoz_rows(data, label)
 
 
 def _runtime_telemetry_error(label: str, message: str) -> SourceError:
@@ -691,9 +739,9 @@ def _runtime_sql(deployments: list[str], environment: str) -> str:
         "resources_string['container.image.tag'] AS image_tag, "
         "resources_string['deployment.environment'] AS environment, "
         "count() AS log_count, "
-        "max(timestamp) AS latest_ts "
+        "toString(max(timestamp)) AS latest_ts "
         "FROM signoz_logs.distributed_logs_v2 "
-        "WHERE timestamp >= {start_ns} "
+        "WHERE timestamp >= {start_ns} AND timestamp < {end_ns} "
         f"AND resources_string['k8s.deployment.name'] IN ({names}) "
         f"{environment_clause}"
         "AND resources_string['container.image.tag'] != '' "
@@ -710,7 +758,7 @@ def _deployments_sql(
     limit: int,
 ) -> str:
     clauses = [
-        "timestamp >= {start_ns}",
+        "timestamp >= {start_ns} AND timestamp < {end_ns}",
         "resources_string['k8s.deployment.name'] != ''",
         "resources_string['container.image.tag'] != ''",
     ]
@@ -728,7 +776,7 @@ def _deployments_sql(
         "resources_string['deployment.environment'] AS environment, "
         "resources_string['container.image.tag'] AS image_tag, "
         "count() AS log_count, "
-        "max(timestamp) AS latest_ts "
+        "toString(max(timestamp)) AS latest_ts "
         "FROM signoz_logs.distributed_logs_v2 "
         f"WHERE {' AND '.join(clauses)} "
         "GROUP BY deployment, environment, image_tag "
@@ -847,7 +895,7 @@ def _timestamp_to_iso(value: Any) -> Optional[str]:
 
 
 def _select_primary_image(rows: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
-    candidates: list[tuple[float, int, int, dict[str, Any]]] = []
+    candidates: list[tuple[int, int, int, dict[str, Any]]] = []
     first_seen: Optional[dict[str, Any]] = None
     for index, row in enumerate(rows):
         tag = (row or {}).get("image_tag")
@@ -856,7 +904,7 @@ def _select_primary_image(rows: list[dict[str, Any]]) -> Optional[dict[str, Any]
         image = {"image_tag": str(tag), "environment": str(row.get("environment") or "")}
         first_seen = first_seen or image
         candidates.append((
-            _coerce_float(row.get("latest_ts")),
+            _coerce_int(row.get("latest_ts")),
             _coerce_int(row.get("log_count")),
             -index,
             image,
