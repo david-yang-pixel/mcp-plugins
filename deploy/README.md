@@ -9,7 +9,6 @@
 | 服务 | Secret 前缀 | 首次导入的非空值数量 |
 | --- | --- | ---: |
 | db-gateway | `MCP_DB_GATEWAY__` | 6 |
-| signoz-mcp | `MCP_SIGNOZ_MCP__` | 2 |
 | source-mcp | `MCP_SOURCE_MCP__` | 3 |
 | github-mcp | `MCP_GITHUB_MCP__` | 2 |
 | docs-tool-service | `MCP_DOCS_TOOL_SERVICE__` | 1 |
@@ -37,14 +36,14 @@
 
 服务器路径：
 
-- `/etc/mcp-plugins/targets.json`：原有 8 个服务的特权基础设施约束；新增普通服务不需要注册到此文件。
+- `/etc/mcp-plugins/targets.json`：仍在运行的旧服务的特权基础设施约束；新增普通服务不需要注册到此文件。
 - `/opt/mcp-plugins/releases/<服务>/<提交及随机后缀>/`：权限 `0700` 的版本目录；运行配置和密钥文件权限 `0600`。
 - `/opt/mcp-plugins/state/<服务>.json`：当前镜像、提交、容器和上一个容器名称，不含密钥。
-- `/etc/nginx/mcp-plugins.d/<服务>.conf`：新服务独立的 MCP 路由；原有 8 个服务沿用已有站点路由。
+- `/etc/nginx/mcp-plugins.d/<服务>.conf`：新服务独立的 MCP 路由；仍在运行的旧服务沿用已有站点路由。
 
 新服务的状态还记录已分配主机端口、容器端口、公开 URL 和路由文件哈希。端口在首次部署时从 20000–29999 自动选择，避开服务器监听、旧服务、已保存分配和包括停止容器在内的 Docker 端口保留；分配和部署受同一全局锁保护。后续更新复用已保存端口，记录丢失或基础设施漂移时停止，不会重新分配端口来掩盖异常。Docker 最终绑定失败也会使本次部署失败，不会抢占其他进程的端口。
 
-更新前先核对部署记录的容器 ID、所属服务、端口和挂载，防止接管其他项目容器。首次部署检查名称和端口可用，再创建容器；失败仅移除本次新容器，不写入成功状态，也不删除持久化数据。更新已有服务时，先拉取镜像、校验当前服务和挂载，再停止旧容器并保留为 `<服务>.rollback-<时间戳>`，关闭旧副本的自动重启。原有 8 个服务的新容器保留 host 网络、原有端口和数据挂载；Source MCP 保留 init，Browser Relay 保留浏览器 profile 与 SQLite 状态，浏览器程序使用镜像内版本。
+更新前先核对部署记录的容器 ID、所属服务、端口和挂载，防止接管其他项目容器。首次部署检查名称和端口可用，再创建容器；失败仅移除本次新容器，不写入成功状态，也不删除持久化数据。更新已有服务时，先拉取镜像、校验当前服务和挂载，再停止旧容器并保留为 `<服务>.rollback-<时间戳>`，关闭旧副本的自动重启。仍在运行的旧服务的新容器保留 host 网络、原有端口和数据挂载；Source MCP 保留 init，Browser Relay 保留浏览器 profile 与 SQLite 状态，浏览器程序使用镜像内版本。
 
 新容器必须通过健康、正确密钥的 MCP 工具发现、错误密钥拒绝和运行环境回读；Browser Relay 还必须通过 `/ready`。随后检查公开 HTTPS 地址的工具发现与错误密钥拒绝，新路由还校验 `X-MCP-Deployment` 提交标记。服务器验证失败会撤销本次路由修改、移除本次新建容器、恢复旧容器名称和重启策略，再验证旧服务的本机和公开访问；首次失败移除本次路由，不写入成功状态。原有镜像、旧容器、数据和历史配置不自动清理。目标服务每次替换存在短暂中断，不重建其他 MCP。
 
@@ -52,9 +51,9 @@
 
 服务器提交成功后，CI runner 再从外部验证同一公开地址，并将 URL 写入 Actions summary。若这一步因外部网络或其他原因失败，工作流会明确报告“服务器已完成部署，外部复核失败”，需要排查；它不会声称已撤销服务器完成的部署。
 
-需要手动恢复某次成功部署时，管理员先读取 `state/<服务>.json` 确认 `previous_container` 和当前 release，备份当前状态与路由。停止并另行保留当前容器，将记录中的旧容器改回服务名，恢复其 `previous.json` 中的重启策略。新服务还需恢复 release 中的 `previous-route.conf`，执行 `nginx -t` 和 graceful reload；原有 8 个服务不改既有路由。启动旧容器，通过健康、本机和公开 HTTPS 鉴权检查后，恢复 release 中的 `previous-state.json`。首次部署无旧容器时不要按此流程执行。不要同时启动两个使用相同端口或浏览器 profile 的版本。
+需要手动恢复某次成功部署时，管理员先读取 `state/<服务>.json` 确认 `previous_container` 和当前 release，备份当前状态与路由。停止并另行保留当前容器，将记录中的旧容器改回服务名，恢复其 `previous.json` 中的重启策略。新服务还需恢复 release 中的 `previous-route.conf`，执行 `nginx -t` 和 graceful reload；仍在运行的旧服务不改既有路由。启动旧容器，通过健康、本机和公开 HTTPS 鉴权检查后，恢复 release 中的 `previous-state.json`。首次部署无旧容器时不要按此流程执行。不要同时启动两个使用相同端口或浏览器 profile 的版本。
 
-原 `/opt/dify-db/docker-compose.yml` 保留为旧部署及配套 Teleport 服务的配置；MCP 已由本工作流维护后，不再用旧 Compose 重建这 8 个服务。`tsh-proxy-*`、`tsh-auth-watchdog`、`sandbox-worker`、Zendesk Agent 的生命周期与凭据消费者不在本工作流内。
+原 `/opt/dify-db/docker-compose.yml` 保留为旧部署及配套 Teleport 服务的配置；MCP 已由本工作流维护后，不再用旧 Compose 重建这些服务。`tsh-proxy-*`、`tsh-auth-watchdog`、`sandbox-worker`、Zendesk Agent 的生命周期与凭据消费者不在本工作流内。
 
 ## 管理员维护部署器
 
@@ -111,7 +110,7 @@ Secrets 通过 GitHub 的动态索引逐项引用，每个部署任务只接收�
 ]
 ```
 
-服务器自动创建 `/opt/mcp-plugins/data/example-mcp/cache`，只供该服务挂载。目录不存在时按镜像的数字用户（如 `USER 10001`）设置属主，root 镜像保持 root；已存在的目录不改属主和内容。新服务不接受任意主机目录、Docker socket 或 host 网络。文件密钥通过 `secret_files` 声明 `name`、`required: true` 和 `destination`，路径必须在 `/run/mcp-secrets/` 内。已有服务端口和挂载的变更需要单独迁移，首次接入后普通代码及环境变量变动仍自动按服务部署。唯一例外是在原有挂载保持不变（顺序与内容一致）的前提下，追加本服务专属的 `@data/<名称>` → `/var/lib/mcp/...` 数据目录：部署器按 init/命令变更的方式就地重建容器，目录不存在时以 `0700` 创建（原有 8 个服务为 root 属主），拒绝符号链接；替换、删除、重排原有挂载或追加主机路径仍要求迁移。原有 8 个服务追加数据目录时，仍需先更新 `deploy/targets.json` 并通过 `install_server.py --update-helper-only` 同步服务器白名单。
+服务器自动创建 `/opt/mcp-plugins/data/example-mcp/cache`，只供该服务挂载。目录不存在时按镜像的数字用户（如 `USER 10001`）设置属主，root 镜像保持 root；已存在的目录不改属主和内容。新服务不接受任意主机目录、Docker socket 或 host 网络。文件密钥通过 `secret_files` 声明 `name`、`required: true` 和 `destination`，路径必须在 `/run/mcp-secrets/` 内。已有服务端口和挂载的变更需要单独迁移，首次接入后普通代码及环境变量变动仍自动按服务部署。唯一例外是在原有挂载保持不变（顺序与内容一致）的前提下，追加本服务专属的 `@data/<名称>` → `/var/lib/mcp/...` 数据目录：部署器按 init/命令变更的方式就地重建容器，目录不存在时以 `0700` 创建（仍在运行的旧服务为 root 属主），拒绝符号链接；替换、删除、重排原有挂载或追加主机路径仍要求迁移。仍在运行的旧服务追加数据目录时，仍需先更新 `deploy/targets.json` 并通过 `install_server.py --update-helper-only` 同步服务器白名单。
 
 原有服务不再需要某个管理员授予的主机路径挂载（`source` 为绝对路径）时，可以在 `deploy/targets.json` 中删除该挂载，并把它的容器路径写入同一条目的 `retired_mounts`。规则如下：
 

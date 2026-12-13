@@ -40,29 +40,6 @@
     ],
     "secret_file_paths": {}
   },
-  "signoz-mcp": {
-    "port": 8098,
-    "auth_key": "SIGNOZ_MCP_API_KEY",
-    "health_path": "/health",
-    "init": false,
-    "mounts": [],
-    "command": [],
-    "env_keys": [
-      "SIGNOZ_API_KEY",
-      "SIGNOZ_MCP_API_KEY",
-      "SIGNOZ_MCP_CACHEABLE_COMMANDS",
-      "SIGNOZ_MCP_CACHE_MAX_ENTRIES",
-      "SIGNOZ_MCP_CACHE_TTL_SECONDS",
-      "SIGNOZ_MCP_HOST",
-      "SIGNOZ_MCP_MAX_CONCURRENT_RUNS",
-      "SIGNOZ_MCP_PORT",
-      "SIGNOZ_MCP_SINGLEFLIGHT_ENABLED",
-      "SIGNOZ_MCP_SZ_PATH",
-      "SIGNOZ_MCP_TIMEOUT_SECONDS",
-      "SIGNOZ_URL"
-    ],
-    "secret_file_paths": {}
-  },
   "source-mcp": {
     "port": 8099,
     "auth_key": "SOURCE_MCP_API_KEY",

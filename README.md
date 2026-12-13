@@ -5,7 +5,6 @@
 ```text
 mcp-plugins/
 ├── db-gateway/
-├── signoz-mcp/
 ├── source-mcp/
 ├── github-mcp/
 ├── docs-tool-service/
