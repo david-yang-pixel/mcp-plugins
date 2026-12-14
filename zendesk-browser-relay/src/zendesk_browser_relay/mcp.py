@@ -7,7 +7,7 @@ from typing import Any, Optional, TypeVar
 
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, StrictBool, ValidationError
 from starlette.responses import Response
 
 from .browser_relay import ZendeskBrowserRelay
@@ -30,6 +30,11 @@ ACCEPT_CODEX_RESULT_TOOL_NAME = "accept_codex_ticket_result"
 CHECK_TOOL_NAME = "check_zendesk_ticket_run"
 FINISH_TOOL_NAME = "finish_zendesk_ticket_run"
 SEND_TOOL_NAME = "send_zendesk_native_message"
+
+
+class McpSendRequest(SendRequest):
+    # Only HTTP /send defaults to the SaaS agent's footer.
+    append_footer: StrictBool = False
 
 
 TOOL_DEFINITIONS = [
@@ -179,6 +184,14 @@ TOOL_DEFINITIONS = [
                     "minLength": 1,
                     "maxLength": 10000,
                     "description": "Message body to send to the customer.",
+                },
+                "append_footer": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Set to true to append the localized Dify AI Agent notice "
+                        "and human support instructions."
+                    ),
                 },
                 "run_token": {
                     "type": "string",
@@ -396,7 +409,7 @@ async def _handle_tools_call(
     if tool_name != SEND_TOOL_NAME:
         return _jsonrpc_error(request_id, -32602, "Unknown tool")
 
-    send_request, error = _validate_arguments(request_id, SendRequest, arguments)
+    send_request, error = _validate_arguments(request_id, McpSendRequest, arguments)
     if error is not None:
         return error
     assert send_request is not None
