@@ -1,8 +1,12 @@
 import json
 
+import pytest
 from fastapi.testclient import TestClient
 
-from zendesk_browser_relay.customer_reply import CUSTOMER_REPLY_FOOTER
+from zendesk_browser_relay.customer_reply import (
+    CUSTOMER_REPLY_FOOTER,
+    CUSTOMER_REPLY_FOOTER_JA,
+)
 from zendesk_browser_relay.schemas import FinishTicketRunRequest
 
 
@@ -125,6 +129,9 @@ def test_mcp_initialize_and_tools_list(monkeypatch, tmp_path):
         "snapshot_customer_last_message_id",
     ]
     assert "handoff_type" in send_tool["inputSchema"]["properties"]
+    footer = send_tool["inputSchema"]["properties"]["append_footer"]
+    assert footer["type"] == "boolean"
+    assert footer["default"] is False
     claim_tool = next(
         tool for tool in tools if tool["name"] == "claim_zendesk_ticket_run"
     )
@@ -299,7 +306,65 @@ def test_mcp_tool_call_sends_native_message(monkeypatch, tmp_path):
     assert body["result"]["isError"] is False
     assert body["result"]["structuredContent"]["status"] == "sent"
     assert relay.requests[0].ticket_id == 2861
-    assert relay.requests[0].body == f"hello\n\n{CUSTOMER_REPLY_FOOTER}"
+    assert relay.requests[0].body == "hello"
+
+
+@pytest.mark.parametrize(
+    ("options", "mcp_footer", "http_footer"),
+    [
+        ({}, False, True),
+        ({"append_footer": False}, False, False),
+        ({"append_footer": True}, True, True),
+    ],
+)
+def test_japanese_footer_by_send_endpoint(
+    monkeypatch, tmp_path, options, mcp_footer, http_footer
+):
+    client, relay = _client(monkeypatch, tmp_path)
+    body = "お問い合わせありがとうございます。"
+    payload = {"ticket_id": 2861, "body": body, **options}
+    claim = _call_tool(
+        client,
+        "claim_zendesk_ticket_run",
+        {
+            "ticket_id": 2861,
+            "event_id": "message-1",
+            "customer_last_message_id": "message-1",
+            "customer_message_count": 1,
+        },
+    )["result"]["structuredContent"]
+    result = _call_tool(
+        client,
+        "send_zendesk_native_message",
+        {
+            **payload,
+            "run_token": claim["run_token"],
+            "snapshot_customer_last_message_id": "message-1",
+            "snapshot_customer_message_count": 1,
+        },
+    )
+    assert result["result"]["isError"] is False
+    response = client.post(
+        "/send", headers={"Authorization": "Bearer " + "x" * 32}, json=payload
+    )
+    assert response.status_code == 200
+    with_footer = f"{body}\n\n{CUSTOMER_REPLY_FOOTER_JA}"
+    assert [request.body for request in relay.requests] == [
+        with_footer if mcp_footer else body,
+        with_footer if http_footer else body,
+    ]
+
+
+def test_mcp_rejects_non_boolean_footer(monkeypatch, tmp_path):
+    client, relay = _client(monkeypatch, tmp_path)
+    result = _call_tool(
+        client,
+        "send_zendesk_native_message",
+        {"ticket_id": 2861, "body": "hello", "append_footer": "true"},
+    )
+
+    assert result["error"]["code"] == -32602
+    assert relay.requests == []
 
 
 def test_mcp_normalizes_paragraphs_and_appends_footer_once(monkeypatch, tmp_path):
@@ -318,7 +383,7 @@ def test_mcp_normalizes_paragraphs_and_appends_footer_once(monkeypatch, tmp_path
             "method": "tools/call",
             "params": {
                 "name": "send_zendesk_native_message",
-                "arguments": {"ticket_id": 2861, "body": body},
+                "arguments": {"ticket_id": 2861, "body": body, "append_footer": True},
             },
         },
     )
@@ -368,8 +433,7 @@ def test_mcp_expands_single_line_email_sections_into_paragraphs(monkeypatch, tmp
         "- Trial pool: 200 quota, 200 used, 0 remaining\n\n"
         "Please refresh the page and let us know if the count still does not match.\n\n"
         "Best regards,\n"
-        "Dify Support\n\n"
-        f"{CUSTOMER_REPLY_FOOTER}"
+        "Dify Support"
     )
 
 

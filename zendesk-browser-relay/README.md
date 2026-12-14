@@ -32,6 +32,15 @@ Dockerfile 使用本目录完整源码和容器实际依赖版本，不依赖服
 
 项目声明补齐线上代码实际导入的 `httpx` 运行依赖；版本保持与容器一致。
 
+## 公开回复后缀
+
+| 发送入口 | 省略 `append_footer` 时的行为 |
+| --- | --- |
+| MCP 工具 `send_zendesk_native_message`（包括 OpenConnector） | 不添加后缀 |
+| 首尔 SaaS Agent 使用的 `POST /send` | 自动添加后缀 |
+
+两个入口都可以用布尔参数 `append_footer` 覆盖默认值。设为 `true` 时，Relay 根据正文语言添加一份日文、中文或英文的 Dify AI Agent 声明和转人工说明。设为 `false` 时，Relay 仍会整理段落并移除识别到的旧后缀。
+
 ## 工单页预热（prewarm）
 
 `zendesk-saas-agent` 调查工单期间可调用 `POST /prepare`（Bearer 鉴权，body `{"ticket_id": 123}`）让 Relay 在共享的持久化浏览器上下文中预先打开该工单页，并完成原生消息渠道和 composer 切换。随后的 `POST /send` 若发现同一工单的预热页仍有效（未关闭、未过期、URL 仍是该工单、未跳转登录、composer 可见），直接复用而不再 `page.goto`；否则或复用页在填写前阶段（`channel`/`composer`/`fill`/`freshness`/`send_button`）失败时，丢弃预热页并回退到原有的全新导航流程。
