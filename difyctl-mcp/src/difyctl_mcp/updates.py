@@ -17,10 +17,9 @@ from urllib.request import urlopen
 
 LATEST = "https://api.github.com/repos/langgenius/dify/releases/latest"
 RELEASES = "https://github.com/langgenius/dify/releases/download"
-# Reviewed Linux x64 release digests shipped in the image. Upstream metadata cannot add pins.
-LINUX_X64_SHA256 = {
-    "1.20.0": "1717dbd897243d9f665e8570077dbb80573288945d545f5928585c18429dfd31",
-}
+# Older images installed this release without saving a checksum on the volume.
+LEGACY_1_20_SHA256 = "1717dbd897243d9f665e8570077dbb80573288945d545f5928585c18429dfd31"
+SHA256 = re.compile(r"[0-9a-f]{64}")
 DAY = 24 * 3600
 STABLE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+", re.ASCII)
 log = logging.getLogger(__name__)
@@ -47,12 +46,55 @@ def fetch_small(url: str) -> bytes:
     return data
 
 
-def matches_pin(binary: Path, version: str) -> bool:
-    expected = LINUX_X64_SHA256.get(version)
-    if expected is None:
-        return False
+def official_checksum(release: dict, filename: str) -> str:
+    version = release["tag_name"]
+    manifest = f"difyctl-v{version}-checksums.txt"
+    data = fetch_small(f"{RELEASES}/{version}/{manifest}")
+    # sha256sum uses two spaces for text files and a space plus '*' for binary files.
+    pattern = re.compile(rf"([0-9a-fA-F]{{64}})[ \t]+\*?{re.escape(filename)}")
+    matches = [match[1].lower() for line in data.decode().splitlines()
+               if (match := pattern.fullmatch(line))]
+    if len(matches) != 1:
+        raise ValueError(f"expected exactly one SHA-256 for {filename}")
+    expected = matches[0]
+    # Check both assets against GitHub's metadata when it supplies digests.
+    digests = {manifest: hashlib.sha256(data).hexdigest(), filename: expected}
+    for asset in release.get("assets", []):
+        name = asset["name"]
+        if name in digests and asset.get("digest") is not None:
+            if asset["digest"] != f"sha256:{digests[name]}":
+                raise ValueError(f"GitHub release digest mismatch for {name}")
+    return expected
+
+
+def matches_checksum(binary: Path, expected: str) -> bool:
     with binary.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest() == expected
+
+
+def verified_package(package: Path) -> bool:
+    try:
+        checksum = package / "difyctl.sha256"
+        if package.name == "1.20.0" and not checksum.exists():
+            expected = LEGACY_1_20_SHA256
+        else:
+            with checksum.open("rb") as stream:
+                expected = stream.read(65).decode("ascii")
+            if not SHA256.fullmatch(expected):
+                return False
+        return matches_checksum(package / "difyctl", expected)
+    except (OSError, UnicodeError):
+        return False
+
+
+def supports_device_login(help_text: str) -> bool:
+    required = {"no_browser", "no_wait", "no_keyring", "resume"}
+    # JSON help may still mention removed flags in examples. Check the actual schema.
+    if help_text.lstrip().startswith("{"):
+        fields = json.loads(help_text)["input"]["properties"]
+        return isinstance(fields, dict) and required.issubset(fields)
+    flags = set(re.findall(r"--[a-z0-9-]+", help_text))
+    return all("--" + field.replace("_", "-") in flags for field in required)
 
 
 def install_latest(root: Path, current: str) -> None:
@@ -62,10 +104,8 @@ def install_latest(root: Path, current: str) -> None:
         return
     if unpack_version(version) <= unpack_version(current):
         return
-    if version not in LINUX_X64_SHA256:
-        log.info("New difyctl %s is available and awaiting a reviewed SHA-256 pin", version)
-        return
     filename = f"difyctl-v{version}-linux-x64"
+    expected = official_checksum(release, filename)
     base = f"{RELEASES}/{version}"
     with tempfile.TemporaryDirectory(dir=root, prefix=".stage-") as tmp:
         stage = Path(tmp)
@@ -77,8 +117,8 @@ def install_latest(root: Path, current: str) -> None:
                 dest.write(chunk)
                 if dest.tell() > 256 * 1024 * 1024:
                     raise ValueError("difyctl binary exceeds 256 MiB")
-        if not matches_pin(binary, version):
-            raise ValueError("difyctl checksum differs from the reviewed SHA-256 pin")
+        if not matches_checksum(binary, expected):
+            raise ValueError("difyctl checksum differs from the official SHA-256")
         binary.chmod(0o500)
         if cli_version(str(binary), stage) != version:
             raise ValueError("downloaded CLI did not report the release version")
@@ -89,19 +129,30 @@ def install_latest(root: Path, current: str) -> None:
         if not (skills / "difyctl/SKILL.md").is_file():
             raise ValueError("difyctl skill was not installed")
         flags = subprocess.run([binary, "login", "--help"], env=env, capture_output=True, text=True, check=True, timeout=30)
-        if not all(flag in flags.stdout for flag in ("--no-browser", "--no-wait", "--no-keyring", "--resume")):
+        if not supports_device_login(flags.stdout):
             raise ValueError("difyctl lacks required device login flags")
         # Only complete, tested packages acquire a version directory visible at startup.
-        package.rename(root / version)
+        (package / "difyctl.sha256").write_text(expected, encoding="ascii")
+        target = root / version
+        if (target / "difyctl").is_file():
+            # Repair a corrupt cache only after the replacement has passed every check.
+            # Never replace files held by another container during a rolling deployment.
+            with (target / "difyctl").open("rb") as old:
+                fcntl.flock(old, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                target.rename(stage / "invalid")
+        elif target.is_dir():
+            target.rename(stage / "incomplete")
+        package.rename(target)
         log.info("Installed difyctl %s", version)
 
 
 def installed(root: Path, bundled: str | None) -> list[Path]:
     if not bundled or not STABLE.fullmatch(bundled) or not root.is_dir():
         return []
-    return sorted((p for p in root.iterdir() if p.name in LINUX_X64_SHA256 and p.is_dir()
+    return sorted((p for p in root.iterdir() if STABLE.fullmatch(p.name) and p.is_dir() and not p.is_symlink()
                    and unpack_version(p.name) > unpack_version(bundled) and (p / "difyctl").is_file()
-                   and (p / "skills/difyctl/SKILL.md").is_file()), key=lambda p: unpack_version(p.name), reverse=True)
+                   and (p / "skills/difyctl/SKILL.md").is_file() and verified_package(p)),
+                  key=lambda p: unpack_version(p.name), reverse=True)
 
 
 @contextmanager

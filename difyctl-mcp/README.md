@@ -165,9 +165,11 @@ Dify 登录 14 天到期，不能延长，也没有 refresh token，所以无法
 
 生产配置通过 `DIFYCTL_AUTO_UPDATE=true` 启用容器内每日检查。首次启动在后台检查 GitHub `langgenius/dify` 最新稳定版，以后每 24 小时检查一次。检查时间和已安装版本保存在数据卷的 `cli-releases/` 中。容器重启会复用已安装的新版和检查时间。数据卷默认保留最近两个已安装版本，其他仍在使用中的版本会延后清理。
 
-更新器只下载镜像随附 `updates.py` 中 `LINUX_X64_SHA256` 已固定的官方稳定版。目前已列入 1.20.0。发现尚待审核的新版时，容器日志记录版本，服务继续使用当前 CLI。要批准后续版本，提交该版本和 Linux x64 二进制摘要，经 PR 审核后部署到本服务。
+发现更高的稳定版时，更新器从同一官方 Release 获取 `difyctl-v<版本>-checksums.txt`，精确匹配唯一的 `difyctl-v<版本>-linux-x64` 条目。GitHub 提供附件摘要时，还会交叉核对清单和二进制的 SHA-256。后续版本无需逐版修改代码或重新构建镜像。此机制信任官方发布渠道，SHA-256 能发现下载损坏，无法防范发布渠道同时被篡改。
 
-下载后二进制须匹配镜像内固定的 SHA-256，才会执行版本、skills 安装和设备登录参数检查。从数据卷恢复或切换版本时，也会在首次执行前按当前镜像重新核对摘要。检查通过后，更新器等当前请求结束，再一起切换 CLI、skills 和操作描述缓存。`/health` 的 `difyctl` 字段显示正在使用的版本。
+更新器在临时目录中校验二进制的 SHA-256，通过后才执行 CLI。它会核对 `version --json` 中的版本，安装 skills 并检查 `difyctl/SKILL.md`，再确认设备登录支持 `--no-browser`、`--no-wait`、`--no-keyring` 和 `--resume`。全部通过后，服务等待当前请求结束，再切换 CLI 和 skills，并清空操作描述缓存。下载、校验或兼容性检查失败时保留当前版本，记录日志，下次定时检查时重试。
+
+每个新安装的版本都保存 `difyctl.sha256`，离线重启时按保存的摘要重新校验。旧版更新器安装的 1.20.0 没有摘要文件，仍使用原有的内置摘要校验。请限制数据卷写入权限。通过 `difyctl_status` 的 `result.difyctl_version` 或内部 `/health` 的 `difyctl` 字段可查看运行版本。
 
 需要回到镜像自带的 CLI 时，将本服务的 `DIFYCTL_AUTO_UPDATE` 设为 `false` 后重新部署。镜像自带版本仍由 Dockerfile 的 `DIFY_VERSION` 和 `DIFYCTL_SHA256` 决定。
 
