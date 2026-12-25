@@ -1,0 +1,6 @@
+*
+!src/
+!src/deltu_mcp/
+!src/deltu_mcp/*.py
+!pyproject.toml
+!requirements.runtime.txt

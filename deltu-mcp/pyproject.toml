@@ -1,0 +1,25 @@
+[project]
+name = "deltu-mcp"
+version = "0.1.0"
+description = "MCP bridge for a locally authorized Deltu CLI"
+requires-python = ">=3.12"
+dependencies = [
+    "mcp==2.3.0",
+    "uvicorn>=0.52,<1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10"]
+
+[project.scripts]
+deltu-mcp = "deltu_mcp.app:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
