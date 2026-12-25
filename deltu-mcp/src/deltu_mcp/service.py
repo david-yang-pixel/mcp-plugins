@@ -27,6 +27,8 @@ class Service:
 
     async def read(self, *args):
         async with self.cli.lock:
+            if self.cli.expected_id is not None and args[0] != "whoami":
+                await self.cli.run("whoami")
             return await self.cli.run(*args)
 
     async def _preview(self, args):

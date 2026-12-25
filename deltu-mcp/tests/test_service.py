@@ -9,11 +9,10 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 from starlette.testclient import TestClient
 
-from deltu_mcp.app import http_app, make_server
+from deltu_mcp.app import make_server
 from deltu_mcp.cli import CLI, command
 from deltu_mcp.service import Service
 
-KEY = "x" * 32
 ME = {"id": "1", "name": "Test"}
 PREVIEW = {"preview": True, "picks": ["r1"], "week": "2026-02-02"}
 SUBMIT = ("self", "--status=stable", "--rock=daily")
@@ -26,35 +25,23 @@ def cli():
 
 @pytest.fixture
 def client(cli):
-    with TestClient(http_app(make_server(Service(cli)), KEY), base_url="http://localhost") as c:
+    with TestClient(
+        make_server(Service(cli)).streamable_http_app(stateless_http=True, json_response=True),
+        base_url="http://localhost:8000",
+    ) as c:
         yield c
 
 
-def request(client, method, params=None, key=KEY):
+def request(client, method, params=None):
     return client.post(
         "/mcp",
-        headers={"Authorization": "Bearer " + key, "Accept": "application/json"},
+        headers={"Accept": "application/json"},
         json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
     )
 
 
 def call(client, tool, **arguments):
     return request(client, "tools/call", {"name": "deltu_" + tool, "arguments": arguments}).json()["result"]
-
-
-def test_discovery(client):
-    assert client.get("/health").json() == {"ok": True}
-    assert client.get("/mcp").status_code == 401
-    assert request(client, "tools/list", key="bad").status_code == 401
-    tools = request(client, "tools/list").json()["result"]["tools"]
-    assert len(tools) == 15
-    assert all(t["name"].startswith("deltu_") for t in tools)
-    assert next(t for t in tools if t["name"] == "deltu_submit")["annotations"]["destructiveHint"]
-
-
-def test_missing_key(cli):
-    with pytest.raises(ValueError):
-        http_app(make_server(Service(cli)), "")
 
 
 @pytest.mark.parametrize(
@@ -133,7 +120,7 @@ def test_cli_failure(script, message):
 
 
 def test_cli_isolation(monkeypatch):
-    monkeypatch.setenv("DELTU_MCP_API_KEY", KEY)
+    monkeypatch.setenv("DELTU_MCP_API_KEY", "fixture-only")
     monkeypatch.setenv("DELTU_TEST_ACCESS_HOST", "invalid")
     script = """import os
 assert 'DELTU_MCP_API_KEY' not in os.environ

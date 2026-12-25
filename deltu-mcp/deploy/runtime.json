@@ -4,18 +4,62 @@
     "auth_key": "DELTU_MCP_API_KEY",
     "health_path": "/health",
     "mounts": [
-      {"source": "@data/state", "destination": "/var/lib/mcp/deltu", "readonly": false}
-    ]
+      {
+        "source": "@data/state",
+        "destination": "/var/lib/mcp/deltu",
+        "readonly": false
+      }
+    ],
+    "public_paths": [
+      "/authorize",
+      "/register",
+      "/token",
+      "/revoke",
+      "/login",
+      "/login/start"
+    ],
+    "oauth_metadata": true
   },
   "environment": {
     "DELTU_MCP_HOST": "0.0.0.0",
     "DELTU_MCP_PORT": "8000",
-    "DELTU_MCP_PUBLIC_HOST": "zendesk.smlershou.top",
-    "DELTU_CONFIG_DIR": "/var/lib/mcp/deltu"
+    "DELTU_MCP_DATA_DIR": "/var/lib/mcp/deltu",
+    "MCP_PUBLIC_URL": "https://zendesk.smlershou.top/deltu-mcp",
+    "MCP_ALLOWED_REDIRECT_URIS": "https://claude.ai/api/mcp/auth_callback https://claude.com/api/mcp/auth_callback https://chatgpt.com/connector_platform_oauth_redirect http://localhost/callback http://127.0.0.1/callback"
   },
   "secrets": {
-    "DELTU_MCP_API_KEY": {"name": "MCP_DELTU_MCP__DELTU_MCP_API_KEY", "required": true},
-    "DELTU_CLI_TGZ_B64": {"name": "MCP_DELTU_MCP__DELTU_CLI_TGZ_B64", "required": true}
+    "DELTU_MCP_API_KEY": {
+      "name": "MCP_DELTU_MCP__DELTU_MCP_API_KEY",
+      "required": true
+    },
+    "DELTU_CLI_TGZ_B64": {
+      "name": "MCP_DELTU_MCP__DELTU_CLI_TGZ_B64",
+      "required": true
+    },
+    "MCP_ALLOWED_EMAILS": {
+      "name": "MCP_DELTU_MCP__MCP_ALLOWED_EMAILS",
+      "required": false
+    },
+    "MCP_ALLOWED_USER_IDS": {
+      "name": "MCP_DELTU_MCP__MCP_ALLOWED_USER_IDS",
+      "required": false
+    },
+    "MCP_STATIC_CLIENT_ID": {
+      "name": "MCP_DELTU_MCP__MCP_STATIC_CLIENT_ID",
+      "required": false
+    },
+    "MCP_STATIC_CLIENT_SECRET": {
+      "name": "MCP_DELTU_MCP__MCP_STATIC_CLIENT_SECRET",
+      "required": false
+    }
   },
-  "secret_files": {}
+  "secret_files": {},
+  "smoke_environment": {
+    "DELTU_MCP_HOST": "0.0.0.0",
+    "DELTU_MCP_PORT": "8000",
+    "DELTU_MCP_DATA_DIR": "/var/lib/mcp/deltu",
+    "MCP_PUBLIC_URL": "https://zendesk.smlershou.top/deltu-mcp",
+    "MCP_ALLOWED_REDIRECT_URIS": "https://claude.ai/api/mcp/auth_callback https://claude.com/api/mcp/auth_callback https://chatgpt.com/connector_platform_oauth_redirect http://localhost/callback http://127.0.0.1/callback",
+    "MCP_ALLOWED_EMAILS": "smoke@example.invalid"
+  }
 }

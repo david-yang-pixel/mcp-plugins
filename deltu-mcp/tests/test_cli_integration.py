@@ -10,11 +10,9 @@ from pathlib import Path
 import pytest
 from starlette.testclient import TestClient
 
-from deltu_mcp.app import http_app, make_server
+from deltu_mcp.app import make_server
 from deltu_mcp.cli import CLI, command
 from deltu_mcp.service import Service
-
-KEY = "k" * 32
 
 
 def test_official_cli(tmp_path, monkeypatch):
@@ -66,13 +64,12 @@ def test_official_cli(tmp_path, monkeypatch):
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as api, command() as prefix:
         thread = threading.Thread(target=api.serve_forever, daemon=True)
         thread.start()
-        app = http_app(make_server(Service(CLI(prefix))), KEY)
-        with TestClient(app, base_url="http://localhost") as client:
+        app = make_server(Service(CLI(prefix))).streamable_http_app(stateless_http=True, json_response=True)
+        with TestClient(app, base_url="http://localhost:8000") as client:
 
             def call(name, **args):
                 result = client.post(
                     "/mcp",
-                    headers={"Authorization": "Bearer " + KEY},
                     json={
                         "jsonrpc": "2.0",
                         "id": 1,

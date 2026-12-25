@@ -10,6 +10,6 @@ RUN --mount=type=secret,id=pip_ca,target=/etc/ssl/certs/ca-certificates.crt pip 
  && useradd --system --uid 10001 --no-create-home mcp \
  && install -d -m 700 -o mcp -g mcp /var/lib/mcp/deltu
 USER 10001:10001
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DELTU_MCP_HOST=0.0.0.0 DELTU_MCP_PORT=8000 DELTU_CONFIG_DIR=/var/lib/mcp/deltu
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DELTU_MCP_HOST=0.0.0.0 DELTU_MCP_PORT=8000 DELTU_MCP_DATA_DIR=/var/lib/mcp/deltu
 EXPOSE 8000
 CMD ["deltu-mcp", "http"]

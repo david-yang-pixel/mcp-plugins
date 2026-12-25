@@ -40,7 +40,10 @@ class SignedOut(ToolError):
 
 
 class CLI:
-    def __init__(self, prefix, timeout=90):
+    def __init__(self, prefix, timeout=90, *, config_dir=None, on_signed_out=None, expected_id=None):
+        self.config_dir = config_dir
+        self.expected_id = expected_id
+        self.on_signed_out = on_signed_out
         self.prefix = prefix
         self.timeout = timeout
         self.lock = asyncio.Lock()
@@ -57,6 +60,8 @@ class CLI:
             for k in ("HOME", "PATH", "LANG", "DELTU_CONFIG_DIR", "NODE_EXTRA_CA_CERTS")
             if k in os.environ
         }
+        if self.config_dir is not None:
+            env["DELTU_CONFIG_DIR"] = env["HOME"] = str(self.config_dir)
         return await asyncio.create_subprocess_exec(
             *self.prefix,
             *args,
@@ -85,6 +90,9 @@ class CLI:
                 await process.wait()
         code = process.returncode
         if code == 3:
+            if self.on_signed_out:
+                self.on_signed_out()
+                raise SignedOut("Deltu 登录失效，请重新连接 MCP 并授权。")
             raise SignedOut("Deltu 未登录或授权已过期，请使用 deltu_login 或在终端运行 deltu login。")
         if code == 4 or (submit and code not in (0, 1)):
             raise ToolError(uncertain)
@@ -100,4 +108,8 @@ class CLI:
             raise ToolError(uncertain if submit else "Deltu CLI 返回了无效 JSON。") from None
         if code != (2 if preview else 0) or (preview and data.get("preview") is not True):
             raise ToolError("Deltu CLI 返回了意外的退出码或预览。")
+        if args[0] == "whoami" and self.expected_id is not None and data.get("id") != self.expected_id:
+            if self.on_signed_out:
+                self.on_signed_out()
+            raise SignedOut("登录身份与授权不一致，请重新连接。")
         return data
