@@ -359,6 +359,7 @@ def create_app(settings: Settings | None = None, *, runner: Runner | None = None
             runner.binary = str(package / "difyctl")
             settings.skills_dir = package / "skills"
             service.descriptors.clear()
+            service.help_pages.clear()
             version = package.name
             log.info("Using difyctl %s", version)
 

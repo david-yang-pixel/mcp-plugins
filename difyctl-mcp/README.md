@@ -104,7 +104,9 @@ Dify 登录 14 天到期，不能延长，也没有 refresh token，所以无法
 调用方式固定为 `DIFY_CONFIG_DIR=<该账号目录> difyctl <words> --input @- --json`：
 
 - 账号由访问令牌的 subject 确定，调用方不能指定配置目录；不经过 shell，业务参数全部用 JSON 走 stdin。
-- 操作名需匹配 `^[a-z0-9_]+([. ][a-z0-9_]+)*$`，且 `difyctl help <id> --json` 返回的 descriptor 必须带 `op`（本地命令如 `install skills`、`set config`、`login` 不能执行）。单条 descriptor 可由 `difyctl_help` 直接填充，下次执行时复用。缓存存活 1 小时，最多保留 2048 条，同一账号、同一操作的并发查找共享一次 CLI 调用。
+- 操作名需匹配 `^[a-z0-9_]+([. ][a-z0-9_]+)*$`，且 `difyctl help <id> --json` 返回的 descriptor 必须带 `op`（本地命令如 `install skills`、`set config`、`login` 不能执行）。
+- `difyctl_help` 查询精确操作名（如 `get.console_app`）时，与执行前的操作描述查询共享缓存和并发查找。只缓存成功、无诊断或截断且 `op` 完全匹配的描述，按账号隔离，1 小时过期，最多 2048 条。切换登录或工作空间、刷新目录、CLI 更新时清空对应缓存。每次业务调用仍实际执行。帮助请求也逐次检查账号和权限、脱敏、按需保存大文件并记录审计。
+- 目录概览、非空搜索页和以空格分隔的精确帮助按账号、原始词序单独缓存最多 60 秒。最多保留 32 页，每页最多 32 KiB，序列化内容共不超过 1 MiB。目录页不参与业务操作的权限判断。空结果、诊断、错误和截断响应跳过缓存。账号、工作空间、目录或 CLI 版本变化时一并失效。
 - 子进程环境变量只有 `PATH`、`HOME`、`DIFY_CONFIG_DIR`、`DIFY_OUTPUT=json` 和代理变量；不设置 `DIFY_TOKEN`、`DIFY_WORKSPACE_ID`。
 - 同一账号的登录切换、`use workspace`、`logout` 与普通调用用读写锁隔开；锁为写者优先，持续的调用不能阻止 logout 或重新授权。
 
@@ -181,6 +183,10 @@ uv run --locked pytest -q
 ```
 
 测试用 `tests/fake_difyctl.py` 模拟 difyctl 1.19 的 JSON 输出、退出码和登录状态，覆盖设计文档第 14 节的验收项。真实 difyctl 的行为以 1.19.0 源码核对。
+
+在此目录运行 `PYTHONPATH=src uv run --locked python benchmarks/bench_help.py --rounds 50`。追加 `--query console_app` 可复测关键词搜索，默认查询 `get.console_app`。将 `PYTHONPATH` 换成基线版本的 `difyctl-mcp/src` 可用同一脚本复测。脚本通过真实子进程运行测试替身，校验每次响应，在单次冷查、重复热查、每轮清空缓存后四并发查询三种场景下报告 `Service.help` 延迟、吞吐量和子进程数。测试无需凭据，耗时不含 HTTP 和 Dify 上游请求。
+
+Linux 上的 CPython 环境安装 `uvloop`，Uvicorn 启动时自动选用。用 `uv run --locked pytest -q -s tests/bench_help_http.py` 可通过本机 HTTP 连接复测精确帮助、关键词和目录概览。脚本使用测试账号、临时目录和 CLI 替身，各调用 22 次，单列第一次耗时，后 20 次统计中位数、P95 和串行吞吐量。对比不同版本时需分别按各自的锁文件安装依赖。
 
 ## 风险和未验证项
 

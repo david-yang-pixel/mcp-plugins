@@ -60,6 +60,180 @@ def test_descriptor_cache_uses_raw_help_data_and_invalidates_on_catalog_error(se
     assert [call[0] for call in calls] == ["help", "get", "help", "get"]
 
 
+def test_exact_help_reuses_metadata_only_and_rechecks_scope_and_expiry(service, caplog):
+    op = "get.one"
+    descriptor = {"op": op, "effect": "read", "summary": "dfoa_test", "examples": [{"input": {}}]}
+    service.runner.run.side_effect = [Run(0, json.dumps(descriptor), ""), Run(0, '{"value":1}', ""),
+                                      Run(0, '{"value":2}', ""), Run(0, '{"op":"get.one","summary":"new"}', "")]
+
+    async def exercise():
+        assert (await service.execute(TOKEN, 0, op, {}))["result"]["value"] == 1
+        key = (ACCOUNT, ("get", "one"))
+        expiry, raw = service.descriptors[key]
+        first = await service.help(TOKEN, op)
+        assert first["result"]["summary"] == "dfoa_[REDACTED]"
+        first["result"]["examples"][0]["input"]["mutated"] = True
+        unprivileged = SimpleNamespace(subject=ACCOUNT, client_id="client", scopes=[])
+        assert (await service.help(unprivileged, op))["error"]["code"] == "insufficient_scope"
+        service.store.adopt_session(ACCOUNT, EMAIL, str(service.account(TOKEN, 0).config_dir), int(time.time()) + 3600)
+        second = await service.help(TOKEN, op)
+        assert second["result"]["examples"][0]["input"] == {}
+        assert second["result"]["mcp_tool"] == "difyctl_read" and second["notices"] and not first["notices"]
+        assert service.descriptors[key] == (expiry, descriptor)
+        assert (await service.execute(TOKEN, 0, op, {}))["result"]["value"] == 2
+        service.descriptors[key] = (0, raw)
+        assert (await service.help(TOKEN, op))["result"]["summary"] == "new"
+
+    with caplog.at_level("INFO", logger="difyctl_mcp.audit"):
+        asyncio.run(exercise())
+    assert [call.args[0][0] for call in service.runner.run.await_args_list] == ["help", "get", "get", "help"]
+    events = [json.loads(record.message) for record in caplog.records if record.name == "difyctl_mcp.audit"]
+    assert [e["outcome"] for e in events if e["tool"] == "difyctl_help"] == ["success", "failed", "success", "success"]
+    assert "dfoa_test" not in caplog.text
+
+
+def test_cached_help_isolated_by_account_workspace_and_catalog(service):
+    other = SimpleNamespace(subject="other", client_id="client", scopes=TOKEN.scopes)
+    service.store.adopt_session("other", "other@example.invalid", "other", int(time.time()) + 3600)
+    replies = ["first", "other", "changed", "workspace", "refreshed", "catalog"]
+    service.runner.run.side_effect = [Run(0, json.dumps({"op": "get.one", "summary": value}), "") for value in replies]
+
+    async def exercise():
+        for token, expected in [(TOKEN, "first"), (other, "other"), (TOKEN, "first")]:
+            assert (await service.help(token, "get.one"))["result"]["summary"] == expected
+        await service.use_workspace(TOKEN, "ws-2")
+        assert (await service.help(TOKEN, "get.one"))["result"]["summary"] == "workspace"
+        await service.refresh_catalog(TOKEN)
+        assert (await service.help(TOKEN, "get.one"))["result"]["summary"] == "catalog"
+        assert (await service.help(other, "get.one"))["result"]["summary"] == "other"
+
+    asyncio.run(exercise())
+    assert service.runner.run.await_count == 6
+
+
+def test_concurrent_help_shapes_each_large_result_separately(service):
+    service.settings.max_output_chars = 64
+    service.runner.run.return_value = Run(0, json.dumps({"op": "get.one", "text": "dfoa_test " * 100}), "")
+
+    async def exercise():
+        first, second = await asyncio.gather(service.help(TOKEN, "get.one"), service.help(TOKEN, "get.one"))
+        third = await service.help(TOKEN, "get.one")
+        work = service.account(TOKEN, 0).workdir
+        paths = {work / response["result"]["output_file"] for response in (first, second, third)}
+        assert len(paths) == 3 and all("dfoa_[REDACTED]" in path.read_text() for path in paths)
+
+    asyncio.run(exercise())
+    assert service.runner.run.await_count == 1
+
+
+def test_empty_searches_errors_and_cli_notices_are_not_replayed(service):
+    service.runner.run.side_effect = [
+        Run(0, '{"op":"get.one"}', ""), Run(0, '{"entries":[]}', ""), Run(0, '{"entries":[{"id":"get one"}]}', ""),
+        Run(7, "", "", error={"code": "rate_limited"}), Run(0, '{"op":"get.two"}', "", notices=["notice"]),
+        Run(0, '{"op":"get.two"}', ""),
+    ]
+
+    async def exercise():
+        await service.help(TOKEN, "get.one")
+        assert (await service.help(TOKEN, "get one"))["result"]["entries"] == []
+        assert (await service.help(TOKEN, "get one"))["result"]["entries"]
+        assert (await service.help(TOKEN, "get.two"))["retry_after_seconds"] == 60
+        assert (await service.help(TOKEN, "get.two"))["notices"] == ["notice"]
+        assert (await service.help(TOKEN, "get.two"))["notices"] == []
+
+    asyncio.run(exercise())
+    assert service.runner.run.await_count == 6
+
+
+def test_catalog_pages_use_literal_terms_and_account_not_execution_cache(service, monkeypatch):
+    monkeypatch.setattr("difyctl_mcp.service.HELP_PAGE_CAPACITY", 2)
+    other = SimpleNamespace(subject="other", client_id="client", scopes=TOKEN.scopes)
+    service.store.adopt_session("other", "other@example.invalid", "other", int(time.time()) + 3600)
+    calls = []
+
+    async def cli(args, **kwargs):
+        calls.append(args)
+        if args == ["help", "--json"]:
+            return Run(0, '{"get":{"count":3}}', "")
+        return Run(0, json.dumps({"entries": [{"id": "get one", "summary": str(len(calls))}]}), "")
+
+    service.runner.run.side_effect = cli
+
+    async def exercise():
+        first = await service.help(TOKEN, "get one")
+        first["result"]["entries"].clear()
+        assert (await service.help(TOKEN, "get one"))["result"]["entries"][0]["summary"] == "1"
+        assert (await service.help(other, "get one"))["result"]["entries"][0]["summary"] == "2"
+        assert not service.descriptors
+        assert (await service.help(TOKEN, None))["mcp_usage"]
+        assert (await service.help(TOKEN, ""))["mcp_usage"]
+        assert len(calls) == 3 and len(service.help_pages) == 2
+        assert (ACCOUNT, ("get", "one")) not in service.help_pages
+        expires, raw = service.help_pages[(ACCOUNT, ())]
+        assert time.monotonic() < expires <= time.monotonic() + 60
+        service.help_pages[(ACCOUNT, ())] = (0, raw)
+        await service.help(TOKEN, None)
+        assert len(calls) == 4
+        await service.refresh_catalog(TOKEN)
+        assert list(service.help_pages) == [("other", ("get", "one"))]
+
+    asyncio.run(exercise())
+
+
+def test_catalog_pages_skip_oversized_diagnostics_and_late_replies(service):
+    result = json.dumps({"entries": [{"id": "get one", "summary": "描述" * 6000}]}, ensure_ascii=False)
+    normal = '{"entries":[{"id":"get one"}]}'
+
+    async def delayed(args, **kwargs):
+        service.clear_descriptors(ACCOUNT)
+        return Run(0, normal, "")
+
+    async def exercise():
+        service.runner.run.side_effect = [Run(0, result, ""), Run(0, normal, "notice"), Run(0, normal, "", truncated=True)]
+        for _ in range(3):
+            await service.help(TOKEN, "get")
+            assert not service.help_pages
+        service.runner.run.side_effect = delayed
+        await service.help(TOKEN, "get")
+        assert not service.help_pages
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("dotted", [
+    Run(0, '{"entries":[{"id":"get one"}]}', ""),
+    Run(0, '{"op":"get.other"}', ""),
+    Run(0, '{"op":"get.one"}', "diagnostic"),
+    Run(0, '{"op":"get.one"}', "", truncated=True),
+    Run(7, "", "", error={"code": "rate_limited"}),
+])
+def test_ambiguous_or_failed_help_does_not_answer_execution_lookup(service, dotted):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def describe(args, **_):
+        if args == ["help", "get.one", "--json"]:
+            started.set()
+            await release.wait()
+            return dotted
+        assert args == ["help", "get", "one", "--json"]
+        return Run(0, '{"op":"get.one","summary":"exact"}', "")
+
+    service.runner.run.side_effect = describe
+
+    async def exercise():
+        direct = asyncio.create_task(service.help(TOKEN, "get.one"))
+        await started.wait()
+        lookup = asyncio.create_task(service.descriptor(service.account(TOKEN, 0), ["get", "one"]))
+        await asyncio.sleep(0)
+        assert service.runner.run.await_count == 1
+        release.set()
+        reply, raw = await asyncio.gather(direct, lookup)
+        assert reply["exit_code"] == dotted.exit_code and raw["summary"] == "exact"
+        assert service.runner.run.await_count == 2
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=2))
+
+
 def test_descriptor_lookup_singleflight_lru_and_expiry(service, monkeypatch):
     monkeypatch.setattr("difyctl_mcp.service.DESCRIPTOR_CAPACITY", 2)
     started, release = asyncio.Event(), asyncio.Event()
@@ -106,8 +280,7 @@ def test_catalog_clear_during_help_discards_stale_seeds(service):
         nonlocal help_calls
         if args[0] == "help":
             help_calls += 1
-            if help_calls == 2:
-                started.set()
+            started.set()
             await release.wait()
             return Run(0, '{"op":"get.one"}', "")
         return Run(0, "{}", "")
@@ -121,7 +294,7 @@ def test_catalog_clear_during_help_discards_stale_seeds(service):
         await service.refresh_catalog(TOKEN)
         release.set()
         await asyncio.gather(direct, lookup)
-        assert not service.descriptors
+        assert help_calls == 1 and not service.descriptors and not service.descriptor_flights
 
     asyncio.run(asyncio.wait_for(exercise(), timeout=2))
 
