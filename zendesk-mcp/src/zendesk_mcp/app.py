@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from .client import _oauth_provider
@@ -24,6 +24,8 @@ from .tools import handle_tool_call
 
 
 logger = logging.getLogger("zendesk_mcp")
+# Inherit Uvicorn's INFO handler without enabling unrelated application logs.
+tool_logger = logging.getLogger("uvicorn.error.zendesk_mcp")
 
 
 def _check_auth(
@@ -91,6 +93,23 @@ def _tool_result(request_id: Any, payload: dict[str, Any]) -> dict[str, Any]:
             "isError": not ok,
         },
     }
+
+
+def _call_tool_response(
+    request_id: Any, name: str, arguments: dict[str, Any], settings: Settings, started: float,
+) -> JSONResponse:
+    # Tool results already contain JSON values. Render in the same worker as
+    # the upstream call, avoiding a second FastAPI walk on the event loop.
+    success = False
+    try:
+        payload = handle_tool_call(name, arguments, settings=settings)
+        response = JSONResponse(_tool_result(request_id, payload))
+        success = bool(payload.get("success"))
+        return response
+    finally:
+        tool_logger.info(
+            "tool_call name=%s success=%s elapsed=%.3f", name, success, time.perf_counter() - started,
+        )
 
 
 def _tools_list(request_id: Any, settings: Settings) -> dict[str, Any]:
@@ -268,15 +287,9 @@ def create_app() -> FastAPI:
         arguments = params.get("arguments", {})
         if not isinstance(arguments, dict):
             return _jsonrpc_error(request_id, -32602, "arguments must be an object")
-        started = time.perf_counter()
-        payload = await run_in_threadpool(handle_tool_call, name, arguments, settings=settings)
-        logger.info(
-            "tool_call name=%s success=%s elapsed=%.3f",
-            name,
-            payload.get("success"),
-            time.perf_counter() - started,
+        return await run_in_threadpool(
+            _call_tool_response, request_id, name, arguments, settings, time.perf_counter(),
         )
-        return _tool_result(request_id, payload)
 
     return app
 

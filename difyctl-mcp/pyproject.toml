@@ -6,6 +6,7 @@ requires-python = ">=3.12"
 dependencies = [
     "mcp==2.3.0",
     "uvicorn>=0.52,<1",
+    "uvloop==0.22.1; sys_platform == 'linux' and implementation_name == 'cpython'",
 ]
 
 [project.optional-dependencies]

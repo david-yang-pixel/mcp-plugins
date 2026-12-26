@@ -6,7 +6,9 @@ import asyncio
 import hashlib
 import math
 import re
+import sys
 import time
+from array import array
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -38,14 +40,31 @@ RepoKey = tuple[str, str]
 
 
 @dataclass(slots=True)
+class IndexedFile:
+    metadata: dict[str, Any]
+    text: str
+    starts: array
+
+    def size(self) -> int:
+        return (
+            sys.getsizeof(self) + sys.getsizeof(self.text) + sys.getsizeof(self.starts)
+            + sys.getsizeof(self.metadata)
+            + sum(sys.getsizeof(k) + sys.getsizeof(v) for k, v in self.metadata.items())
+        )
+
+
+@dataclass(slots=True)
 class CachedResponse:
+    key: CacheKey
     content: bytes
     headers: dict[str, str]
     expires_at: float
     size: int
+    read_once: bool = False
+    file: IndexedFile | None = None
 
     def response(self) -> httpx.Response:
-        return httpx.Response(200, content=self.content, headers=self.headers)
+        return httpx.Response(200, content=self.content, headers=self.headers, extensions={"github_entry": self})
 
 
 class GitHubHTTP:
@@ -54,6 +73,13 @@ class GitHubHTTP:
         self.responses: OrderedDict[CacheKey, CachedResponse] = OrderedDict()
         self.response_bytes = 0
         self.repo_access: OrderedDict[RepoKey, tuple[float, dict[str, Any]]] = OrderedDict()
+        self.pending: dict[CacheKey, asyncio.Task[httpx.Response]] = {}
+
+    async def cancel_pending(self) -> None:
+        tasks = tuple(self.pending.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def get_response(self, key: CacheKey) -> CachedResponse | None:
         entry = self.responses.get(key)
@@ -83,8 +109,26 @@ class GitHubHTTP:
             return
         while len(self.responses) >= _CACHE_MAX_ENTRIES or self.response_bytes + size > _CACHE_MAX_BYTES:
             self.remove_response(next(iter(self.responses)))
-        self.responses[key] = CachedResponse(response.content, headers, time.monotonic() + ttl, size)
+        entry = CachedResponse(key, response.content, headers, time.monotonic() + ttl, size)
+        self.responses[key] = entry
+        response.extensions["github_entry"] = entry
         self.response_bytes += size
+
+    def attach_file(self, entry: CachedResponse, file: IndexedFile) -> None:
+        # Index lifetime follows the exact HTTP response, including eviction or revocation.
+        if self.responses.get(entry.key) is not entry or entry.file is not None:
+            return
+        if any(not isinstance(v, (str, int, type(None))) for v in file.metadata.values()):
+            return
+        extra = file.size()
+        if entry.size + extra > _CACHE_MAX_BYTES:
+            return
+        self.responses.move_to_end(entry.key)
+        while self.response_bytes + extra > _CACHE_MAX_BYTES:
+            self.remove_response(next(iter(self.responses)))
+        entry.file = file
+        entry.size += extra
+        self.response_bytes += extra
 
     def get_repo_access(self, repo: str, token: str) -> dict[str, Any] | None:
         key = (repo.lower(), token_hash(token))
@@ -237,6 +281,37 @@ async def get(
     entry = state.get_response(key) if state is not None else None
     if entry is not None and entry.expires_at > time.monotonic():
         return entry.response()
+
+    if state is None or not _CONTENTS.fullmatch(path):
+        return await _fetch(key, state, entry, token, timeout, transport, params)
+
+    # Different ranges of one file use the same upstream GET. Do not share
+    # across tokens, refs, representations or separate application lifetimes.
+    task = state.pending.get(key)
+    if task is None or task.done():
+        task = asyncio.create_task(_fetch(key, state, entry, token, timeout, transport, params))
+        state.pending[key] = task
+
+        def finished(done: asyncio.Task[httpx.Response]) -> None:
+            if state.pending.get(key) is done:
+                del state.pending[key]
+            if not done.cancelled():
+                done.exception()  # all waiters might have disconnected
+
+        task.add_done_callback(finished)
+    return await asyncio.shield(task)
+
+
+async def _fetch(
+    key: CacheKey,
+    state: GitHubHTTP | None,
+    entry: CachedResponse | None,
+    token: str,
+    timeout: float,
+    transport: httpx.AsyncBaseTransport | None,
+    params: dict[str, str] | None,
+) -> httpx.Response:
+    path, _, accept, _ = key
     etag = entry.headers.get("etag") if entry is not None else None
     transient_retries = 0
     rate_retried = False

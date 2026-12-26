@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from datetime import datetime, timezone
 from email.utils import formatdate
 from types import SimpleNamespace
@@ -18,6 +19,140 @@ from github_mcp.settings import get_settings
 SETTINGS = SimpleNamespace(github_token="synthetic-read-token", github_timeout_seconds=5)
 REPO = "o/r"
 RELEASES = f"/repos/{REPO}/releases"
+
+
+def _file(text: str, **headers):
+    return httpx.Response(200, headers=headers, json={
+        "type": "file", "encoding": "base64", "content": base64.b64encode(text.encode()).decode(),
+    })
+
+
+async def _read(settings=SETTINGS, **args):
+    return await tools.handle("github_get_file", {"repo": REPO, "path": "a", **args}, settings)
+
+
+def test_file_readers_share_fetch_not_cancellation_tokens_refs_or_errors():
+    started = asyncio.Event()
+    release = asyncio.Event()
+    requests = []
+
+    async def upstream(request):
+        key = (request.headers["Authorization"], request.url.params["ref"])
+        requests.append(key)
+        started.set()
+        await release.wait()
+        if key[0] == "Bearer denied":
+            return httpx.Response(403)
+        return _file(f"first\n{key[1]}\nlast")
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            state = github_http.GitHubHTTP(client)
+            with github_http.use(state):
+                denied = SimpleNamespace(github_token="denied", github_timeout_seconds=5)
+                caller = asyncio.create_task(_read(ref="main"))
+                await started.wait()
+                readers = asyncio.gather(
+                    _read(ref="main", start_line=1, end_line=1),
+                    _read(ref="main", start_line=2),
+                    _read(ref="other", start_line=2),
+                    _read(denied, ref="main"), _read(denied, ref="main"),
+                )
+                await asyncio.sleep(0)
+                caller.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await caller
+                release.set()
+                a, b, c, d, e = await readers
+                assert [v["data"]["content"] for v in (a, b, c)] == ["first\n", "main\nlast", "other\nlast"]
+                assert d["code"] == e["code"] == "GITHUB_FORBIDDEN"
+                assert len(requests) == 3 and not state.pending
+                assert (await _read(denied, ref="main"))["code"] == "GITHUB_FORBIDDEN"
+                assert len(requests) == 4
+
+    asyncio.run(exercise())
+
+
+def test_first_whole_file_read_retains_only_http_body_until_reused():
+    async def exercise():
+        transport = httpx.MockTransport(lambda request: _file("A\r\n二\u2028C\nD"))
+        async with httpx.AsyncClient(transport=transport) as client:
+            state = github_http.GitHubHTTP(client)
+            with github_http.use(state):
+                first = await _read(max_chars=4)
+                entry = next(iter(state.responses.values()))
+                size = state.response_bytes
+                assert entry.file is None
+                assert first["data"]["total_lines"] == 4 and first["data"]["content_chars"] == 8
+                assert first == await _read(max_chars=4)
+                assert entry.file is not None and state.response_bytes == size + entry.file.size()
+                assert (await _read(start_line=2, end_line=2))["data"]["content"] == "二\u2028"
+
+    asyncio.run(exercise())
+
+
+def test_indexed_file_revalidates_and_drops_old_data_on_changes_or_revocation(monkeypatch):
+    clock = SimpleNamespace(monotonic=lambda: clock.now, now=0)
+    monkeypatch.setattr(github_http, "time", clock)
+    pending = iter([_file("A\r\n二\u2028C\nD", etag='"1"'), httpx.Response(304),
+                    _file("changed", etag='"2"'), httpx.Response(403), _file("restored")])
+    conditions = []
+
+    def upstream(request):
+        conditions.append(request.headers.get("if-none-match"))
+        return next(pending)
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            state = github_http.GitHubHTTP(client)
+            with github_http.use(state):
+                first = (await _read(start_line=1))["data"]
+                first["path"] = "modified by caller"
+                entry = next(iter(state.responses.values()))
+                assert entry.file is not None and state.response_bytes >= len(entry.content) + entry.file.size()
+                part = (await _read(start_line=2, end_line=3, max_chars=3))["data"]
+                assert part["path"] is None and part["content"] == "二\u2028C"
+                assert (part["total_lines"], part["end_line"], part["content_chars"]) == (4, 3, 4)
+                assert (await _read(start_line=6))["data"]["content"] == ""
+                assert len(conditions) == 1
+                clock.now += 46
+                assert (await _read(start_line=4))["data"]["content"] == "D"
+                clock.now += 46
+                assert (await _read())["data"]["content"] == "changed"
+                clock.now += 46
+                assert (await _read())["code"] == "GITHUB_FORBIDDEN"
+                assert state.response_bytes == 0
+                assert (await _read())["data"]["content"] == "restored"
+                assert conditions == [None, '"1"', '"1"', '"2"', None]
+
+    asyncio.run(exercise())
+
+
+def test_file_index_obeys_cache_control_and_shared_byte_budget(monkeypatch):
+    def upstream(request):
+        ref = request.url.params["ref"]
+        if ref == "huge":
+            return _file("\n" * 1000)
+        return _file("abc", **{"cache-control": ref})
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            state = github_http.GitHubHTTP(client)
+            with github_http.use(state):
+                await _read(ref="no-store", end_line=1)
+                assert not state.responses
+                await _read(ref="main", end_line=1)
+                entry = next(iter(state.responses.values()))
+                monkeypatch.setattr(github_http, "_CACHE_MAX_BYTES", entry.size + 100)
+                await _read(ref="next", end_line=1)
+                assert len(state.responses) == 1 and entry.key not in state.responses
+                assert state.response_bytes <= github_http._CACHE_MAX_BYTES
+                monkeypatch.setattr(github_http, "_CACHE_MAX_BYTES", 4000)
+                assert (await _read(ref="huge", end_line=1))["data"]["total_lines"] == 1000
+                assert list(state.responses.values())[-1].file is None
+                assert state.response_bytes <= 4000
+
+    asyncio.run(exercise())
 
 
 def test_lifespan_reuses_one_client_for_read_and_write(monkeypatch):

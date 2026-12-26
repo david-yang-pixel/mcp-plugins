@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import re
+from array import array
 from fnmatch import fnmatchcase
+from itertools import accumulate
 from typing import Any, Awaitable, Callable
 from urllib.parse import quote
 
@@ -962,6 +964,9 @@ async def _get_file(arguments: dict[str, Any], settings: Settings) -> dict[str, 
         raise ValueError("end_line must be >= start_line")
     params = {"ref": ref} if ref else None
     resp = await _get(settings, f"/repos/{repo}/contents/{quote(path)}", params=params)
+    entry = resp.extensions.get("github_entry")
+    if entry is not None and entry.file is not None:
+        return _file_slice(entry.file, start_line, end_line, max_chars)
     data = resp.json()
     if isinstance(data, list):
         entries = [
@@ -989,19 +994,43 @@ async def _get_file(arguments: dict[str, Any], settings: Settings) -> dict[str, 
         except UnicodeDecodeError:
             result["binary"] = True
             return success(result)
-        lines = text.splitlines(keepends=True)
-        result["total_lines"] = len(lines)
-        if start_line is not None or end_line is not None:
-            first = start_line or 1
-            text = "".join(lines[first - 1:end_line])
-            result["start_line"] = first
-            result["end_line"] = first + len(text[:max_chars].splitlines()) - 1
-        result["content"] = text[:max_chars]
-        if len(text) > max_chars:
-            result["content_truncated"] = True
-            result["content_chars"] = len(text)
+        # A single whole-file read only needs the HTTP cache. Build the
+        # additional index on a repeated read or an explicit line range.
+        if start_line is None and end_line is None and (entry is None or not entry.read_once):
+            if entry is not None:
+                entry.read_once = True
+            result["total_lines"] = len(text.splitlines())
+            return _file_result(result, text[:max_chars], len(text))
+        # Index Unicode character offsets, including the sentinel after the last line.
+        starts = array("I", accumulate(map(len, text.splitlines(keepends=True)), initial=0))
+        file = github_http.IndexedFile(result, text, starts)
+        state = github_http.current.get()
+        if entry is not None and state is not None:
+            state.attach_file(entry, file)
+        return _file_slice(file, start_line, end_line, max_chars)
     elif data.get("type") == "file":
         result["note"] = "File too large for the contents API (over 1 MB); content not returned."
+    return success(result)
+
+
+def _file_slice(file: github_http.IndexedFile, start: int | None, end: int | None, limit: int) -> dict[str, Any]:
+    total = len(file.starts) - 1
+    first = start or 1
+    left = file.starts[min(first - 1, total)]
+    right = file.starts[min(end, total) if end is not None else total]
+    content = file.text[left:min(right, left + limit)]
+    result = {**file.metadata, "total_lines": total}
+    if start is not None or end is not None:
+        result["start_line"] = first
+        result["end_line"] = first + len(content.splitlines()) - 1
+    return _file_result(result, content, right - left)
+
+
+def _file_result(result: dict[str, Any], content: str, length: int) -> dict[str, Any]:
+    result["content"] = content
+    if length > len(content):
+        result["content_truncated"] = True
+        result["content_chars"] = length
     return success(result)
 
 

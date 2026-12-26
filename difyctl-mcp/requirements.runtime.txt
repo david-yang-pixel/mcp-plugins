@@ -94,3 +94,5 @@ uvicorn==0.54.0
     # via
     #   difyctl-mcp
     #   mcp
+uvloop==0.22.1 ; implementation_name == 'cpython' and sys_platform == 'linux'
+    # via difyctl-mcp

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .files import account_directory, prepare_download, remove_if_over_quota, remove_tree, save_output
-from .policy import (TOOL_FOR_LEVEL, PolicyError, check_files, check_input, classify, effect_name, tool_for, words)
+from .policy import (OPERATION, TOOL_FOR_LEVEL, PolicyError, check_files, check_input, classify, effect_name, tool_for, words)
 from .oauth import SERVICE_CLIENT
 from .runner import Run, Runner, RunnerBusy, redact, redact_value
 from .settings import LEVELS, SCOPES, Settings
@@ -28,6 +28,9 @@ WORKSPACE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}")
 SESSION_ENDED = {"auth_expired", "not_logged_in"}
 PREVIEW_CHARS = 2000
 DESCRIPTOR_CAPACITY = 2048
+HELP_PAGE_CAPACITY = 32
+HELP_PAGE_MAX_BYTES = 32 * 1024
+HELP_PAGE_TTL_SECONDS = 60
 WARN_BEFORE_SECONDS = 3 * 24 * 3600
 UNPARSED = object()
 DescriptorKey = tuple[str, tuple[str, ...]]
@@ -105,6 +108,11 @@ class Failure(Exception):
 def token_level(scopes) -> int:
     levels = [SCOPE_LEVELS[s] for s in scopes or [] if s in SCOPE_LEVELS]
     return max(levels) if levels else -1
+
+
+def _clean_help(run: Run) -> bool:
+    return (run.exit_code == 0 and not run.timed_out and not run.truncated
+            and not run.stderr.strip() and not run.notices and run.error is None)
 
 
 def needs_attention(result) -> bool:
@@ -187,6 +195,7 @@ class Service:
         self.running: dict[str, int] = defaultdict(int)
         self.descriptors: OrderedDict[DescriptorKey, tuple[float, dict]] = OrderedDict()
         self.descriptor_flights: dict[DescriptorKey, asyncio.Future] = {}
+        self.help_pages: OrderedDict[DescriptorKey, tuple[float, bytes]] = OrderedDict()
 
     # Identity ------------------------------------------------------------------
     def renewal(self) -> Failure:
@@ -226,7 +235,7 @@ class Service:
 
     def clear_descriptors(self, account_id: str) -> None:
         self.locks[account_id].catalog_revision += 1
-        for cache in (self.descriptors, self.descriptor_flights):
+        for cache in (self.descriptors, self.descriptor_flights, self.help_pages):
             for key in [key for key in cache if key[0] == account_id]:
                 del cache[key]
 
@@ -254,47 +263,54 @@ class Service:
         finally:
             self.running[account.account_id] -= 1
 
-    async def descriptor(self, account: Account, op_words: list[str]) -> dict:
+    async def _descriptor_reply(self, account: Account, op_words: list[str], *, dotted: bool = False) -> tuple[Run, object]:
+        """Share only exact catalog metadata. Each caller handles its own output and errors."""
         key = (account.account_id, tuple(op_words))
+        operation = ".".join(op_words)
+        args = ["help", operation, "--json"] if dotted else ["help", *op_words, "--json"]
         while True:
             cached = self.descriptors.get(key)
             if cached and cached[0] > time.monotonic():
                 self.descriptors.move_to_end(key)
-                return cached[1]
+                return Run(0, "", ""), cached[1]
             if cached:
                 del self.descriptors[key]
             pending = self.descriptor_flights.get(key)
             if pending is None:
                 break
             # A cancelled caller must not cancel the lookup for other callers.
-            data, error = await asyncio.shield(pending)
+            required_args, reply, error = await asyncio.shield(pending)
+            if required_args is not None and required_args != args:
+                continue  # Retry with our own spelling after a non-exact response.
             if error is not None:
                 raise error
-            if data is not None:
-                return data
+            if reply is not None:
+                return reply
             # The lookup's owner was cancelled; another caller can take over.
         pending = asyncio.get_running_loop().create_future()
         self.descriptor_flights[key] = pending
         try:
-            data = await self._load_descriptor(account, op_words)
-            if self.descriptor_flights.get(key) is pending and key not in self.descriptors:
-                # A concurrent help call may already have seeded a descriptor or cleared this lookup.
+            run = await self._run(account, args, timeout=None if dotted else 60)
+            data = run.json(UNPARSED)
+            # Dotted help and execution's split arguments can also return search results,
+            # diagnostics or aliases. Don't discard or replay those on a later cache hit.
+            exact = _clean_help(run) and isinstance(data, dict) and data.get("op") == operation
+            if exact and self.descriptor_flights.get(key) is pending and key not in self.descriptors:
                 self.cache_descriptor(key, data)
-            pending.set_result((data, None))
-            return data
+            pending.set_result((None if exact else args, (run, data), None))
+            return run, data
         except asyncio.CancelledError:
-            pending.set_result((None, None))
+            pending.set_result((None, None, None))
             raise
         except Exception as exc:
-            pending.set_result((None, exc))
+            pending.set_result((args, None, exc))
             raise
         finally:
             if self.descriptor_flights.get(key) is pending:
                 del self.descriptor_flights[key]
 
-    async def _load_descriptor(self, account: Account, op_words: list[str]) -> dict:
-        run = await self._run(account, ["help", *op_words, "--json"], timeout=60)
-        data = run.json(UNPARSED)
+    async def descriptor(self, account: Account, op_words: list[str]) -> dict:
+        run, data = await self._descriptor_reply(account, op_words)
         if run.exit_code != 0 or run.timed_out or not isinstance(data, dict):
             shaped = await self.shape(account, "help", run, parsed=data)
             raise Failure("help_failed", "Could not read the operation descriptor.", **shaped)
@@ -473,8 +489,11 @@ class Service:
             async with (lock.write() if exclusive else lock.read()):
                 account = self.account(token, level)
                 revision = lock.catalog_revision
-                run = await self._run(account, args)
-                parsed = run.json(UNPARSED)
+                if tool == "difyctl_help":
+                    run, parsed = await self._help_reply(account, args, revision)
+                else:
+                    run = await self._run(account, args)
+                    parsed = run.json(UNPARSED)
                 if after and run.exit_code == 0 and not run.timed_out:
                     await after(account, parsed, revision)
                 result = await self.shape(account, " ".join(args[:2]), run, parsed=parsed)
@@ -485,21 +504,51 @@ class Service:
         finally:
             self.audit(tool, account, token, " ".join(args[:2]), None, result, started)
 
+    async def _help_reply(self, account: Account, args: list[str], revision: int) -> tuple[Run, object]:
+        terms = args[1:-1]
+        # Multi-word queries can be keyword searches even if they look like operation names.
+        if len(terms) == 1 and "." in terms[0] and OPERATION.fullmatch(terms[0]):
+            return await self._descriptor_reply(account, words(terms[0]), dotted=True)
+        # Keep literal help pages separate from operation metadata: a keyword
+        # listing must never be used to classify an executable operation.
+        key = (account.account_id, tuple(terms))
+        cached = self.help_pages.get(key)
+        if cached is not None:
+            if cached[0] > time.monotonic():
+                self.help_pages.move_to_end(key)
+                return Run(0, "", ""), json.loads(cached[1])
+            del self.help_pages[key]
+        run = await self._run(account, args)
+        data = run.json(UNPARSED)
+        if (not _clean_help(run) or not isinstance(data, dict) or not data
+                or revision != self.locks[account.account_id].catalog_revision):
+            return run, data
+        if terms and data.get("op") == ".".join(terms):
+            try:
+                self.cache_descriptor((account.account_id, tuple(words(data["op"]))), data)
+            except PolicyError:
+                return run, data
+        elif not terms:
+            if not all(isinstance(item, dict) and "count" in item for item in data.values()):
+                return run, data
+        elif not (set(data) <= {"entries", "total"} and isinstance(data.get("entries"), list) and data["entries"]):
+            return run, data
+        # Bound retained serialized output to 1 MiB and avoid copying oversized pages.
+        ttl = min(HELP_PAGE_TTL_SECONDS, self.settings.descriptor_ttl_seconds)
+        if ttl > 0 and len(run.stdout) <= HELP_PAGE_MAX_BYTES:
+            raw = run.stdout.encode()
+            if len(raw) <= HELP_PAGE_MAX_BYTES:
+                self.help_pages[key] = time.monotonic() + ttl, raw
+                self.help_pages.move_to_end(key)
+                if len(self.help_pages) > HELP_PAGE_CAPACITY:
+                    self.help_pages.popitem(last=False)
+        return run, data
+
     async def help(self, token, query: str | None) -> dict:
         terms = (query or "").split()
         if len(terms) > 12 or any(not HELP_WORD.fullmatch(t) for t in terms):
             return Failure("invalid_input", "query must be up to 12 plain words or one operation id.").payload
-        async def cache_help(account, data, revision):
-            if revision != self.locks[account.account_id].catalog_revision:
-                return
-            if isinstance(data, dict) and "op" in data:
-                try:
-                    key = (account.account_id, tuple(words(data["op"])))
-                except PolicyError:
-                    return
-                self.cache_descriptor(key, data)
-
-        result = await self.simple(token, LEVELS["read"], "difyctl_help", ["help", *terms, "--json"], after=cache_help)
+        result = await self.simple(token, LEVELS["read"], "difyctl_help", ["help", *terms, "--json"])
         if result.get("exit_code") == 0:
             result["result"] = annotate(result["result"])
             if not terms:

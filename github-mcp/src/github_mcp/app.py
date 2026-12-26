@@ -47,6 +47,7 @@ async def _lifespan(app: FastAPI):
         try:
             yield
         finally:
+            await app.state.github_http.cancel_pending()
             del app.state.github_http
 
 
