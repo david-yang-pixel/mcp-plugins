@@ -25,7 +25,7 @@
     "DELTU_MCP_PORT": "8000",
     "DELTU_MCP_DATA_DIR": "/var/lib/mcp/deltu",
     "MCP_PUBLIC_URL": "https://zendesk.smlershou.top/deltu-mcp",
-    "MCP_ALLOWED_REDIRECT_URIS": "https://claude.ai/api/mcp/auth_callback https://claude.com/api/mcp/auth_callback https://chatgpt.com/connector_platform_oauth_redirect http://localhost/callback http://127.0.0.1/callback"
+    "MCP_ALLOWED_REDIRECT_URIS": "https://claude.ai/api/mcp/auth_callback https://claude.com/api/mcp/auth_callback https://chatgpt.com/connector_platform_oauth_redirect https://openconnector.smlershou.top/oauth/callback http://localhost/callback http://127.0.0.1/callback"
   },
   "secrets": {
     "DELTU_MCP_API_KEY": {
@@ -59,7 +59,7 @@
     "DELTU_MCP_PORT": "8000",
     "DELTU_MCP_DATA_DIR": "/var/lib/mcp/deltu",
     "MCP_PUBLIC_URL": "https://zendesk.smlershou.top/deltu-mcp",
-    "MCP_ALLOWED_REDIRECT_URIS": "https://claude.ai/api/mcp/auth_callback https://claude.com/api/mcp/auth_callback https://chatgpt.com/connector_platform_oauth_redirect http://localhost/callback http://127.0.0.1/callback",
+    "MCP_ALLOWED_REDIRECT_URIS": "https://claude.ai/api/mcp/auth_callback https://claude.com/api/mcp/auth_callback https://chatgpt.com/connector_platform_oauth_redirect https://openconnector.smlershou.top/oauth/callback http://localhost/callback http://127.0.0.1/callback",
     "MCP_ALLOWED_EMAILS": "smoke@example.invalid"
   }
 }
