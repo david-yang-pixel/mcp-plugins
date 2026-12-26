@@ -465,3 +465,109 @@ def test_index_shares_identical_frequency_tuples_without_merging_terms():
     assert corpus.postings["alpha"][0] is corpus.postings["gamma"][1]
     assert corpus.postings["alpha"][1] == (0, 0, 0, 2)
     assert set(corpus.postings["beta"]) == {0}
+
+
+def test_background_refresh_bridges_idle_gap_without_extending_stale_data(clock, monkeypatch):
+    async def run():
+        settings = Settings.model_construct(docs_prewarm=True)
+        state = tools.ContentState()
+        calls = Counter()
+        gate = asyncio.Event()
+
+        async def load(source, settings):
+            calls[source] += 1
+            if calls[source] == 2:
+                await gate.wait()
+            return tools._build_corpus([tools.Document(
+                str(calls[source]), f"{DOCS}/en/example", "setup", source,
+            )])
+
+        monkeypatch.setattr(tools, "_refresh_docs_corpus", load)
+        with tools.use_content_state(state):
+            await tools._refresh_current(settings)
+            await tools._refresh_current(settings)
+            assert list(calls.values()) == [1, 1]
+            clock.now += settings.docs_corpus_ttl_seconds + 1
+            await tools._refresh_current(settings)
+            await asyncio.sleep(0)
+            stale = await tools._load_docs_corpus(tools.COMMUNITY_SOURCE, settings)
+            assert stale.value.documents[0].title == "1"
+            assert list(calls.values()) == [2, 2]
+            gate.set()
+            await asyncio.gather(*state.docs._tasks.values())
+            clock.now += settings.docs_stale_ttl_seconds + 1
+            for source in tools.DOCS_FULL_URLS:
+                fresh = await tools._load_docs_corpus(source, settings)
+                assert fresh.value.documents[0].title == "2"
+            assert list(calls.values()) == [2, 2]
+            assert not state.version_corpora._entries
+
+    asyncio.run(run())
+
+
+def test_enterprise_refresh_uses_new_version_for_both_translations(clock):
+    version = "3-5-x"
+    indexes = []
+
+    def send(request):
+        url = str(request.url)
+        if url == f"{ENT}/llms.txt":
+            return httpx.Response(200, text=f"- [Latest]({ENT}/_llms/en/{version}.txt)")
+        if url == f"{ENT}/llms-full.txt":
+            return httpx.Response(200, text=f"# Guide\nSource: {ENT}/en/guide\n\nsetup")
+        indexes.append(url)
+        return httpx.Response(200, text="# Index")
+
+    async def run():
+        nonlocal version
+        settings = Settings.model_construct()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(send)) as client:
+            state = tools.ContentState(client=client)
+            with tools.use_content_state(state):
+                await tools._load_docs_corpus(tools.ENTERPRISE_SOURCE, settings)
+                clock.now += settings.docs_corpus_ttl_seconds + 1
+                version = "3-6-x"
+                await tools._load_docs_corpus(tools.ENTERPRISE_SOURCE, settings)
+                await asyncio.gather(*state.docs._tasks.values())
+        assert indexes == [
+            f"{ENT}/_llms/{lang}/{slug}.md"
+            for slug in ("3-5-x", "3-6-x") for lang in ("zh", "ja")
+        ]
+
+    asyncio.run(run())
+
+
+def test_unchanged_corpus_reuses_index_and_detects_changes():
+    doc = tools.Document("Title", f"{DOCS}/en/guide", "alpha", tools.COMMUNITY_SOURCE)
+    old = tools._build_corpus([doc])
+    assert tools._build_corpus([doc, doc], previous=old) is old
+    changed = tools.Document("Title", doc.url, "beta", doc.source)
+    new = tools._build_corpus([changed], previous=old)
+    assert "beta" in new.postings and "alpha" not in new.postings
+    assert tools._build_corpus([doc], previous=old, notices=("partial",)).notices == ("partial",)
+
+
+def test_translated_fetches_share_budget_and_preserve_order():
+    async def run():
+        active = peak = 0
+
+        async def send(request):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.001)
+            active -= 1
+            return httpx.Response(200, text="Guide")
+
+        refs = [tools.PageReference(str(i), f"{DOCS}/zh/{i}.md", "") for i in range(25)]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(send)) as client:
+            with tools.use_content_state(tools.ContentState(client=client)):
+                results = await asyncio.gather(*(
+                    tools._fetch_documents(client, refs, source=source) for source in tools.DOCS_FULL_URLS
+                ))
+        assert 1 < peak <= tools.PAGE_FETCH_CONCURRENCY
+        for documents, notice in results:
+            assert not notice
+            assert [d.title for d in documents] == [r.title for r in refs]
+
+    asyncio.run(run())
