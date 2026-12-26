@@ -47,9 +47,12 @@ ENTERPRISE_SOURCE = "official_docs_enterprise"
 
 ENTERPRISE_VERSIONS_INDEX_URL = "https://enterprise-docs.dify.ai/llms.txt"
 ENTERPRISE_VERSION_INDEX_TEMPLATE = "https://enterprise-docs.dify.ai/_llms/{language}/{slug}.{extension}"
-MAX_VERSION_CORPORA = 8
 
 DOC_LANGUAGES = ("en", "zh", "ja")
+# Keep one complete language=all lookup hot.
+MAX_VERSION_CORPORA = len(DOC_LANGUAGES)
+MAX_CACHED_PAGES = 32
+CACHE_SWEEP_SECONDS = 600
 DOC_EDITIONS = ("all", "cloud", "self-hosted")
 
 # With edition=cloud, shared pages (API reference, plugin development, learn, ...)
@@ -75,7 +78,7 @@ MAX_READ_HEADINGS = 100
 MAX_READ_HEADING_CHARS = 160
 MAX_DOWNLOAD_BYTES = 12_000_000
 MAX_REDIRECTS = 5
-PAGE_FETCH_CONCURRENCY = 20
+PAGE_FETCH_CONCURRENCY = 8
 
 TOOLS = [
     {
@@ -292,7 +295,7 @@ class ContentState:
         default_factory=lambda: RefreshCache(MAX_VERSION_CORPORA)
     )
     sitemap: RefreshCache[str, list[str]] = field(default_factory=lambda: RefreshCache(1))
-    pages: RefreshCache[str, ReadPage] = field(default_factory=lambda: RefreshCache(128))
+    pages: RefreshCache[str, ReadPage] = field(default_factory=lambda: RefreshCache(MAX_CACHED_PAGES))
 
 
 _DEFAULT_STATE = ContentState()
@@ -312,17 +315,24 @@ def use_content_state(state: ContentState | None) -> Iterator[None]:
 async def content_lifespan(settings: Settings) -> AsyncIterator[ContentState]:
     async with _http_client(settings) as client:
         state = ContentState(client=client)
-        warmup = asyncio.create_task(_prewarm(state, settings)) if settings.docs_prewarm else None
+        caches = (state.docs, state.versions, state.version_corpora, state.sitemap, state.pages)
+
+        async def sweep() -> None:
+            while True:
+                await asyncio.sleep(CACHE_SWEEP_SECONDS)
+                for cache in caches:
+                    cache.prune_expired()
+
+        tasks = [asyncio.create_task(sweep())]
+        if settings.docs_prewarm:
+            tasks.append(asyncio.create_task(_prewarm(state, settings)))
         try:
             yield state
         finally:
-            if warmup is not None:
-                warmup.cancel()
-                await asyncio.gather(warmup, return_exceptions=True)
-            await asyncio.gather(*(
-                cache.aclose()
-                for cache in (state.docs, state.versions, state.version_corpora, state.sitemap, state.pages)
-            ))
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*(cache.aclose() for cache in caches))
 
 
 async def _prewarm(state: ContentState, settings: Settings) -> None:
@@ -1159,6 +1169,9 @@ def _build_corpus(documents: list[Document], *, notices: tuple[str, ...] = ()) -
     fields: list[tuple[str, ...]] = []
     lengths: list[tuple[int, ...]] = []
     postings: dict[str, dict[int, tuple[int, ...]]] = defaultdict(dict)
+    # Most terms have identical field frequencies (e.g. once in the body).
+    # Share immutable tuples within this build, never across cache lifetimes.
+    frequencies: dict[tuple[int, ...], tuple[int, ...]] = {}
     for doc_id, document in enumerate(unique):
         headings = " ".join(
             match.group("title") for _, prose in _prose_chunks(document.content)
@@ -1169,7 +1182,8 @@ def _build_corpus(documents: list[Document], *, notices: tuple[str, ...] = ()) -
         counts = tuple(Counter(_tokens(part, for_index=True)) for part in parts)
         lengths.append(tuple(count.total() for count in counts))
         for term in set().union(*counts):
-            postings[term][doc_id] = tuple(count[term] for count in counts)
+            tf = tuple(count[term] for count in counts)
+            postings[term][doc_id] = frequencies.setdefault(tf, tf)
     return CorpusSnapshot(
         tuple(unique), tuple(fields), tuple(lengths), dict(postings),
         tuple(sorted(term for term in postings if term.isascii())), notices,

@@ -30,7 +30,7 @@ uv run --locked docs-tool-service
 - `source`：`auto`（默认，社区 + 企业）、`official_docs_community`（别名 `community`、`cloud`）、`official_docs_enterprise`（别名 `enterprise`）。
 - `language`：`auto`（默认）、`all`、`en`、`zh`、`ja`。`auto` 按查询文字推断：含假名为 `ja`，含汉字为 `zh`，否则为 `en`；若该语言无结果，未指定版本时退回全部语言，指定版本时尝试同版本英文，回退命中后会在 `notices` 中说明。只含汉字的日文查询会被识别为 `zh`，此时请显式传 `ja`。注意与 `official_site_*` 不同，那里的 `auto` 表示不过滤。
 - `version`：企业文档版本族，接受 `3.5`、`3.5.x`、`v3.5.2`、`3-5-x` 或 `latest`，统一为 `3.5.x`；默认空表示不过滤。
-  - 企业文档页面 URL 含版本段，例如 `/en/3.5.x/...`。指定版本时直接加载对应语言的 `_llms/{语言}/{版本}.txt`，中日文索引缺失时再尝试 `.md`。版本语料按版本和语言缓存，最多保留八份。
+  - 企业文档页面 URL 含版本段，例如 `/en/3.5.x/...`。指定版本时直接加载对应语言的 `_llms/{语言}/{版本}.txt`，中日文索引缺失时再尝试 `.md`。版本语料按版本和语言缓存，最多保留三份，足够一次 `language=all` 查询。
   - 可用版本来自 `enterprise-docs.dify.ai/llms.txt`，指定版本时在 `available_versions` 返回。版本未发布、指定语言缺失或无匹配页面时，`notices` 会说明情况。
   - 社区文档只发布最新版、无版本信息；版本过滤生效时排除社区文档并在 `notices` 说明。
   - 未传 `version` 时会识别查询中的版本号：只搜企业文档时任何 `主.次` 数字都算；`source=auto` 时只识别 `3.5.x`、`v3.5` 这类明确写法，避免 "python 3.12" 误过滤。识别出的版本会从排序用的查询词中去掉，`filters.version_origin` 为 `query`。
@@ -63,10 +63,10 @@ uv run --locked docs-tool-service
 | `DOCS_TOOL_SERVICE_CORPUS_TTL_SECONDS` | 21600 秒 | 全量和历史版文档语料、企业版本列表的软过期时间 |
 | `DOCS_TOOL_SERVICE_CACHE_TTL_SECONDS` | 900 秒 | 官网 sitemap 的软过期时间 |
 | `DOCS_TOOL_SERVICE_STALE_TTL_SECONDS` | 3600 秒 | 软过期后仍可返回旧语料、版本列表或 sitemap 的时长 |
-| `DOCS_TOOL_SERVICE_PAGE_CACHE_TTL_SECONDS` | 900 秒 | 阅读页的缓存时间，最多保存 128 页 |
+| `DOCS_TOOL_SERVICE_PAGE_CACHE_TTL_SECONDS` | 900 秒 | 阅读页的缓存时间，最多保存 32 页 |
 | `DOCS_TOOL_SERVICE_PREWARM` | 本地默认关闭，部署配置启用 | 启动后后台预热社区、企业当前版及官网 sitemap |
 
-同一缓存键的并发请求共享刷新任务。软过期先返回缓存并后台更新，刷新失败时退避 60 秒或直到硬过期，以较早到达者为准。硬过期后的请求等待刷新结果。抓取页面时最多允许 20% 的页面失败且至少有一个页面成功，此时搜索结果会提示部分页面不可用，并将该语料的软 TTL 缩短至最多 60 秒。
+同一缓存键的并发请求共享刷新任务。软过期先返回缓存并后台更新，刷新失败时退避 60 秒或直到硬过期，以较早到达者为准。硬过期后的请求等待刷新结果。缓存读写时清理硬过期条目，服务空闲时也每 10 分钟清理一次。每批文档抓取最多并发 8 个请求。抓取页面时最多允许 20% 的页面失败且至少有一个页面成功，此时搜索结果会提示部分页面不可用，并将该语料的软 TTL 缩短至最多 60 秒。
 
 ### 内容清洗与标题
 

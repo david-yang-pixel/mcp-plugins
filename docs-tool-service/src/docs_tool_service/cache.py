@@ -33,6 +33,12 @@ class RefreshCache[K, T]:
         self._locks: WeakValueDictionary[K, asyncio.Lock] = WeakValueDictionary()
         self._tasks: dict[K, asyncio.Task[Cached[T]]] = {}
 
+    def prune_expired(self) -> None:
+        """Drop hard-expired values without cancelling any shared reloads."""
+        now = time.monotonic()
+        for key in [key for key, entry in self._entries.items() if now >= entry.expires_at]:
+            del self._entries[key]
+
     async def get(
         self,
         key: K,
@@ -44,6 +50,7 @@ class RefreshCache[K, T]:
     ) -> Cached[T]:
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
+            self.prune_expired()
             entry = self._entries.get(key)
             if entry is not None:
                 self._entries.move_to_end(key)
@@ -72,6 +79,7 @@ class RefreshCache[K, T]:
                 stale = min(stale, 4 * RETRY_SECONDS)
             now = time.monotonic()
             entry = Cached(result.value, time.time(), now + ttl, now + ttl + stale)
+            self.prune_expired()
             self._entries[key] = entry
             self._entries.move_to_end(key)
             if len(self._entries) > self._capacity:
