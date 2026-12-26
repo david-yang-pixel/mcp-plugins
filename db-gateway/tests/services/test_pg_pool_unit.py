@@ -136,6 +136,20 @@ async def test_drain_port_closes_only_the_pools_on_that_port():
     await manager.close_all()
 
 
+async def test_keepalive_yields_to_waiting_queries():
+    from unittest.mock import AsyncMock, Mock
+
+    from db_gateway.pg_pool import PoolKey, PoolManager
+
+    manager = PoolManager()
+    key = PoolKey("127.0.0.1", 1, "u", "db")
+    pool = Mock(min_size=1, getconn=AsyncMock())
+    pool.get_stats.return_value = {"pool_available": 1, "requests_waiting": 1}
+    manager._pools[key] = pool
+    await manager.keepalive(older_than=0, probe_timeout=1)
+    pool.getconn.assert_not_awaited()
+
+
 async def test_open_failure_is_reaped_after_all_waiters_cancel(monkeypatch):
     import asyncio
     from unittest.mock import AsyncMock, Mock

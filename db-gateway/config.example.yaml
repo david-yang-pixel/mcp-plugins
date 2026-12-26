@@ -26,6 +26,7 @@ postgres:
   # pool: keep connections open in-process (psycopg pool); see README.
   driver: psql
   pool_min_size: 1
+  pool_prewarm_prod: false  # Requires pool mode, min_size 1 and a self-managed prod tunnel.
   pool_max_idle_seconds: 240
   pool_max_lifetime_seconds: 1800
   pool_check_idle_seconds: 60

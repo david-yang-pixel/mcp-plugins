@@ -222,6 +222,10 @@ class PoolManager:
     def open_pools(self) -> list[PoolKey]:
         return list(self._pools)
 
+    def has_started(self, key: PoolKey) -> bool:
+        """The counter is initialized before opening and retained across failures and drains."""
+        return key in self._connections_seen
+
     def new_connections(self, key: PoolKey, pool: AsyncConnectionPool) -> int:
         """Connections the pool created since the previous call for this key."""
         created = int(pool.get_stats().get("connections_num", 0))
@@ -321,14 +325,15 @@ class PoolManager:
         A connection that fails or stalls is closed; the pool replaces it.
         """
         for key, pool in list(self._pools.items()):
-            if pool.min_size == 0:
+            if key in self._opening or pool.min_size == 0:
                 continue  # taking its last connection would stop max_idle shrinking it to 0
             try:
                 available = int(pool.get_stats().get("pool_available", 0))
             except Exception:  # noqa: BLE001 - a closing pool
                 continue
             for _ in range(available):
-                if int(pool.get_stats().get("pool_available", 0)) <= 0:
+                stats = pool.get_stats()
+                if stats.get("requests_waiting") or int(stats.get("pool_available", 0)) <= 0:
                     break  # a query took the rest: never wait (or grow the pool) here
                 token = _IN_KEEPALIVE.set(True)
                 try:

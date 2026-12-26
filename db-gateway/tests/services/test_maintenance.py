@@ -4,12 +4,13 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from db_gateway.config import AppConfig
 from db_gateway.maintenance import Maintenance
+from db_gateway.pg_pool import PoolKey, PoolManager, pool_settings_from_config
 from db_gateway.teleport_session import LoginFailed, LoginRejected, SessionSnapshot
 
 
@@ -274,6 +275,94 @@ async def test_unexpected_errors_are_retried():
     with pytest.raises(asyncio.CancelledError):
         await m.run_session()
     assert session.renewals == ["startup", "startup"] and sleeps[0] == 30
+
+
+# --- connection warmup -------------------------------------------------------------------
+
+
+async def test_session_startup_and_foreground_share_one_opening(monkeypatch):
+    cfg = _cfg(pool_prewarm_prod=True, teleport_db_prod="readonly")
+    pg = cfg.postgres
+    key = PoolKey(pg.host, pg.tunnel_port_prod, pg.user, pg.db_prod)
+    manager, session = PoolManager(), FakeSession()
+    m = Maintenance(cfg, manager=manager, session=session)
+    opening, release = asyncio.Event(), asyncio.Event()
+
+    async def open_pool(**kwargs):
+        opening.set()
+        await release.wait()
+
+    pool = MagicMock(open=AsyncMock(side_effect=open_pool), close=AsyncMock())
+    factory = MagicMock(return_value=pool)
+    monkeypatch.setattr(manager, "_new_pool", factory)
+    prepare = AsyncMock(return_value=(key.port, None))
+    monkeypatch.setattr("db_gateway.core._prepare_database", prepare)
+    task = asyncio.create_task(m.run())
+    try:
+        await asyncio.wait_for(opening.wait(), timeout=2)
+        assert session.renewals == ["startup"]
+        assert prepare.await_args.args[1] == "prod"
+        assert not prepare.await_args.args[0].teleport.auto_renew and cfg.teleport.auto_renew
+        settings = pool_settings_from_config(cfg)
+        foreground = asyncio.create_task(manager.pool_for(key, password=pg.password, settings=settings))
+        await asyncio.sleep(0)
+        assert not foreground.done()
+        # Keepalive neither waits for opening nor takes the first connection.
+        await asyncio.wait_for(m.tick(), timeout=1)
+        pool.getconn.assert_not_called()
+        release.set()
+        assert await foreground is pool
+        await m._prewarm_task
+        factory.assert_called_once_with(key, password=pg.password, settings=settings)
+        pool.open.assert_awaited_once_with(wait=True, timeout=settings.acquire_timeout_seconds)
+        await manager.drain(key, "test", pool=pool)
+        session.snap = snapshot(2)
+        await m.tick()
+        assert not manager.open_pools()
+        prepare.assert_awaited_once()
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await manager.close_all()
+
+
+@pytest.mark.parametrize("options", [
+    {"pool_prewarm_prod": False}, {"driver": "psql"}, {"pool_min_size": 0},
+    {"pool_min_size": 2}, {"teleport_db_prod": ""},
+])
+async def test_prewarm_requires_opt_in_and_one_managed_connection(monkeypatch, options):
+    cfg = _cfg(**({"pool_prewarm_prod": True, "teleport_db_prod": "readonly"} | options))
+    m = Maintenance(cfg, manager=PoolManager(), session=FakeSession(snap=snapshot()))
+    prepare = AsyncMock()
+    monkeypatch.setattr("db_gateway.core._prepare_database", prepare)
+    await m.tick()
+    if m._prewarm_task:
+        await m._prewarm_task
+    prepare.assert_not_called()
+
+
+async def test_prewarm_waits_for_usable_manual_session_and_fails_only_once(monkeypatch):
+    session = FakeSession(auto=False)
+    cfg = _cfg(pool_prewarm_prod=True, teleport_db_prod="readonly")
+    m = Maintenance(cfg, manager=PoolManager(), session=session)
+    prepare = AsyncMock(side_effect=RuntimeError("tunnel unavailable"))
+    monkeypatch.setattr("db_gateway.core._prepare_database", prepare)
+    await m.tick()
+    session.snap = snapshot(minutes_left=0)
+    await m.tick()
+    assert m._prewarm_task is None
+    session.snap = snapshot()
+    session.blocked = "locked"
+    await m.tick()
+    assert m._prewarm_task is None
+    session.blocked = None
+    await m.tick()
+    await m._prewarm_task
+    await m.tick()
+    await m._prewarm_task
+    prepare.assert_awaited_once()
+    assert not session.renewals
 
 
 # --- keepalive ----------------------------------------------------------------------------

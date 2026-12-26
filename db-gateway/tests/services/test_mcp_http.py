@@ -162,6 +162,7 @@ async def test_mcp_tools_list_exposes_paging_and_format(mcp_client):
     assert props["limit"]["type"] == "integer" and props["limit"]["minimum"] == 1
     assert props["format"]["enum"] == ["csv", "json"]
     assert props["explain"]["type"] == "boolean"
+    assert props["max_age_ms"]["default"] == 0 and props["max_age_ms"]["maximum"] == 60_000
     assert props["count_total"]["type"] == "boolean" and props["count_total"]["default"] is False
     assert "ticket_id" not in props
 
@@ -286,13 +287,14 @@ async def test_mcp_tools_call_count_total_is_forwarded(mcp_client):
                 "method": "tools/call",
                 "params": {
                     "name": "db_gateway_query",
-                    "arguments": {"database": "prod", "sql": "select 1", "count_total": True},
+                    "arguments": {"database": "prod", "sql": "select 1", "count_total": True, "max_age_ms": 1200},
                 },
             },
         )
 
     assert resp.status == 200
     assert query.await_args.kwargs["count_total"] is True
+    assert query.await_args.kwargs["max_age_ms"] == 1200
 
 
 @pytest.mark.asyncio
@@ -363,13 +365,14 @@ async def test_http_query_forwards_explain_and_ignores_ticket_id(mcp_client):
     with patch("db_gateway.app.execute_gateway_query", AsyncMock(return_value=result)) as query:
         resp = await mcp_client.post(
             "/query",
-            json={"database": "prod", "sql": "select 1", "ticket_id": "1", "explain": True, "count_total": True},
+            json={"database": "prod", "sql": "select 1", "ticket_id": "1", "explain": True, "count_total": True, "max_age_ms": 1200},
             headers={"X-API-Key": "secret"},
         )
 
     assert resp.status == 200
     assert query.await_args.kwargs["explain"] is True
     assert query.await_args.kwargs["count_total"] is True
+    assert query.await_args.kwargs["max_age_ms"] == 1200
     assert "ticket_id" not in query.await_args.kwargs
 
 

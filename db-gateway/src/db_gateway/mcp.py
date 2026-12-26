@@ -83,6 +83,7 @@ async def handle_mcp_message(message: dict[str, Any], *, cfg: Any) -> dict[str, 
                 count_total=args.get("count_total"),
                 max_cell_chars=args.get("max_cell_chars"),
                 max_response_bytes=args.get("max_response_bytes"),
+                max_age_ms=args.get("max_age_ms"),
             )
             payload = data.to_json()
         elif name == "db_gateway_schema":

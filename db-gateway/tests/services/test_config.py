@@ -55,6 +55,7 @@ def test_runtime_settings_load_and_put_audit_log_on_the_data_mount(tmp_path, mon
     path.write_text(json.dumps(runtime["settings"]), encoding="utf-8")
     cfg = load_config(str(path))
     assert cfg.db_gateway.audit_log_dir == "/var/lib/mcp/logs"
+    assert cfg.postgres.pool_prewarm_prod is True
     assert "require_ticket_id" not in runtime["settings"]["db_gateway"]
     assert "missing_ticket_alert_interval_seconds" not in runtime["settings"]["db_gateway"]
 
@@ -65,6 +66,7 @@ def test_pool_driver_settings_default_to_psql():
     pg = PostgresConfig()
     assert pg.driver == "psql"
     assert pg.pool_min_size == 1
+    assert pg.pool_prewarm_prod is False
     assert pg.pool_max_idle_seconds == 240
     assert pg.pool_retry_delay_seconds == 1.5
 

@@ -29,12 +29,21 @@ HTTP `POST /query` 与 MCP `tools/call`（`/mcp`，以及 `scripts/db_gateway_mc
 | `format` | 否 | `csv`（默认）或 `json`。 |
 | `max_cell_chars` | 否 | 单个单元格返回的最大字符数，默认 4096。SQL NULL 保持原样。 |
 | `max_response_bytes` | 否 | 工具结果的 UTF-8 字节预算，默认 512 KiB，范围 4 KiB 至 1 MiB。 |
+| `max_age_ms` | 否 | 可接受的结果年龄，整数 0 至 60000 毫秒，默认 0，每次实时查库。仅对允许短暂过期的读操作指定正值。 |
 | `explain` | 否 | 布尔值，默认 `false`。为 `true` 时返回执行计划而不是数据，见下文。 |
 | `count_total` | 否 | 布尔值，默认 `false`。为 `true` 且本页取满时，额外统计总行数填入 `total_rows`（多一个往返，受 `count_timeout_seconds` 限制）。翻页只需 `has_more` / `next_offset`，不需要总数时不要开。 |
 
 `ticket_id` 参数已移除。旧调用方继续传入时会被静默忽略，不报错，也不再产生 warning；其他未知参数同样忽略。
 
 分页不要在 SQL 里自己写 `LIMIT/OFFSET`，直接用 `offset`/`limit` 参数。只有原查询带顶层 `ORDER BY`（最好包含唯一键）时翻页结果才稳定；分页时如果原查询没有顶层 `ORDER BY`，返回里会带 warning。
+
+### 重复查询
+
+例如 `{"database":"prod","sql":"SELECT 42 AS sample","max_age_ms":10000}` 允许重复请求使用从查询开始算起不满 10 秒的结果。首次查询和复用方都要显式允许，取两次请求中更短的期限。核对当前状态、权限、余额、时间函数或准备执行操作时请保留默认值。期间数据库变化不会主动通知网关。
+
+- 仅在自管隧道、有效 Teleport 会话、`pool` 驱动下复用。数据库和角色、SQL 文本、输出格式、行数和字节等预算均须相同。更换会话或重启隧道后旧结果不能复用。同时到达的相同查询仍可合并执行。
+- 只保留完整、无警告的首屏结果。跳页、计数、执行计划、错误和截断的响应均不写入。每个进程最多存 32 份序列化结果，每份最多 64 KiB，总载荷上限 2 MiB，另有少量索引和计时器开销。过期自动移除，不写入磁盘缓存。
+- 每次请求都经过鉴权、只读 SQL 校验、隧道检查和审计。指定正值时，成功响应和审计中的 `timing_ms.cache_hit` 为 0 或 1。命中时 `cache_age_ms` 给出结果年龄，`elapsed_ms` 为 0，实际网关耗时见 `timing_ms.total_ms`。
 
 ### 返回字段
 
@@ -83,6 +92,7 @@ SQL 先按原规则通过只读校验（调用方自己写 `EXPLAIN ...` 仍会�
 - `pool`：进程内用 psycopg 连接池为每个库（prod、billing、plugin、knowledgefs）保持连接，平时一次查询只需自身的往返。执行方式与 psql 路径一致。默认（不计数）每页只有一个往返：`BEGIN READ ONLY; SET LOCAL statement_timeout; DECLARE; [MOVE offset;] FETCH; SELECT pg_advisory_unlock_all(); ROLLBACK` 作为一个批次发出，任一语句出错时后面的语句不会执行，由网关补发回滚和解锁。传 `count_total=true` 时为两个往返：第一个到 `FETCH` 为止；第二个是 `[SET LOCAL statement_timeout; MOVE ALL;] SELECT pg_advisory_unlock_all(); ROLLBACK`，只有页面取满时才执行计数。每个批次是一条简单查询消息，结束后一律回滚。值按 PostgreSQL 文本输出返回，csv/json 结果与 psql 路径逐字一致。`column_types` 用 `format_type()` 解析并缓存；不计数时这条网关内置的类型查询在回滚之后执行（只在类型首次出现时多一次往返）。连接池的连接不使用服务端预备语句（`prepare_threshold=None`），出错后不会残留失效的预备语句缓存。
 
 pool 模式与 Teleport 续期的配合：
+- `postgres.pool_prewarm_prod` 默认关闭，本服务部署配置开启。仅在有效会话就绪、使用自管 prod 隧道且 `pool_min_size=1` 时，后台尝试一次建连，不执行用户 SQL，也不单独触发登录。前台和后台共用正在建立的连接池，失败后由正常请求按需建连。其他库保持按需打开。提前建立隧道会提前占用内存，预热完成前到达的查询仍可能等待。
 - 连接池不接触证书，只连接本机隧道端口。已建立的连接不受证书续期或过期影响（实测空闲 75 分钟、跨多次续期仍可用）；隧道本身断开时由下面的重试规则处理。
 - db-gateway 自己的会话续期（见“Teleport 会话”）不需要连接池做任何事：自管隧道跟随 `current` 软链使用新证书，不重启。
 - 后台保活：每 `pool_keepalive_seconds`（30）秒逐条探测一段时间没用过的空闲连接（空查询，超时 `pool_probe_timeout_seconds` 即 5 秒，超时直接关闭连接而不是等服务端取消）。探测成功即记为已验证，查询取连接时不再探测。保活每次只取一条、只在有空闲连接时取，取连接时不触发取连接探测，一般不会让连接池变大（查询恰好在探测期间到来时，连接池可能多建一条，空闲 240 秒后回收）。`pool_min_size=0` 的连接池不做保活，以免妨碍它缩到 0。要让“保活正常运行时取连接不探测”成立，`pool_check_idle_seconds` 需大于 2 × `pool_keepalive_seconds` − `pool_maintenance_interval_seconds`，并留些余量（默认 60 > 2 × 30 − 10 = 50）：保活只探测超过 keepalive − interval 秒没用过的连接，一条连接最长约 2 × keepalive − interval 秒不被验证。
@@ -92,7 +102,7 @@ pool 模式与 Teleport 续期的配合：
 - 连接数上限沿用 `max_concurrent_queries`；单飞（singleflight）和每库并发限制不变。
 - 会话隔离：每次查询都在事务内执行并强制回滚，事务内做的会话级 `SET` / `set_config(..., false)` / `SET ROLE` 会随回滚撤销，不会被下一条查询继承。会话级 advisory lock 回滚后仍会保留，应用自定义函数也可以持有它们，所以每次查询的最后一个批次都会执行 `pg_advisory_unlock_all()`。查询中途出错时，先补发 `ROLLBACK` 和解锁再归还连接；如果清理也失败，就直接关闭这条连接。校验器拒绝 `pg_advisory_*` 只是第一道防线。
 
-`timing_ms` 在 pool 模式下的字段：`pool_acquire_ms`（取得连接，含新建连接耗时）、`pool_new_connections`（本次新建的连接数，0 表示复用）、`query_ms`（第一个往返；不计数时就是整页唯一的往返）、`count_ms` 或 `finish_ms`（仅 `count_total=true` 时的第二个往返，执行了计数时为前者）、`describe_ms`（列类型首次出现时多一次往返，之后走缓存）、`parse_ms`、`pool_reconnects`（取到的连接已失效、换新连接重试的次数，0 或 1）。`pool_new_connections` 统计自该库上一次查询以来连接池新建的连接数，包括后台保活补建的连接。
+`timing_ms` 在 pool 模式下的字段：`pool_acquire_ms`（取得连接，含新建连接耗时）、`pool_new_connections`（自该库上一次查询以来新建的连接数）、`query_ms`（第一个往返；不计数时就是整页唯一的往返）、`count_ms` 或 `finish_ms`（仅 `count_total=true` 时的第二个往返，执行了计数时为前者）、`describe_ms`（列类型首次出现时多一次往返，之后走缓存）、`parse_ms`、`pool_reconnects`（取到的连接已失效、换新连接重试的次数，0 或 1）。`pool_new_connections` 统计自该库上一次查询以来连接池新建的连接数，包括后台预热及保活补建的连接。判断前台是否等建连时请同时查看 `pool_acquire_ms`。
 
 切换方法：把 `deploy/runtime.json` 中 `settings.postgres.driver` 改为 `pool` 并部署 db-gateway；回退时改回 `psql`。
 
@@ -254,6 +264,8 @@ db-gateway 用镜像自带的 tsh 18.11.0（`teleport.tsh_path`，`/opt/teleport
 
 返回 `function_name`、`log_group`、`region`、`window`（`start_ms`、`end_ms`、`start_utc`、`end_utc`、`start_local`、`end_local`、`timezone`）、`events`（`timestamp`、`log_stream`、`event_id`、`message`，内容不截断）、`event_count`、`pages_scanned`、`next_token`、`complete`、`warnings`；按工作空间定位时另带 `plugin_unique_identifier`。
 
+使用 `request_id` 或 `exclude_report_lines` 时，首个 AWS 请求仍按调用方的行数上限读取。若本地过滤丢弃了部分事件，后续按上一页命中比例调整，每次扩读最多到 256 条，同时遵守配置的最大值。恢复页内游标时按原始页大小重放。网关不缓存日志内容，成功审计增加 `pages_scanned` 和 `local_filter`，用于区分单页往返与多次翻页。
+
 翻页规则：
 - 取完返回 `complete=true`。
 - 达到 `limit`、512 KiB 事件软预算或用掉 60% 时间预算时，使用 `next_token` 续页。单条大事件完整返回。
@@ -326,6 +338,23 @@ db-gateway 用镜像自带的 tsh 18.11.0（`teleport.tsh_path`，`/opt/teleport
 它的隧道一直由 db-gateway 自管：`tsh proxy db --tunnel --port <postgres.port_knowledgefs> …`（默认 `127.0.0.1:56064`，host 网络），行为见“数据库隧道”。续期时隧道不重启，已有连接继续可用。
 
 只读校验、分页、超时、审计和其他库一致。
+
+## 本地性能对照
+
+在本目录完成依赖安装后，使用独立、临时的本机 PostgreSQL 实例，用户和库均为 `postgres`，通过 `PGPASSFILE` 提供测试口令。将 `DB_GATEWAY_TEST_PG` 设为 `127.0.0.1:端口:postgres`，将 `BASE_SRC` 指向基线版本的 `db-gateway/src`。两版共用当前目录的脚本，每次调用均启动独立进程。
+
+```bash
+for source in "${BASE_SRC:?}" "$PWD/src"
+do
+  PYTHONPATH="$source" .venv/bin/python benchmarks/bench_query_reuse.py
+  PYTHONPATH="$source" .venv/bin/python benchmarks/bench_query_reuse.py --cold
+  PYTHONPATH="$source" .venv/bin/python benchmarks/bench_lambda_pages.py --page-delay-ms 10
+done
+```
+
+- SQL 测试通过本机 HTTP `/mcp` 执行真实查询，使用模拟隧道。每组分开统计首次请求和之后 20 次的 p50、p95，核对结果、物理连接数、实际执行次数和逐次审计。分别测本机往返和每次查询增加 188 ms 的情形。
+- `--cold` 额外模拟每条连接建立需要 2829 ms。支持预热的版本会先等后台建连完毕，`background_ms` 单列这段耗时。衡量从启动到首条结果的总耗时时需将它加回。
+- 日志测试使用合成事件和本地客户端，统计取完所有续页的耗时、AWS 请求次数和有序结果校验值。省略 `--page-delay-ms` 可去掉模拟等待。以上测试都不连接 Teleport 或 AWS。
 
 ## 构建
 

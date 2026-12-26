@@ -196,6 +196,8 @@ class PsqlResult:
     total_rows_note: str | None = None
     offset_skipped: int | None = None
     timing_ms: dict[str, float] = field(default_factory=dict)
+    # Shared by singleflight waiters so a late join cannot extend the snapshot lifetime.
+    query_started_at: float = 0.0
 
 
 def _new_marker() -> str:
