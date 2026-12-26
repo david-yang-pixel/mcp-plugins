@@ -54,6 +54,10 @@ def _base_paging_properties() -> dict[str, Any]:
     }
 
 
+_REFRESH = {
+    "type": "boolean", "default": False,
+    "description": "Bypass the ticket cache for live data. Ticket details and comments can be up to 10 seconds old.",
+}
 _COMPACT = {"type": "boolean", "default": True, "description": "Set false for full Zendesk fields."}
 _MAX_TEXT_CHARS = {"type": "integer", "minimum": 1, "maximum": MAX_TEXT_CHARS, "default": DEFAULT_MAX_TEXT_CHARS}
 
@@ -86,7 +90,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "max_text_chars": _MAX_TEXT_CHARS,
                 "conversation_page_size": {"type": "integer", "minimum": 1, "maximum": 100, "default": 100},
                 "conversation_after": {"type": "string"},
-                "force_refresh": {"type": "boolean", "default": False},
+                "force_refresh": _REFRESH,
             },
             "required": ["ticket_id"],
         },
@@ -135,7 +139,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "include_conversation_log": {"type": "boolean", "default": False},
                 "conversation_page_size": {"type": "integer", "minimum": 1, "maximum": 100, "default": 100},
                 "conversation_after": {"type": "string"},
-                "force_refresh": {"type": "boolean", "default": False},
+                "force_refresh": _REFRESH,
                 "page": {"type": "integer", "minimum": 1, "default": 1},
                 "per_page": {"type": "integer", "minimum": 1, "maximum": 100, "default": 100},
             },
@@ -156,7 +160,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "conversation_page_size": {"type": "integer", "minimum": 1, "maximum": 100, "default": 100},
                 "conversation_after": {"type": "string"},
                 "ticket_updated_at": {"type": "string"},
-                "force_refresh": {"type": "boolean", "default": False},
+                "force_refresh": _REFRESH,
             },
             "required": ["ticket_id"],
         },
@@ -174,7 +178,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "include_conversation_log": {"type": "boolean", "default": True},
                 "conversation_page_size": {"type": "integer", "minimum": 1, "maximum": 100, "default": 100},
                 "conversation_after": {"type": "string"},
-                "force_refresh": {"type": "boolean", "default": False},
+                "force_refresh": _REFRESH,
             },
             "required": ["ticket_id"],
         },

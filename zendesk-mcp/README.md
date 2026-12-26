@@ -51,6 +51,15 @@ OAuth 模式不读取 `ZENDESK_API_TOKEN`，也不需要 `ZENDESK_EMAIL`；`depl
 - `get_ticket(include_attachment_files=true)` 默认尝试下载前 8 个附件。`max_total_attachment_bytes` 默认为 15 MiB，可按需调低。`data.attachment_files` 包含已下载的文件信息与文本预览，`data.attachment_file_errors` 记录下载错误或超出预算的附件。
 - `ZENDESK_MCP_REQUEST_TIMEOUT_SECONDS` 为工具调用设置共享的上游请求截止时间。连接、读取和退避使用剩余预算。向 `ZENDESK_MCP_ALLOWED_CUSTOM_FIELD_IDS` 配置字段 ID 列表或 `*` 后可修改对应自定义字段。
 
+### 重复读取与时效
+
+单进程部署时，`get_ticket` 和 `get_ticket_comments` 默认复用最近 10 秒的原始 JSON。同一工单的相同请求只加载一次，组合查询可以复用单独读取的详情与评论首页。`include_context`、页码和每页条数独立区分，`compact` 在每次响应时应用。耗时较长的请求仍受工具调用的剩余时间限制。
+
+- Zendesk 网页或其他服务的更新可能延迟最多 10 秒才可见。需要最新状态时传 `force_refresh=true`，这会清除同一工单的详情、评论和会话分页缓存。单独读取会话且未传版本时仍向 Zendesk 检查 `updated_at`。
+- 状态、元数据和内部备注的写前检查（包括预演）总是读取实时工单。写入完成或发生异常后清除相关缓存，清除前已经发出的读取不能把旧数据重新写回。重新授权、凭据文件替换和权限错误会使旧结果失效。读取工单失败时不回退到过期结果。
+- `ZENDESK_MCP_TICKET_CACHE_TTL_SECONDS` 可以缩短窗口，设为 `0` 可关闭详情及评论缓存。有效期也受通用 `ZENDESK_MCP_CACHE_TTL_SECONDS` 限制。多个 worker 无法互相清除本地副本，因此仅在 `ZENDESK_MCP_WORKERS=1` 时启用这两类缓存。
+- 每进程的全部读取缓存共用 `ZENDESK_MCP_CACHE_MAX_ENTRIES`（默认 256 条）和 2 MiB 序列化内容预算。先淘汰过期条目，再按写入顺序淘汰。单项超过 256 KiB 时照常返回但不缓存。此预算不包括键、Python 对象开销和处理中的请求。附件文件和最终 MCP 响应不进入缓存。
+
 ## 请求耗时与离线对比
 
 `tools/call` 在处理请求的工作线程里直接生成 JSON 响应，保留 MCP 的文本、结构化数据和附件块，省去 FastAPI 对结果的额外递归转换。需要同时读取评论和会话时，可用 `get_ticket(include_comments=true, include_conversation_log=true)`。服务先获取工单，再并行读取评论和会话，使用工单的 `updated_at` 校验会话缓存版本。
@@ -66,6 +75,19 @@ PYTHONPATH="$PWD/src" .venv/bin/python -B benchmarks/bench_http.py
 ```
 
 脚本通过 HTTPX 的进程内 ASGI 传输调用 `POST /mcp`，使用合成工单、100 条评论和 100 条会话事件替代 Zendesk 客户端的上游返回。每项预热 5 次，串行测量 100 次，输出来源文件、P50、P95、每秒请求数、响应字节数和 SHA-256。先核对来源路径和两版响应摘要，再比较性能。耗时包含鉴权、工具处理、字段精简和响应编码，未计入真实网络、Zendesk 等待和 Uvicorn 日志输出。
+
+### 复测详情和评论
+
+在 Linux 上从服务目录运行以下命令，`BASE_SRC` 指向对比版本的 `zendesk-mcp/src`。脚本使用合成工单和每页 100 条评论，在 HTTPX 的 ASGI 传输上调用 MCP，仅模拟 Zendesk 的上游 GET。默认每个 GET 等待 250 ms。追加 `--loopback` 可通过本机 Uvicorn 测量完整的 HTTP 往返。每组先测首查，再统计重复请求的 P50、P95 和上游调用数。可用 `--delay-ms 0` 单测框架和处理成本。对比前先核对输出中的源码路径、字节数与响应摘要。
+
+```bash
+BASE_SRC="$BASE_SRC" .venv/bin/python -B benchmarks/bench_ticket_reads.py --repeats 30
+BASE_SRC="$PWD/src" .venv/bin/python -B benchmarks/bench_ticket_reads.py --repeats 30
+BASE_SRC="$BASE_SRC" .venv/bin/python -B benchmarks/bench_ticket_reads.py --memory
+BASE_SRC="$PWD/src" .venv/bin/python -B benchmarks/bench_ticket_reads.py --memory
+```
+
+`--memory` 在新进程中逐个读取 5,000 张不同工单的合成评论页，跳过网络等待，记录进程 RSS。该读数包含解释器、测试数据和工具处理开销。
 
 ## 审计日志
 
