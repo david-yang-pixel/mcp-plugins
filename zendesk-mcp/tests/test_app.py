@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import re
 import time
 import threading
 from copy import deepcopy
@@ -66,6 +68,67 @@ def test_mcp_rejects_missing_bearer_token(monkeypatch, tmp_path):
     )
 
     assert response.status_code == 401
+
+
+def test_nested_tool_response_renders_in_worker_and_preserves_mcp_content(monkeypatch, tmp_path):
+    from zendesk_mcp import app
+
+    workers = []
+    public = {"success": True, "data": {"events": [{"id": 1, "body": '测试 "reply"\n', "meta": [None, False]}]}}
+
+    def handle(name, arguments, *, settings):
+        workers.append(threading.get_ident())
+        return {
+            **public,
+            "_private": "omit",
+            "_attachment_files": [
+                {"encoding": "base64", "content_type": "image/png", "data_base64": "YWJj"},
+            ],
+        }
+
+    class ProbeResponse(app.JSONResponse):
+        def render(self, content):
+            workers.append(threading.get_ident())
+            return super().render(content)
+
+    monkeypatch.setattr(app, "handle_tool_call", handle)
+    monkeypatch.setattr(app, "JSONResponse", ProbeResponse)
+    response = _tool_call(_client(monkeypatch, tmp_path), "get_ticket", {"ticket_id": 1}, request_id=42)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert len(workers) == 2 and workers[0] == workers[1]
+    assert response.json() == {
+        "jsonrpc": "2.0",
+        "id": 42,
+        "result": {
+            "content": [
+                {"type": "text", "text": json.dumps(public, ensure_ascii=False)},
+                {"type": "image", "mimeType": "image/png", "data": "YWJj"},
+            ],
+            "structuredContent": public,
+            "isError": False,
+        },
+    }
+
+
+def test_timing_logs_only_validated_tool_name_success_and_duration(monkeypatch, tmp_path, caplog):
+    from zendesk_mcp import app
+
+    monkeypatch.setenv("ZENDESK_MCP_DISABLED_TOOLS", "list_views")
+    client = _client(monkeypatch, tmp_path)
+
+    def handle(name, arguments, *, settings):
+        return {"success": name == "get_ticket", "data": "private response"}
+
+    monkeypatch.setattr(app, "handle_tool_call", handle)
+    with caplog.at_level(logging.INFO, logger=app.tool_logger.name):
+        for name in ("get_ticket", "get_ticket_comments", "list_views", "invalid\nname"):
+            _tool_call(client, name, {"secret": "private args"}, request_id="private id")
+
+    messages = [r.getMessage() for r in caplog.records if r.name == app.tool_logger.name]
+    assert len(messages) == 2
+    assert re.fullmatch(r"tool_call name=get_ticket success=True elapsed=\d+\.\d{3}", messages[0])
+    assert re.fullmatch(r"tool_call name=get_ticket_comments success=False elapsed=\d+\.\d{3}", messages[1])
 
 
 def test_tools_list_exposes_internal_note_but_excludes_customer_visible_reply_tools(monkeypatch, tmp_path):

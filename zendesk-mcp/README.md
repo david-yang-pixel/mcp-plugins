@@ -51,6 +51,22 @@ OAuth 模式不读取 `ZENDESK_API_TOKEN`，也不需要 `ZENDESK_EMAIL`；`depl
 - `get_ticket(include_attachment_files=true)` 默认尝试下载前 8 个附件。`max_total_attachment_bytes` 默认为 15 MiB，可按需调低。`data.attachment_files` 包含已下载的文件信息与文本预览，`data.attachment_file_errors` 记录下载错误或超出预算的附件。
 - `ZENDESK_MCP_REQUEST_TIMEOUT_SECONDS` 为工具调用设置共享的上游请求截止时间。连接、读取和退避使用剩余预算。向 `ZENDESK_MCP_ALLOWED_CUSTOM_FIELD_IDS` 配置字段 ID 列表或 `*` 后可修改对应自定义字段。
 
+## 请求耗时与离线对比
+
+`tools/call` 在处理请求的工作线程里直接生成 JSON 响应，保留 MCP 的文本、结构化数据和附件块，省去 FastAPI 对结果的额外递归转换。需要同时读取评论和会话时，可用 `get_ticket(include_comments=true, include_conversation_log=true)`。服务先获取工单，再并行读取评论和会话，使用工单的 `updated_at` 校验会话缓存版本。
+
+通过鉴权、工具名单与参数对象检查的请求会在 Uvicorn 的 INFO 日志中记录 `tool_call name=get_ticket success=True elapsed=0.123`。耗时按秒计算，包含排队、上游调用和响应编码，不含响应传输。计时日志不记录工单号、参数、结果或凭据。
+
+在本服务目录运行以下命令。比较时将 `BASE_SRC` 指向旧版本的 `zendesk-mcp/src` 目录。两次运行使用同一份基准与依赖。
+
+```bash
+uv sync --locked --all-extras --all-groups
+PYTHONPATH="$BASE_SRC" .venv/bin/python -B benchmarks/bench_http.py
+PYTHONPATH="$PWD/src" .venv/bin/python -B benchmarks/bench_http.py
+```
+
+脚本通过 HTTPX 的进程内 ASGI 传输调用 `POST /mcp`，使用合成工单、100 条评论和 100 条会话事件替代 Zendesk 客户端的上游返回。每项预热 5 次，串行测量 100 次，输出来源文件、P50、P95、每秒请求数、响应字节数和 SHA-256。先核对来源路径和两版响应摘要，再比较性能。耗时包含鉴权、工具处理、字段精简和响应编码，未计入真实网络、Zendesk 等待和 Uvicorn 日志输出。
+
 ## 审计日志
 
 工单写操作和 OAuth 授权写入 `ZENDESK_MCP_AUDIT_LOG`（JSON Lines）。生产路径为 `/var/lib/mcp/logs/audit.jsonl`，对应持久化挂载 `@data/logs` → `/var/lib/mcp/logs`（服务器 `/opt/mcp-plugins/data/zendesk-mcp/logs/`），重新部署不会丢失。父目录不存在时自动创建；镜像以 root 运行，可写入部署器创建的 root 0700 目录。审计写入失败时，已经成功的操作返回 `audit_id: null`，服务记录一条警告。
