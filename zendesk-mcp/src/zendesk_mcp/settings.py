@@ -32,6 +32,7 @@ class Settings:
     zendesk_oauth_expected_user_id: str = ""
     zendesk_oauth_keepalive_hours: float = 24.0
     disabled_tools: str = ""
+    ticket_cache_ttl_seconds: float = 10.0
 
     @property
     def uses_oauth(self) -> bool:
@@ -72,6 +73,7 @@ def get_settings() -> Settings:
         ),
         max_retries=max(0, _int_env("ZENDESK_MCP_MAX_RETRIES", 1)),
         cache_ttl_seconds=max(0.0, _float_env("ZENDESK_MCP_CACHE_TTL_SECONDS", 300.0)),
+        ticket_cache_ttl_seconds=max(0.0, _float_env("ZENDESK_MCP_TICKET_CACHE_TTL_SECONDS", 10.0)),
         cache_max_entries=max(0, _int_env("ZENDESK_MCP_CACHE_MAX_ENTRIES", 256)),
         download_max_bytes=max(1, _int_env("ZENDESK_MCP_DOWNLOAD_MAX_BYTES", 10 * 1024 * 1024)),
         zendesk_subdomain=os.getenv("ZENDESK_SUBDOMAIN", ""),

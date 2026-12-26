@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 import base64
-import copy
 import fcntl
 import json
 import logging
 import threading
-import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
@@ -15,7 +13,6 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import unquote, urlparse
 from uuid import uuid4
-from weakref import WeakValueDictionary
 
 from requests.exceptions import Timeout
 
@@ -25,6 +22,7 @@ from .mcp_schema import (
     PRIORITY_VALUES, STATUS_VALUES, TYPE_VALUES,
 )
 from .oauth import OAuthError
+from .read_cache import cached_read, invalidate, observe_ticket
 from .settings import Settings, get_settings
 from .transport import remaining_time, request_deadline
 
@@ -45,10 +43,6 @@ FORBIDDEN_COMMENT_KEYS = {
 }
 FORBIDDEN_INTERNAL_NOTE_KEYS = FORBIDDEN_COMMENT_KEYS - {"body"}
 
-_CacheKey = tuple[tuple[Settings, str, int | None], str]
-_CACHE_LOCK = threading.Lock()
-_CACHE: dict[_CacheKey, tuple[float, str | None, dict[str, Any]]] = {}
-_CACHE_LOAD_LOCKS: WeakValueDictionary[_CacheKey, threading.Lock] = WeakValueDictionary()
 _AUDIT_LOCK = threading.Lock()
 _TICKET_READS = ThreadPoolExecutor(max_workers=16, thread_name_prefix="zendesk-ticket")
 _ATTACHMENT_WORKERS = 4
@@ -88,6 +82,7 @@ def handle_tool_call(name: str, arguments: dict[str, Any], *, settings: Optional
         with request_deadline(settings.request_timeout_seconds):
             return handler(arguments or {}, settings)
     except ZendeskApiError as e:
+        _invalidate_denied(settings, e)
         return _failure("ZENDESK_API_ERROR", e.message, status_code=e.status_code, detail=e.detail)
     except (Timeout, TimeoutError):
         return _failure("ZENDESK_API_ERROR", "Zendesk tool deadline exceeded", status_code=0, detail="")
@@ -95,6 +90,12 @@ def handle_tool_call(name: str, arguments: dict[str, Any], *, settings: Optional
         return _failure("ZENDESK_OAUTH_ERROR", str(e))
     except ValueError as e:
         return _failure("BAD_ARGUMENTS", str(e))
+
+
+def _invalidate_denied(settings: Settings, error: ZendeskApiError) -> None:
+    # A direct read (including a write preflight) may observe a permission change.
+    if error.status_code in (401, 403, 404):
+        invalidate(settings)
 
 
 def _oauth_or_failure(settings: Settings):
@@ -138,12 +139,29 @@ def _zendesk_auth_complete(args: dict[str, Any], settings: Settings) -> dict[str
     if failure:
         return failure
     authorized = provider.complete_authorization(args.get("callback_url", ""))
+    invalidate(settings)
     # Records who the MCP now acts as; no code or token is written.
     audit_id = _write_audit(
         settings,
         {"action": "zendesk_oauth_authorized", "zendesk_user_id": authorized["user_id"]},
     )
     return _success(**authorized, audit_id=audit_id)
+
+
+def _ticket_data(
+    client: ZendeskClient, settings: Settings, ticket_id: int, *,
+    context: bool = False, refresh: bool = False, bypass: bool = False,
+) -> dict[str, Any]:
+    options = {"include_context": True} if context else {}
+
+    if bypass:
+        data = client.get_ticket(ticket_id, **options)
+        observe_ticket(settings, ticket_id, data.get("ticket") or {})
+        return data
+    return cached_read(
+        "get_ticket", options, settings, lambda: client.get_ticket(ticket_id, **options),
+        resource_id=ticket_id, force_refresh=refresh,
+    )
 
 
 def _get_ticket(args: dict[str, Any], settings: Settings) -> dict[str, Any]:
@@ -162,8 +180,18 @@ def _get_ticket(args: dict[str, Any], settings: Settings) -> dict[str, Any]:
         max_text_chars = _max_text_chars(args)
 
     client = ZendeskClient(settings)
-    ticket_options = {"include_context": True} if include_context else {}
-    data = client.get_ticket(ticket_id, **ticket_options).copy()
+    refresh = bool(args.get("force_refresh"))
+    if refresh:
+        invalidate(settings, ticket_id)
+
+    def load_comments():
+        if include_files:
+            return client.get_ticket_comments(ticket_id)
+        return _comments_page(client, settings, ticket_id, refresh=refresh)
+
+    data = _ticket_data(
+        client, settings, ticket_id, context=include_context, refresh=refresh, bypass=include_files,
+    ).copy()
     ticket = data.get("ticket") or {}
     if include_context:
         data["context"] = _ticket_context(ticket, data)
@@ -177,7 +205,7 @@ def _get_ticket(args: dict[str, Any], settings: Settings) -> dict[str, Any]:
     need_conversation = include_conversation or include_files
     comments_page, conversation = {}, {}
     if need_comments and need_conversation:
-        comments_task = _TICKET_READS.submit(copy_context().run, client.get_ticket_comments, ticket_id)
+        comments_task = _TICKET_READS.submit(copy_context().run, load_comments)
         conversation_task = _TICKET_READS.submit(
             copy_context().run, _cached_conversation_log, ticket_id, args, settings, ticket=ticket,
         )
@@ -188,7 +216,7 @@ def _get_ticket(args: dict[str, Any], settings: Settings) -> dict[str, Any]:
             comments_task.cancel()
             conversation_task.cancel()
     elif need_comments:
-        comments_page = client.get_ticket_comments(ticket_id)
+        comments_page = load_comments()
     elif need_conversation:
         conversation = _cached_conversation_log(ticket_id, args, settings, ticket=ticket)
 
@@ -261,6 +289,8 @@ def _download_ticket_attachments(
                 try:
                     result = task.result(timeout=remaining_time())
                 except (ZendeskApiError, ValueError) as exc:
+                    if isinstance(exc, ZendeskApiError):
+                        _invalidate_denied(settings, exc)
                     if isinstance(exc, ZendeskApiError) and exc.status_code in {0, 413}:
                         # A partial stream may already have used its reservation.
                         remaining -= limit
@@ -307,29 +337,54 @@ def _search_tickets(args: dict[str, Any], settings: Settings) -> dict[str, Any]:
     return _success(data=_compact_ticket_list(data) if args.get("compact", True) else data)
 
 
+def _comments_page(
+    client: ZendeskClient, settings: Settings, ticket_id: int, *,
+    page: int = 1, per_page: int = 100, refresh: bool = False,
+) -> dict[str, Any]:
+    def load():
+        if page == 1 and per_page == 100:
+            return client.get_ticket_comments(ticket_id)
+        return client.get_ticket_comments(ticket_id, page=page, per_page=per_page)
+
+    return cached_read(
+        "get_ticket_comments", {"page": page, "per_page": per_page}, settings, load,
+        resource_id=ticket_id, force_refresh=refresh,
+    )
+
+
 def _get_ticket_comments(args: dict[str, Any], settings: Settings) -> dict[str, Any]:
     ticket_id = _required_int(args, "ticket_id")
     client = ZendeskClient(settings)
     page = _page(args)
     per_page = _per_page(args, default=100)
     compact = args.get("compact", True)
-    data = client.get_ticket_comments(ticket_id, page=page, per_page=per_page)
+    refresh = bool(args.get("force_refresh"))
+    if refresh:
+        invalidate(settings, ticket_id)
+    ticket = None
+    if args.get("include_conversation_log") and not refresh:
+        ticket = _ticket_data(client, settings, ticket_id).get("ticket") or {}
+    data = _comments_page(client, settings, ticket_id, page=page, per_page=per_page, refresh=refresh)
     data = _compact_comments_page(data) if compact else data.copy()
     data["comments_has_more"] = _comments_has_more(data, page=page, per_page=per_page)
     if args.get("include_conversation_log"):
-        conversation = _cached_conversation_log(ticket_id, args, settings)
+        conversation = _cached_conversation_log(ticket_id, args, settings, ticket=ticket)
         data["conversation_log"] = _compact_conversation(conversation) if compact else conversation
     return _success(data=data)
 
 
 def _get_ticket_conversation_log(args: dict[str, Any], settings: Settings) -> dict[str, Any]:
     ticket_id = _required_int(args, "ticket_id")
+    if args.get("force_refresh"):
+        invalidate(settings, ticket_id)
     data = _cached_conversation_log(ticket_id, args, settings)
     return _success(data=_compact_conversation(data) if args.get("compact", True) else data)
 
 
 def _list_attachments(args: dict[str, Any], settings: Settings) -> dict[str, Any]:
     ticket_id = _required_int(args, "ticket_id")
+    if args.get("force_refresh"):
+        invalidate(settings, ticket_id)
     client = ZendeskClient(settings)
     warnings: list[str] = []
     attachments: list[dict[str, Any]] = []
@@ -350,6 +405,7 @@ def _list_attachments(args: dict[str, Any], settings: Settings) -> dict[str, Any
                 "after_cursor": raw_meta.get("after_cursor"),
             }
         except ZendeskApiError as e:
+            _invalidate_denied(settings, e)
             warnings.append(f"conversation_log skipped: {e.message}")
     return _success(
         data={
@@ -406,7 +462,7 @@ def _get_organization(args: dict[str, Any], settings: Settings) -> dict[str, Any
 
 
 def _list_views(args: dict[str, Any], settings: Settings) -> dict[str, Any]:
-    data = _cached_read("list_views", {}, settings, lambda: ZendeskClient(settings).list_views())
+    data = cached_read("list_views", {}, settings, lambda: ZendeskClient(settings).list_views())
     return _success(data=data)
 
 
@@ -420,7 +476,7 @@ def _get_view_tickets(args: dict[str, Any], settings: Settings) -> dict[str, Any
 
 
 def _list_groups(args: dict[str, Any], settings: Settings) -> dict[str, Any]:
-    data = _cached_read("list_groups", {}, settings, lambda: ZendeskClient(settings).list_groups())
+    data = cached_read("list_groups", {}, settings, lambda: ZendeskClient(settings).list_groups())
     return _success(data=data)
 
 
@@ -431,7 +487,7 @@ def _search_help_center(args: dict[str, Any], settings: Settings) -> dict[str, A
         "page": _page(args),
         "per_page": _per_page(args),
     }
-    data = _cached_read(
+    data = cached_read(
         "search_help_center",
         cache_args,
         settings,
@@ -445,7 +501,7 @@ def _get_article(args: dict[str, Any], settings: Settings) -> dict[str, Any]:
         "article_id": _required_int(args, "article_id"),
         "locale": str(args.get("locale") or "zh-cn"),
     }
-    data = _cached_read(
+    data = cached_read(
         "get_article",
         cache_args,
         settings,
@@ -472,9 +528,9 @@ def _cached_conversation_log(
         cache_version = str(ticket["updated_at"])
     client = ZendeskClient(settings)
     if cache_version is None and ticket is None and not force_refresh:
-        current = client.get_ticket(ticket_id).get("ticket") or {}
+        current = _ticket_data(client, settings, ticket_id, bypass=True).get("ticket") or {}
         cache_version = str(current["updated_at"]) if current.get("updated_at") else None
-    return _cached_read(
+    return cached_read(
         "get_ticket_conversation_log",
         {"page_size": page_size, "after": after},
         settings,
@@ -505,7 +561,7 @@ def _update_ticket_status(args: dict[str, Any], settings: Settings) -> dict[str,
         return _failure("CONFIRM_SOLVE_REQUIRED", "solved status requires confirm_solve=true")
 
     client = ZendeskClient(settings)
-    current = client.get_ticket(ticket_id).get("ticket", {})
+    current = _ticket_data(client, settings, ticket_id, bypass=True).get("ticket", {})
     stale = _stale_snapshot(args, current)
     if stale:
         return stale
@@ -525,9 +581,12 @@ def _update_ticket_status(args: dict[str, Any], settings: Settings) -> dict[str,
         payload["skipped"] = before_status == status
         return _success(**payload)
 
-    updated = client.update_ticket(
-        ticket_id, {"status": status, "safe_update": True, "updated_stamp": current.get("updated_at")},
-    ).get("ticket", {})
+    try:
+        updated = client.update_ticket(
+            ticket_id, {"status": status, "safe_update": True, "updated_stamp": current.get("updated_at")},
+        ).get("ticket", {})
+    finally:
+        invalidate(settings, ticket_id)
     payload["after"] = _ticket_snapshot(updated)
     payload["audit_id"] = _write_audit(settings, payload)
     return _success(**payload)
@@ -551,7 +610,7 @@ def _add_internal_note(args: dict[str, Any], settings: Settings) -> dict[str, An
         return _failure("CONFIRM_REQUIRED", "set confirm=true to execute a non-dry-run internal note")
 
     client = ZendeskClient(settings)
-    current = client.get_ticket(ticket_id).get("ticket", {})
+    current = _ticket_data(client, settings, ticket_id, bypass=True).get("ticket", {})
     stale = _stale_snapshot(args, current)
     if stale:
         return stale
@@ -569,7 +628,10 @@ def _add_internal_note(args: dict[str, Any], settings: Settings) -> dict[str, An
         payload["after"] = {"preview": True}
         return _success(**payload)
 
-    updated = client.add_internal_note(ticket_id, body).get("ticket", {})
+    try:
+        updated = client.add_internal_note(ticket_id, body).get("ticket", {})
+    finally:
+        invalidate(settings, ticket_id)
     payload["after"] = _ticket_snapshot(updated)
     payload["audit_id"] = _write_audit(settings, payload)
     return _success(**payload)
@@ -596,7 +658,7 @@ def _update_ticket_metadata(args: dict[str, Any], settings: Settings) -> dict[st
         return _failure("NO_METADATA_FIELDS", "no supported metadata fields were provided")
 
     client = ZendeskClient(settings)
-    current = client.get_ticket(ticket_id).get("ticket", {})
+    current = _ticket_data(client, settings, ticket_id, bypass=True).get("ticket", {})
     stale = _stale_snapshot(args, current)
     if stale:
         return stale
@@ -624,7 +686,10 @@ def _update_ticket_metadata(args: dict[str, Any], settings: Settings) -> dict[st
         "safe_update": True,
         "updated_stamp": current.get("updated_at"),
     }
-    updated = client.update_ticket(ticket_id, update_fields).get("ticket", {})
+    try:
+        updated = client.update_ticket(ticket_id, update_fields).get("ticket", {})
+    finally:
+        invalidate(settings, ticket_id)
     payload["after"] = _ticket_snapshot(updated)
     payload["audit_id"] = _write_audit(settings, payload)
     return _success(**payload)
@@ -689,73 +754,6 @@ def _updated_tags(current: dict[str, Any], args: dict[str, Any]) -> Optional[lis
         return None
     current_tags = set(current.get("tags") or [])
     return sorted((current_tags | set(add_tags)) - set(remove_tags))
-
-
-def _cached_read(
-    name: str,
-    args: dict[str, Any],
-    settings: Settings,
-    loader: Callable[[], dict[str, Any]],
-    *,
-    force_refresh: bool = False,
-    resource_id: int | None = None,
-    version: str | None = None,
-) -> dict[str, Any]:
-    ttl = settings.cache_ttl_seconds
-    max_entries = settings.cache_max_entries
-    if ttl <= 0 or max_entries <= 0:
-        return loader()
-
-    group = (settings, name, resource_id)
-    key = (group, json.dumps(args, ensure_ascii=False, sort_keys=True))
-    lock_key = (group, "") if resource_id is not None else key
-    with _CACHE_LOCK:
-        cached = _CACHE.get(key)
-        if not force_refresh and cached and cached[1] == version and cached[0] > time.monotonic():
-            return copy.deepcopy(cached[2])
-        load_lock = _CACHE_LOAD_LOCKS.setdefault(lock_key, threading.Lock())
-
-    remaining = remaining_time()
-    if not load_lock.acquire(timeout=remaining if remaining is not None else -1):
-        raise Timeout("Zendesk cache load deadline exceeded")
-    try:
-        with _CACHE_LOCK:
-            if force_refresh:
-                for old_key in list(_CACHE):
-                    if old_key[0] == group:
-                        del _CACHE[old_key]
-            cached = _CACHE.get(key)
-            if cached and cached[1] == version and cached[0] > time.monotonic():
-                return copy.deepcopy(cached[2])
-
-        try:
-            data = loader()
-        except ZendeskApiError as e:
-            if cached and cached[1] == version:
-                stale = copy.deepcopy(cached[2])
-                stale["_cache"] = {"stale": True, "error": e.message, "detail": e.detail}
-                return stale
-            raise
-
-        remaining_time()
-        # A standalone refresh cannot establish which ticket version the data belongs to.
-        if not force_refresh or version is not None:
-            with _CACHE_LOCK:
-                now = time.monotonic()
-                _prune_cache_locked(now, max_entries)
-                _CACHE[key] = (now + ttl, version, copy.deepcopy(data))
-        return data
-    finally:
-        load_lock.release()
-
-
-def _prune_cache_locked(now: float, max_entries: int) -> None:
-    for key, (expires_at, _, _) in list(_CACHE.items()):
-        if expires_at <= now:
-            _CACHE.pop(key, None)
-    while len(_CACHE) >= max_entries:
-        oldest_key = min(_CACHE, key=lambda key: _CACHE[key][0])
-        _CACHE.pop(oldest_key, None)
 
 
 def _compact_ticket(ticket: dict[str, Any], *, preview: bool = False) -> dict[str, Any]:

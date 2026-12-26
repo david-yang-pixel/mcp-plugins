@@ -14,8 +14,9 @@ from zendesk_mcp.mcp_schema import (
     TOOL_SCHEMAS,
     resolve_disabled_tools,
 )
+from zendesk_mcp.read_cache import _CACHE_LOAD_LOCKS, cached_read
 from zendesk_mcp.settings import Settings, get_settings
-from zendesk_mcp.tools import _CACHE_LOAD_LOCKS, _cached_read, _write_audit, handle_tool_call
+from zendesk_mcp.tools import _write_audit, handle_tool_call
 
 ROOT = Path(__file__).resolve().parents[1]
 API_KEY = "z" * 32
@@ -203,5 +204,5 @@ def test_ticket_custom_field_updates_fail_closed(tmp_path, monkeypatch, allowlis
 def test_cache_releases_load_locks_after_loader_finishes(tmp_path):
     settings = _settings(tmp_path, cache_ttl_seconds=300, cache_max_entries=2)
     for ticket_id in range(10):
-        _cached_read("probe", {}, settings, dict, resource_id=ticket_id)
+        cached_read("probe", {}, settings, dict, resource_id=ticket_id)
     assert not any(group[0] == settings for group, _ in list(_CACHE_LOAD_LOCKS))

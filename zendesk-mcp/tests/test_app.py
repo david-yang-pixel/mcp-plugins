@@ -26,7 +26,7 @@ def _app(monkeypatch, tmp_path):
     from zendesk_mcp.settings import get_settings
 
     get_settings.cache_clear()
-    from zendesk_mcp.tools import _CACHE, _CACHE_LOAD_LOCKS
+    from zendesk_mcp.read_cache import _CACHE, _CACHE_LOAD_LOCKS
 
     _CACHE.clear()
     _CACHE_LOAD_LOCKS.clear()
