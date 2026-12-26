@@ -384,3 +384,84 @@ def test_mcp_rejects_non_object_json_roots(monkeypatch, body):
             assert response.status_code == 401
     finally:
         get_settings.cache_clear()
+
+
+def test_idle_sweep_releases_snapshots_only_after_stale_window(clock, monkeypatch):
+    monkeypatch.setattr(tools, "CACHE_SWEEP_SECONDS", 0)
+
+    async def load():
+        return cache.Loaded(tools._build_corpus([]))
+
+    async def run():
+        before = asyncio.all_tasks()
+        async with tools.content_lifespan(Settings.model_construct(docs_prewarm=False)) as state:
+            snapshot = weakref.ref((await state.docs.get("a", load, ttl=10, stale=20)).value)
+            clock.now += 29
+            await asyncio.sleep(0)
+            assert snapshot() is not None
+            clock.now += 1
+            await asyncio.sleep(0)
+            assert not state.docs._entries
+            assert snapshot() is None
+        assert asyncio.all_tasks() == before
+
+    asyncio.run(run())
+
+
+def test_expiry_during_refresh_preserves_singleflight(clock):
+    async def run():
+        stored = cache.RefreshCache(2)
+        release = asyncio.Event()
+        calls = 0
+
+        async def load():
+            nonlocal calls
+            calls += 1
+            if calls > 1:
+                await release.wait()
+            return cache.Loaded(calls)
+
+        async def read():
+            return (await stored.get("a", load, ttl=5, stale=5)).value
+
+        assert await read() == 1
+        clock.now += 5
+        assert await read() == 1
+        await asyncio.sleep(0)
+        clock.now += 5
+        stored.prune_expired()
+        assert not stored._entries
+        reader = asyncio.create_task(read())
+        await asyncio.sleep(0)
+        assert not reader.done()
+        release.set()
+        assert await reader == 2
+        assert calls == 2
+
+    asyncio.run(run())
+
+
+def test_version_cache_fits_all_languages_and_evicts_previous_version(clock):
+    async def run():
+        stored = tools.ContentState().version_corpora
+
+        async def load():
+            return cache.Loaded(tools._build_corpus([]))
+
+        for version in ("3.5.x", "3.6.x"):
+            for lang in tools.DOC_LANGUAGES:
+                await stored.get((version, lang), load, ttl=100)
+        assert list(stored._entries) == [("3.6.x", lang) for lang in tools.DOC_LANGUAGES]
+
+    asyncio.run(run())
+
+
+def test_index_shares_identical_frequency_tuples_without_merging_terms():
+    corpus = tools._build_corpus([
+        tools.Document(title="Guide", url=f"{DOCS}/en/{i}", content=body, source=tools.COMMUNITY_SOURCE)
+        for i, body in enumerate(("alpha beta", "alpha alpha gamma"))
+    ])
+    assert corpus.postings["alpha"][0] == (0, 0, 0, 1)
+    assert corpus.postings["alpha"][0] is corpus.postings["gamma"][1]
+    assert corpus.postings["alpha"][1] == (0, 0, 0, 2)
+    assert set(corpus.postings["beta"]) == {0}

@@ -1022,3 +1022,69 @@ async def test_configured_mcp_url_without_checker_fails_closed(tmp_path):
     assert result.ok is False
     assert result.status == "freshness_check_failed"
     assert result.error == "authorization_unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "disconnect", "cancel"])
+async def test_failed_recycle_replaces_driver(monkeypatch, tmp_path, failure):
+    class BrokenContext(_FakeContext):
+        async def close(self):
+            if failure == "timeout":
+                await asyncio.Event().wait()
+            if failure == "cancel":
+                raise asyncio.CancelledError()
+            raise RuntimeError("disconnected")
+
+    relay = ZendeskBrowserRelay(Settings(relay_api_key="x" * 32, zendesk_profile_dir=tmp_path))
+    relay._settings.zendesk_context_close_timeout_seconds = 0.02
+    first = _FakePlaywrightManager(BrokenContext())
+    second = _FakePlaywrightManager(_FakeContext())
+    managers = iter([first, second])
+    monkeypatch.setattr("zendesk_browser_relay.browser_relay.async_playwright", lambda: next(managers))
+    await relay._get_or_create_context()
+    if failure == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await relay._close_context(reason="readiness_timeout")
+    else:
+        await asyncio.wait_for(relay._close_context(reason="readiness_timeout"), timeout=1)
+    assert first.stop_count == 1
+    assert relay._context is relay._anchor_page is relay._playwright is None
+    assert await relay._get_or_create_context() is second.chromium.context
+    await relay.close()
+    assert second.stop_count == 1
+
+
+@pytest.mark.asyncio
+async def test_clean_recycle_reuses_driver_and_waits_for_profile(monkeypatch, tmp_path):
+    relay = ZendeskBrowserRelay(Settings(relay_api_key="x" * 32, zendesk_profile_dir=tmp_path))
+    first, second = _FakeContext(), _FakeContext()
+    manager = _SequentialPlaywrightManager([first, second])
+    monkeypatch.setattr("zendesk_browser_relay.browser_relay.async_playwright", lambda: manager)
+    assert await relay._get_or_create_context() is first
+    relay._context_uses = relay._RECYCLE_AFTER_USES
+    usage = iter([(1, 0.0), (0, 0.0)])
+    monkeypatch.setattr("zendesk_browser_relay.browser_relay._profile_chromium_usage", lambda _: next(usage))
+    with pytest.raises(RuntimeError, match="still in use"):
+        await relay._get_or_create_context()
+    assert first.is_closed
+    assert manager.chromium.launch_count == 1
+    assert await relay._get_or_create_context() is second
+    assert manager.start_count == 1
+    assert manager.stop_count == 0
+    await relay.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_launch_stops_driver_without_context(monkeypatch, tmp_path):
+    relay = ZendeskBrowserRelay(Settings(relay_api_key="x" * 32, zendesk_profile_dir=tmp_path))
+    manager = _FakePlaywrightManager(_FakeContext())
+
+    async def cancel(**kwargs):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr("zendesk_browser_relay.browser_relay.async_playwright", lambda: manager)
+    monkeypatch.setattr(manager.chromium, "launch_persistent_context", cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await relay._get_or_create_context()
+    assert manager.stop_count == 1
+    assert relay._playwright is relay._context is None
