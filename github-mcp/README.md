@@ -74,6 +74,12 @@
 
 常见错误码包括 `NOT_FOUND`（404）、`GITHUB_AUTH_ERROR`（401）、`GITHUB_FORBIDDEN`（权限型 403）、`GITHUB_VALIDATION_ERROR`（422）、`GITHUB_TIMEOUT` 和 `GITHUB_NETWORK_ERROR`。
 
+### 文件分段读取与性能复测
+
+`github_get_file` 读取同一文件不同片段时，相同 token、仓库、路径、ref 和返回格式的并发读取共享一次上游 GET。单个调用取消不会中断其他读取。首次读取整份文件时仅缓存原始 HTTP 响应。指定行号或重复读取同一份内容时才建立行索引，后续按字符偏移切片，保留原换行符和字符截断规则。已解码文本和行索引与原始 HTTP 响应共用 32 MiB 缓存预算，单条记录占用增加时可容纳的文件数会减少。分支缓存仍为 45 秒，完整提交 SHA 缓存仍为 1 小时。过期时先重新验证，禁用存储时不保留索引。
+
+在本目录运行 `uv run --locked python benchmarks/bench_get_file.py`。脚本使用 67,200 和 896,000 字节的合成 UTF-8 文件，以 GitHub Contents API 格式返回 Base64 内容。每个文件先并发读取 12 个不同的 30 行片段，再依次读取 80 个片段。计时涵盖工具处理和 JSON-RPC 序列化，模拟传输只让出事件循环，不添加网络等待。脚本同时输出上游请求数、热读吞吐、缓存计费字节和完整响应校验值。比较版本时，在相同环境下设置 `PYTHONPATH` 指向各版本的 `github-mcp/src`，复用同一份脚本。
+
 ## 写操作与安全
 
 写操作在发出任何 GitHub 请求前依次经过以下检查：
