@@ -96,7 +96,7 @@ def register(c):
     return {key: info[key] for key in ("client_id", "client_secret")}
 
 
-def authorize(c, app, scope="deltu:read deltu:write", resource=ISSUER + "/mcp"):
+def authorize(c, app, scope="deltu:read deltu:write", resource=ISSUER + "/mcp", redirect=CALLBACK):
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     r = c.get(
@@ -104,8 +104,8 @@ def authorize(c, app, scope="deltu:read deltu:write", resource=ISSUER + "/mcp"):
         params={
             "client_id": app["client_id"],
             "response_type": "code",
-            "scope": scope,
-            "redirect_uri": CALLBACK,
+            **({"scope": scope} if scope else {}),
+            "redirect_uri": redirect,
             "state": "test-state",
             "code_challenge": challenge,
             "code_challenge_method": "S256",
@@ -116,9 +116,9 @@ def authorize(c, app, scope="deltu:read deltu:write", resource=ISSUER + "/mcp"):
     return r.headers["location"], verifier
 
 
-def approve(c, settings, app, who, scope="deltu:read deltu:write", deny=False, codes=None):
+def approve(c, settings, app, who, scope="deltu:read deltu:write", deny=False, codes=None, redirect=CALLBACK):
     (settings.data_dir / "next").write_text(who)
-    url, verifier = authorize(c, app, scope)
+    url, verifier = authorize(c, app, scope, redirect=redirect)
     r = c.get(url)
     assert r.status_code == 200, r.text
     form = {k: re.search(f'name="{k}" value="([^"]+)"', r.text)[1] for k in ["request", "csrf"]}
@@ -142,6 +142,7 @@ def approve(c, settings, app, who, scope="deltu:read deltu:write", deny=False, c
     assert who in c.get(url).text
     done = c.post(endpoint, data={**form, "action": "approve"})
     assert done.status_code == 303, done.text
+    assert done.headers["location"].split("?")[0] == redirect
     query = parse_qs(urlsplit(done.headers["location"]).query)
     assert query["state"] == ["test-state"]
     assert c.get(url).status_code == 404
@@ -149,7 +150,7 @@ def approve(c, settings, app, who, scope="deltu:read deltu:write", deny=False, c
         "grant_type": "authorization_code",
         "code": query["code"][0],
         "code_verifier": verifier,
-        "redirect_uri": CALLBACK,
+        "redirect_uri": redirect,
         **app,
     }
 
@@ -331,3 +332,30 @@ def test_registered_client_and_basic_auth(client, settings):
     result = client.post("/token", data=form, headers={"Authorization": "Basic " + basic})
     assert result.status_code == 200, result.text
     assert call(client, result.json()["access_token"], "whoami")["name"] == "alice"
+
+
+def test_open_connector_deployment_callback(settings):
+    config = json.loads((Path(__file__).parents[1] / "deploy/runtime.json").read_text())
+    key = "MCP_ALLOWED_REDIRECT_URIS"
+    assert config["environment"][key] == config["smoke_environment"][key]
+    settings.allowed_redirect_uris = config["environment"][key].split()
+    callback = "https://openconnector.smlershou.top/oauth/callback"
+    registration = {
+        "client_name": "Open Connector",
+        "redirect_uris": [callback],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+    }
+    with browser(settings) as c:
+        response = c.post("/register", json=registration)
+        assert response.status_code == 201, response.text
+        app = {"client_id": response.json()["client_id"]}
+        form = approve(c, settings, app, "alice", scope=None, redirect=callback)
+        token = c.post("/token", data={**form, "resource": settings.resource})
+        assert token.status_code == 200
+        assert call(c, token.json()["access_token"], "whoami")["name"] == "alice"
+        for other in (callback + "/other", "https://other.example/oauth/callback"):
+            rejected = c.post("/register", json={**registration, "redirect_uris": [other]})
+            assert rejected.status_code == 400
+            assert rejected.json()["error"] == "invalid_redirect_uri"
