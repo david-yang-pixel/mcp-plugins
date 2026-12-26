@@ -50,3 +50,7 @@ Dockerfile 使用本目录完整源码和容器实际依赖版本，不依赖服
 - 预热池按 `ticket_id` 管理，超出 `ZENDESK_PREWARM_MAX_TABS`（默认 3，1–10）时关闭最久未用的标签页；超过 `ZENDESK_PREWARM_TTL_SECONDS`（默认 180 秒）未使用的标签页由后台清理任务和后续请求关闭。单次预热最长 `ZENDESK_PREWARM_TIMEOUT_SECONDS`（默认 60 秒）。
 - 为减少 Agent Workspace 中 Relay 账号“正在查看”的残留，`/send` 成功后会关闭该工单的标签页；人工接手或任务中止时调用 `DELETE /prepare/{ticket_id}` 立即释放（幂等，返回 `released`）。上下文始终保留一个 `about:blank` 锚点页，关闭工单页不会结束持久化上下文。
 - 设置 `ZENDESK_PREWARM_ENABLED=false` 时 `/prepare` 返回 `status="disabled"` 且不打开任何标签页。
+
+## 浏览器回收
+
+正常回收会复用 Playwright 驱动。上下文关闭超时、异常、中断或启动未完成时，Relay 会停止该驱动，下次请求再创建。Linux 下启动前检查同一配置目录的进程。如果旧进程仍在退出，会记录 `browser_relay_profile_busy` 并拒绝本次启动，下次请求重新检查。若持续出现此日志，请检查驱动退出日志和该目录的占用情况。Relay 不会按进程名批量终止浏览器，也不会删除登录资料。

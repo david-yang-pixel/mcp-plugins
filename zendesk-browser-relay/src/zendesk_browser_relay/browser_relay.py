@@ -493,7 +493,19 @@ class ZendeskBrowserRelay:
         if await self._should_rebuild_context():
             await self._close_context(reason="scheduled_recycle")
         if self._context is None:
-            await self._launch_context()
+            # A timed-out driver may still be exiting. Never stack another
+            # persistent browser on the same profile, even if its RSS is tiny.
+            owners, _ = _profile_chromium_usage(self._settings.zendesk_profile_dir)
+            if owners:
+                logger.warning("browser_relay_profile_busy owners=%s", owners)
+                raise RuntimeError("Browser profile is still in use")
+            try:
+                await self._launch_context()
+            except (Exception, asyncio.CancelledError):
+                # Launch can be interrupted after spawning Chrome but before
+                # Playwright returns a context (or during anchor setup).
+                await self._close_context(reason="launch_failed", stop_playwright=True)
+                raise
         return self._context
 
     async def _ensure_playwright(self) -> None:
@@ -506,7 +518,7 @@ class ZendeskBrowserRelay:
         started = time.perf_counter()
         await self._ensure_playwright()
         launch_options = {
-            "user_data_dir": str(self._settings.zendesk_profile_dir),
+            "user_data_dir": str(self._settings.zendesk_profile_dir.resolve()),
             "headless": self._settings.zendesk_headless,
             "args": list(CHROMIUM_LAUNCH_ARGS),
         }
@@ -636,6 +648,7 @@ class ZendeskBrowserRelay:
         reason: Literal[
             "shutdown",
             "scheduled_recycle",
+            "launch_failed",
             "page_closed",
             "operation_timeout",
             "readiness_timeout",
@@ -651,12 +664,16 @@ class ZendeskBrowserRelay:
         self._context_uses = 0
         self._anchor_page = None
         timeout = self._settings.zendesk_context_close_timeout_seconds
+        # Only a confirmed clean close permits reusing this driver. This
+        # also covers cancellation during prepared-tab teardown.
+        closed = context is None
         try:
             await self._drop_prepared_tabs(reason=reason)
             if context is not None:
                 logger.info("browser_relay_context_close reason=%s", reason)
                 try:
                     await asyncio.wait_for(context.close(), timeout=timeout)
+                    closed = True
                 except TimeoutError:
                     logger.warning(
                         "browser_relay_context_close_timeout reason=%s",
@@ -671,7 +688,7 @@ class ZendeskBrowserRelay:
                         type(exc).__name__,
                     )
         finally:
-            if stop_playwright:
+            if stop_playwright or not closed:
                 await self._stop_playwright(timeout)
 
     async def close(self) -> None:
@@ -1700,10 +1717,15 @@ class ZendeskBrowserRelay:
 
 
 def profile_chromium_rss_mb(profile_dir: Path) -> float:
+    return _profile_chromium_usage(profile_dir)[1]
+
+
+def _profile_chromium_usage(profile_dir: Path) -> tuple[int, float]:
+    """Count profile owners and sum their process trees on Linux."""
     profile_arg = f"--user-data-dir={profile_dir.resolve()}".encode()
     proc_root = Path("/proc")
     if not proc_root.is_dir():
-        return 0.0
+        return 0, 0.0
 
     children: dict[int, list[int]] = {}
     rss_kb: dict[int, int] = {}
@@ -1739,4 +1761,4 @@ def profile_chromium_rss_mb(profile_dir: Path) -> float:
         visited.add(pid)
         total_kb += rss_kb.get(pid, 0)
         pending.extend(children.get(pid, ()))
-    return total_kb / 1024.0
+    return len(browser_pids), total_kb / 1024.0
