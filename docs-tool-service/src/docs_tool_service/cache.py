@@ -33,6 +33,11 @@ class RefreshCache[K, T]:
         self._locks: WeakValueDictionary[K, asyncio.Lock] = WeakValueDictionary()
         self._tasks: dict[K, asyncio.Task[Cached[T]]] = {}
 
+    def peek(self, key: K) -> T | None:
+        """Return a candidate for reuse after revalidation, without extending its TTL."""
+        entry = self._entries.get(key)
+        return entry.value if entry is not None else None
+
     def prune_expired(self) -> None:
         """Drop hard-expired values without cancelling any shared reloads."""
         now = time.monotonic()

@@ -8,7 +8,7 @@ import re
 import xml.etree.ElementTree as ET
 from bisect import bisect_left
 from collections import Counter, defaultdict
-from collections.abc import AsyncIterator, Iterable, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -289,6 +289,7 @@ class OfficialContentError(Exception):
 @dataclass
 class ContentState:
     client: httpx.AsyncClient | None = None
+    page_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(PAGE_FETCH_CONCURRENCY))
     docs: RefreshCache[str, CorpusSnapshot] = field(default_factory=lambda: RefreshCache(2))
     versions: RefreshCache[str, list[str]] = field(default_factory=lambda: RefreshCache(1))
     version_corpora: RefreshCache[tuple[str, str], CorpusSnapshot] = field(
@@ -322,6 +323,9 @@ async def content_lifespan(settings: Settings) -> AsyncIterator[ContentState]:
                 await asyncio.sleep(CACHE_SWEEP_SECONDS)
                 for cache in caches:
                     cache.prune_expired()
+                if settings.docs_prewarm and settings.docs_corpus_ttl_seconds > 0:
+                    with use_content_state(state):
+                        await _refresh_current(settings)
 
         tasks = [asyncio.create_task(sweep())]
         if settings.docs_prewarm:
@@ -333,6 +337,17 @@ async def content_lifespan(settings: Settings) -> AsyncIterator[ContentState]:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             await asyncio.gather(*(cache.aclose() for cache in caches))
+
+
+async def _refresh_current(settings: Settings) -> None:
+    """Touch only prewarmed corpora. Fresh hits cost no I/O, stale hits
+    start the same shared background refresh as an interactive search.
+    """
+    for source in DOCS_FULL_URLS:
+        try:
+            await _load_docs_corpus(source, settings)
+        except Exception as exc:
+            logger.warning("Scheduled corpus refresh failed for %s: %s", source, type(exc).__name__)
 
 
 async def _prewarm(state: ContentState, settings: Settings) -> None:
@@ -836,7 +851,7 @@ def _truncate(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-async def _load_enterprise_versions(settings: Settings) -> list[str]:
+async def _load_enterprise_versions(settings: Settings, *, refresh: bool = False) -> list[str]:
     async def load() -> Loaded[list[str]]:
         with _refresh_errors():
             async with _client_for(settings) as client:
@@ -850,7 +865,8 @@ async def _load_enterprise_versions(settings: Settings) -> list[str]:
             return Loaded(versions)
 
     cached = await _CONTENT_STATE.get().versions.get(
-        "versions", load, ttl=settings.docs_corpus_ttl_seconds, stale=settings.docs_stale_ttl_seconds
+        "versions", load, ttl=settings.docs_corpus_ttl_seconds, stale=settings.docs_stale_ttl_seconds,
+        refresh=refresh,
     )
     return cached.value
 
@@ -927,7 +943,8 @@ async def _load_docs_corpus(source: str, settings: Settings) -> Cached[CorpusSna
 
 async def _refresh_docs_corpus(source: str, settings: Settings) -> CorpusSnapshot:
     if source == ENTERPRISE_SOURCE:
-        latest, *_ = await _load_enterprise_versions(settings)
+        # A stale version list would pin old translations for another corpus TTL.
+        latest, *_ = await _load_enterprise_versions(settings, refresh=True)
         indexes = [_enterprise_index_url(latest, lang, extension="md") for lang in ("zh", "ja")]
     else:
         indexes = DOCS_TRANSLATED_INDEXES[source]
@@ -937,6 +954,7 @@ async def _refresh_docs_corpus(source: str, settings: Settings) -> CorpusSnapsho
             client, DOCS_FULL_URLS[source], allowed_hosts=DOCS_HOSTS, max_bytes=MAX_DOWNLOAD_BYTES,
         )
         documents = await asyncio.to_thread(_parse_llms_full, full_text, source=source)
+        del full_text
         translated = [
             await _load_page_references(client, index, optional_root=source == ENTERPRISE_SOURCE)
             for index in indexes
@@ -953,7 +971,9 @@ async def _refresh_docs_corpus(source: str, settings: Settings) -> CorpusSnapsho
 
     if not documents:
         raise ValueError(f"official docs corpus is empty: {source}")
-    return await asyncio.to_thread(_build_corpus, documents, notices=(notice,) if notice else ())
+    notices = (notice,) if notice else ()
+    previous = _CONTENT_STATE.get().docs.peek(source)
+    return await asyncio.to_thread(_build_corpus, documents, notices=notices, previous=previous)
 
 
 async def _load_page_references(
@@ -993,25 +1013,38 @@ async def _fetch_documents(
     *,
     source: str,
 ) -> tuple[list[Document], str]:
-    semaphore = asyncio.Semaphore(PAGE_FETCH_CONCURRENCY)
+    # Share the page budget across community, enterprise and version loads.
+    # A fixed number of workers bounds pending tasks even for huge indexes.
+    state = _CONTENT_STATE.get()
+    slots = state.page_slots if state is not _DEFAULT_STATE else asyncio.Semaphore(PAGE_FETCH_CONCURRENCY)
+    pending = iter(enumerate(references))
+    outcomes: list[Document | Exception | None] = [None] * len(references)
 
     async def fetch(reference: PageReference) -> Document:
-        async with semaphore:
-            content, _, final_url = await _fetch_text_with_client(
+        async with slots:
+            content, _, url = await _fetch_text_with_client(
                 client, reference.url, allowed_hosts=DOCS_HOSTS, max_bytes=MAX_DOWNLOAD_BYTES,
             )
-            return await asyncio.to_thread(_document_from_page, reference, final_url, content, source)
+            return await asyncio.to_thread(_document_from_page, reference, url, content, source)
 
-    outcomes = await asyncio.gather(*(fetch(reference) for reference in references), return_exceptions=True)
+    async def worker() -> None:
+        for index, reference in pending:
+            try:
+                outcomes[index] = await fetch(reference)
+            except (httpx.HTTPError, OfficialContentError, ValueError) as exc:
+                outcomes[index] = exc.with_traceback(None)
+
+    async with asyncio.TaskGroup() as group:
+        for _ in range(min(PAGE_FETCH_CONCURRENCY, len(references))):
+            group.create_task(worker())
     documents: list[Document] = []
     errors: list[Exception] = []
     for outcome in outcomes:
         if isinstance(outcome, Document):
             documents.append(outcome)
-        elif isinstance(outcome, (httpx.HTTPError, OfficialContentError, ValueError)):
-            errors.append(outcome)
         else:
-            raise outcome
+            assert isinstance(outcome, Exception)
+            errors.append(outcome)
     if not errors:
         return documents, ""
     notice = f"Partial official docs corpus for {source}: {len(errors)} of {len(references)} pages failed."
@@ -1154,21 +1187,50 @@ def _term_pattern(term: str) -> re.Pattern[str]:
     return re.compile(escaped)
 
 
+class _Posting(Mapping[int, tuple[int, ...]]):
+    """Append in document order, then scan sequentially for BM25F."""
+
+    __slots__ = ("ids", "frequencies")
+
+    def __init__(self) -> None:
+        self.ids: list[int] = []
+        self.frequencies: list[tuple[int, ...]] = []
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(self.ids)
+
+    def __getitem__(self, key: int) -> tuple[int, ...]:
+        index = bisect_left(self.ids, key)
+        if index == len(self.ids) or self.ids[index] != key:
+            raise KeyError(key)
+        return self.frequencies[index]
+
+    def pairs(self) -> Iterator[tuple[int, tuple[int, ...]]]:
+        return zip(self.ids, self.frequencies, strict=True)
+
+
 @dataclass(frozen=True)
 class CorpusSnapshot:
     documents: tuple[Document, ...]
     fields: tuple[tuple[str, ...], ...]
     field_lengths: tuple[tuple[int, ...], ...]
-    postings: dict[str, dict[int, tuple[int, ...]]]
+    postings: dict[str, _Posting]
     ascii_vocabulary: tuple[str, ...]
     notices: tuple[str, ...]
 
 
-def _build_corpus(documents: list[Document], *, notices: tuple[str, ...] = ()) -> CorpusSnapshot:
-    unique = _dedupe_documents(documents)
+def _build_corpus(
+    documents: list[Document], *, notices: tuple[str, ...] = (), previous: CorpusSnapshot | None = None,
+) -> CorpusSnapshot:
+    unique = tuple(_dedupe_documents(documents))
+    if previous is not None and previous.notices == notices and previous.documents == unique:
+        return previous
     fields: list[tuple[str, ...]] = []
     lengths: list[tuple[int, ...]] = []
-    postings: dict[str, dict[int, tuple[int, ...]]] = defaultdict(dict)
+    postings: dict[str, _Posting] = defaultdict(_Posting)
     # Most terms have identical field frequencies (e.g. once in the body).
     # Share immutable tuples within this build, never across cache lifetimes.
     frequencies: dict[tuple[int, ...], tuple[int, ...]] = {}
@@ -1182,10 +1244,12 @@ def _build_corpus(documents: list[Document], *, notices: tuple[str, ...] = ()) -
         counts = tuple(Counter(_tokens(part, for_index=True)) for part in parts)
         lengths.append(tuple(count.total() for count in counts))
         for term in set().union(*counts):
-            tf = tuple(count[term] for count in counts)
-            postings[term][doc_id] = frequencies.setdefault(tf, tf)
+            tf = (counts[0][term], counts[1][term], counts[2][term], counts[3][term])
+            posting = postings[term]
+            posting.ids.append(doc_id)
+            posting.frequencies.append(frequencies.setdefault(tf, tf))
     return CorpusSnapshot(
-        tuple(unique), tuple(fields), tuple(lengths), dict(postings),
+        unique, tuple(fields), tuple(lengths), dict(postings),
         tuple(sorted(term for term in postings if term.isascii())), notices,
     )
 
@@ -1194,7 +1258,8 @@ def _term_postings(
     corpus: CorpusSnapshot, term: str, eligible: set[int]
 ) -> dict[int, tuple[int, ...]]:
     if not term.isascii():
-        return {doc_id: tf for doc_id, tf in corpus.postings.get(term, {}).items() if doc_id in eligible}
+        exact = corpus.postings.get(term)
+        return {i: tf for i, tf in exact.pairs() if i in eligible} if exact else {}
 
     # Word-prefix matches keep "timeout" discoverable in "timeouts" while
     # excluding words such as "rapid" from searches for "api".
@@ -1202,12 +1267,13 @@ def _term_postings(
     posting: dict[int, tuple[int, ...]] = {}
     index = bisect_left(vocabulary, term)
     while index < len(vocabulary) and vocabulary[index].startswith(term):
-        for doc_id, counts in corpus.postings[vocabulary[index]].items():
+        for doc_id, counts in corpus.postings[vocabulary[index]].pairs():
             if doc_id not in eligible:
                 continue
             previous = posting.get(doc_id)
-            posting[doc_id] = counts if previous is None else tuple(
-                left + right for left, right in zip(previous, counts)
+            posting[doc_id] = counts if previous is None else (
+                previous[0] + counts[0], previous[1] + counts[1],
+                previous[2] + counts[2], previous[3] + counts[3],
             )
         index += 1
     return posting
@@ -1216,13 +1282,19 @@ def _term_postings(
 def _bm25f(
     frequencies: tuple[int, ...], lengths: tuple[int, ...], averages: tuple[float, ...]
 ) -> float:
-    weighted_frequency = sum(
-        weight * frequency / (1 - b + b * length / average)
-        for frequency, length, average, weight, b in zip(
-            frequencies, lengths, averages, _FIELD_WEIGHTS, _FIELD_LENGTH_NORMALIZATION
+    # Body-only matches dominate large postings. Avoid creating a generator
+    # for the three empty fields while preserving the same BM25F arithmetic.
+    if not (frequencies[0] or frequencies[1] or frequencies[2]):
+        b = _FIELD_LENGTH_NORMALIZATION[3]
+        weighted_frequency = _FIELD_WEIGHTS[3] * frequencies[3] / (1 - b + b * lengths[3] / averages[3])
+    else:
+        weighted_frequency = sum(
+            weight * frequency / (1 - b + b * length / average)
+            for frequency, length, average, weight, b in zip(
+                frequencies, lengths, averages, _FIELD_WEIGHTS, _FIELD_LENGTH_NORMALIZATION
+            )
+            if frequency
         )
-        if frequency
-    )
     k1 = 12.0
     return (k1 + 1) * weighted_frequency / (k1 + weighted_frequency)
 
@@ -1772,7 +1844,8 @@ def _without_markdown_suffix(url: str) -> str:
 
 
 def _normalize(value: str) -> str:
-    return re.sub(r"\s+", " ", value).casefold().strip()
+    normalized = re.sub(r"\s+", " ", value).casefold().strip()
+    return value if normalized == value else normalized
 
 
 def _make_snippet(
