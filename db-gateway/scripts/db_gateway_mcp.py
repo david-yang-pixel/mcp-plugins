@@ -46,7 +46,7 @@ def _gateway_query(args: dict[str, Any]) -> dict[str, Any]:
     }
     # Only forward optional args when given, so older gateways keep working.
     # Unknown arguments (e.g. the retired ticket_id) are dropped.
-    for key in ("offset", "limit", "format", "explain", "count_total", "max_cell_chars", "max_response_bytes"):
+    for key in ("offset", "limit", "format", "explain", "count_total", "max_cell_chars", "max_response_bytes", "max_age_ms"):
         if args.get(key) is not None:
             payload[key] = args[key]
     return _gateway_post("/query", payload)

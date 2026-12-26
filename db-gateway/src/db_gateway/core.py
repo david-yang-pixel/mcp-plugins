@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from db_gateway import pg_pool, schema_info
+from db_gateway import pg_pool, query_cache, schema_info
 from db_gateway.pg_pool import (
     pool_settings_from_config,
     run_metadata_queries,
@@ -30,6 +30,7 @@ from db_gateway.postgres import (
 )
 from db_gateway.sql_text import SqlLexError, referenced_tables, tokenize
 from db_gateway.teleport_cli import TshTimeout, classify_failure
+from db_gateway.teleport_session import SESSION
 from db_gateway.tsh_daemons import (
     TshDaemonError,
     TshDaemonTimeout,
@@ -347,6 +348,7 @@ async def execute_gateway_query(
     count_total: Any = False,
     max_cell_chars: Any = None,
     max_response_bytes: Any = None,
+    max_age_ms: Any = None,
 ) -> GatewayQueryResult:
     """Validate and execute one read-only query page through local DB proxy.
 
@@ -402,6 +404,9 @@ async def execute_gateway_query(
 
     max_rows = max(1, int(cfg.postgres.max_rows))
     try:
+        age_ms = _parse_int(max_age_ms, "max_age_ms", minimum=0) or 0
+        if age_ms > query_cache.MAX_AGE_MS:
+            raise ValueError(f"max_age_ms 不能超过 {query_cache.MAX_AGE_MS}")
         page_offset = _parse_int(offset, "offset", minimum=0) or 0
         page_limit = _parse_int(limit, "limit", minimum=1)
         cell_chars = _parse_int(max_cell_chars, "max_cell_chars", minimum=1) or _DEFAULT_CELL_CHARS
@@ -416,6 +421,8 @@ async def execute_gateway_query(
         page_limit = max_rows
 
     audit_extra: dict[str, Any] = {"offset": page_offset, "limit": page_limit, "format": fmt}
+    if age_ms:
+        audit_extra["max_age_ms"] = age_ms
     if explain_plan:
         audit_extra["explain"] = True
     count_budget = 0.0
@@ -447,11 +454,40 @@ async def execute_gateway_query(
     db_name = getattr(cfg.postgres, _DB_KEY_TO_ATTR[database])
     db_port, prepare_error = await _prepare_database(cfg, database, deadline)
     if prepare_error:
+        query_cache.PAGES.clear()
         code, text = prepare_error
         timing = elapsed_timing()
         await audit_log(log_path=audit_file, deadline=deadline, database=database, sql=sql, status=code, error=text,
                   timing_ms=timing, **audit_extra)
         return fail(code, text, timing_ms=timing)
+
+    async def success(page: GatewayQueryResult) -> GatewayQueryResult:
+        await audit_log(
+            log_path=audit_file, deadline=deadline, database=database, sql=sql,
+            status="OK", row_count=page.row_count, elapsed_ms=page.elapsed_ms,
+            total_rows=page.total_rows, has_more=page.has_more, timing_ms=page.timing_ms, **audit_extra,
+        )
+        logger.info(
+            "db_gateway_query", database=database, explain=explain_plan, row_count=page.row_count,
+            total_rows=page.total_rows, offset=page_offset, limit=page_limit, format=fmt,
+            has_more=page.has_more, timing_ms=page.timing_ms,
+        )
+        return page
+
+    # Keep the default live, including pagination, plans and exact counts. Only
+    # opt-in requests can populate this cache. Authentication, validation and
+    # tunnel readiness have already run even when the result is reusable.
+    cache = query_cache.PAGES
+    cache_key = None
+    if (age_ms or cache.pages) and not (page_offset or want_count or explain_plan or warnings):
+        cache_key = cache.key(cfg, database, db_port, sql, fmt, page_limit, cell_chars, byte_budget)
+        if cache_key is not None:
+            hit = cache.get(cache_key, age_ms)
+            if hit is not None:
+                data, age = hit
+                data.update(elapsed_ms=0, timing_ms={**elapsed_timing(), "cache_hit": 1, "cache_age_ms": age})
+                if _json_bytes(data) <= byte_budget:
+                    return await success(GatewayQueryResult(**data))
 
     error_status = ""
     error_code = ""
@@ -486,6 +522,8 @@ async def execute_gateway_query(
     except Exception as e:
         error_status, error_code, error_text = "ERROR", "QUERY_ERROR", str(e)
     if error_code:
+        if error_code in ("TELEPORT_EXPIRED", "QUERY_ERROR"):
+            cache.clear()
         timing = elapsed_timing()
         await audit_log(
             log_path=audit_file,
@@ -530,6 +568,8 @@ async def execute_gateway_query(
         columns, data_rows = result.columns, result.rows
 
     timing = dict(result.timing_ms)
+    if age_ms:
+        timing["cache_hit"] = 0
     timing.update(elapsed_timing())
     page = GatewayQueryResult(
         success=True, elapsed_ms=result.elapsed_ms, truncated=has_more, format=fmt,
@@ -545,17 +585,11 @@ async def execute_gateway_query(
                         status=code, error=error, **audit_extra)
         return fail(code, error)
 
-    await audit_log(
-        log_path=audit_file, deadline=deadline, database=database, sql=sql,
-        status="OK", row_count=page.row_count, elapsed_ms=result.elapsed_ms,
-        total_rows=total_rows, has_more=page.has_more, timing_ms=timing, **audit_extra,
-    )
-    logger.info(
-        "db_gateway_query", database=database, explain=explain_plan, row_count=page.row_count,
-        total_rows=total_rows, offset=page_offset, limit=page_limit, format=fmt,
-        has_more=page.has_more, timing_ms=timing,
-    )
-    return page
+    if age_ms and cache_key is not None and not page.has_more and not page.warnings:
+        # An authorization change or tunnel restart while SQL ran invalidates its result.
+        if cache.key(cfg, database, db_port, sql, fmt, page_limit, cell_chars, byte_budget) == cache_key:
+            cache.put(cache_key, result.query_started_at, age_ms, page.to_json())
+    return await success(page)
 
 
 async def _run_psql_controlled(
@@ -591,7 +625,15 @@ async def _run_psql_controlled(
         "format": format,
         "deadline": deadline,
     }
+    if not singleflight_enabled:
+        return await _run_psql_with_limiter(**run_kwargs)
+
+    # A caller on a renewed session must never populate its cache from an
+    # in-flight query started under the previous session or tunnel.
     singleflight_key = (
+        id(cfg),
+        getattr(SESSION.current(), "generation", None),
+        tunnel_daemon(database_key).starts if tunnel_spec(cfg, database_key) else None,
         database_key,
         cfg.postgres.host,
         db_port,
@@ -606,9 +648,6 @@ async def _run_psql_controlled(
         explain,
         format,
     )
-    if not singleflight_enabled:
-        return await _run_psql_with_limiter(**run_kwargs)
-
     async with _QUERY_STATE_LOCK:
         task = _INFLIGHT_QUERIES.get(singleflight_key)
         if task is None:
@@ -643,11 +682,13 @@ async def _run_psql_with_limiter(
         limiter = await _query_limiter(database_key, db_port, max_concurrent)
         async with limiter:
             queue_wait_ms = round((time.perf_counter() - wait_started) * 1000, 1)
+            query_started_at = time.monotonic()
             result = await _run_psql_with_retries(
                 cfg=cfg, db_name=db_name, db_port=db_port, sql=sql, offset=offset, limit=limit,
                 count_timeout=count_timeout, describe=describe, explain=explain,
                 database_key=database_key, format=format, deadline=deadline,
             )
+    result.query_started_at = query_started_at
     if isinstance(result.timing_ms, dict):
         result.timing_ms["queue_wait_ms"] = queue_wait_ms
     return result

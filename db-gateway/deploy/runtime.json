@@ -66,6 +66,7 @@
       "singleflight_enabled": true,
       "count_timeout_seconds": 5,
       "driver": "pool",
+      "pool_prewarm_prod": true,
       "pool_max_idle_seconds": 240,
       "pool_retry_delay_seconds": 1.5
     },

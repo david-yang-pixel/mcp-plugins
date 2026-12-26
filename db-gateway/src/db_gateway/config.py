@@ -50,6 +50,8 @@ class PostgresConfig(BaseModel):
     # pool：进程内 psycopg 连接池，复用连接（见 pg_pool.py）。
     driver: Literal["psql", "pool"] = "psql"
     pool_min_size: int = 1
+    # 自管 prod 隧道可在会话就绪后预热一条连接，其他数据库仍按需连接。
+    pool_prewarm_prod: bool = False
     # 空闲连接回收时间；需短于 Teleport/网络对空闲连接的掐断时间。
     pool_max_idle_seconds: float = 240
     pool_max_lifetime_seconds: float = 1800

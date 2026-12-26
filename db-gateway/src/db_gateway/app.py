@@ -153,6 +153,7 @@ async def handle_query(request: web.Request) -> web.Response:
         count_total=body.get("count_total"),
         max_cell_chars=body.get("max_cell_chars"),
         max_response_bytes=body.get("max_response_bytes"),
+        max_age_ms=body.get("max_age_ms"),
     )
     status = 200 if result.success else 400
     if result.code == "TELEPORT_EXPIRED":
@@ -305,6 +306,8 @@ async def _stop_maintenance(app: web.Application) -> None:
 
 async def _close_pg_pools(_app: web.Application) -> None:
     from db_gateway.pg_pool import MANAGER
+    from db_gateway.query_cache import PAGES
+    PAGES.clear()
 
     await MANAGER.close_all()
 

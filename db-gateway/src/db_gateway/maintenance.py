@@ -88,11 +88,54 @@ class Maintenance:
         self._last_renewal = -math.inf
         self._failures = 0
         self._last_alert: dict[str, float] = {}
+        self._prewarm_task: asyncio.Task[None] | None = None
 
     # --- lifecycle ------------------------------------------------------------------
 
     async def run(self) -> None:
-        await asyncio.gather(self.run_keepalive(), self.run_session())
+        try:
+            await asyncio.gather(self.run_keepalive(), self.run_session())
+        finally:
+            if self._prewarm_task is not None:
+                self._prewarm_task.cancel()
+                await asyncio.gather(self._prewarm_task, return_exceptions=True)
+
+    def _maybe_prewarm(self) -> None:
+        # Once per startup, including when a manual login made the session usable.
+        pg = getattr(self.cfg, "postgres", None)
+        if self._prewarm_task is not None or getattr(pg, "pool_prewarm_prod", False) is not True:
+            return
+        snap = self.session.current()
+        if snap is not None and snap.usable() and not self.session.blocked:
+            self._prewarm_task = asyncio.create_task(self._prewarm_prod())
+
+    async def _prewarm_prod(self) -> None:
+        """Open one connection through the same tunnel and opening task as foreground queries."""
+        from db_gateway.core import _prepare_database
+        from db_gateway.pg_pool import PoolKey, pool_settings_from_config
+        from db_gateway.tsh_daemons import tunnel_spec
+
+        try:
+            pg = self.cfg.postgres
+            if pg.driver != "pool" or pg.pool_min_size != 1:
+                return
+            spec = tunnel_spec(self.cfg, "prod")
+            if spec is None:
+                return
+            key = PoolKey(pg.host, spec.port, pg.user, spec.db_name)
+            if self.manager.has_started(key):
+                return
+            # Never trigger an on-demand login if the session expires while waiting for the tunnel.
+            tp = self.cfg.teleport.model_copy(update={"auto_renew": False})
+            port, error = await _prepare_database(self.cfg.model_copy(update={"teleport": tp}), "prod")
+            if error or port != key.port:
+                logger.warning("pg_pool_prewarm_failed", code=error[0] if error else "unexpected_port")
+                return
+            if not self.manager.has_started(key):
+                await self.manager.pool_for(key, password=pg.password, settings=pool_settings_from_config(self.cfg))
+                logger.info("pg_pool_prewarmed", database=key.database, port=key.port)
+        except Exception as exc:
+            logger.warning("pg_pool_prewarm_failed", code=type(exc).__name__)
 
     async def run_keepalive(self) -> None:
         while True:
@@ -126,6 +169,7 @@ class Maintenance:
                 delay, backoff = backoff, min(backoff * 2, _MAX_BACKOFF_SECONDS)
             else:
                 self._failures = 0
+                self._maybe_prewarm()
                 if delay is not None:
                     backoff = self.retry_seconds
                 else:            # stopped: wait for a manual login
@@ -157,6 +201,7 @@ class Maintenance:
 
     async def tick(self, now: Optional[float] = None) -> None:
         """Keepalive pass when due."""
+        self._maybe_prewarm()
         now = time.monotonic() if now is None else now
         if self.keepalive_seconds > 0 and now - self._last_keepalive >= self.keepalive_seconds:
             self._last_keepalive = now

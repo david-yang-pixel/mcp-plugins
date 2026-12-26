@@ -81,6 +81,15 @@ TOOL_SCHEMA: dict[str, Any] = {
                 "type": "integer", "minimum": 4096, "maximum": 1048576, "default": 524288,
                 "description": "UTF-8 byte budget for the tool payload. Rows are returned whole.",
             },
+            "max_age_ms": {
+                "type": "integer", "minimum": 0, "maximum": 60000, "default": 0,
+                "description": (
+                    "Opt in to reuse a complete small result from the same query and session. "
+                    "Default 0 always reads live. Use only if stale values are acceptable, never "
+                    "for current status, time-dependent queries, or before taking action. "
+                    "timing_ms.cache_hit and cache_age_ms report reuse."
+                ),
+            },
             "count_total": {
                 "type": "boolean",
                 "default": False,

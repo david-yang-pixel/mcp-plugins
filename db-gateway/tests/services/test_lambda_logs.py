@@ -1,5 +1,6 @@
 """plugin_lambda_logs: CloudWatch logs of SaaS plugin Lambdas through `tsh proxy aws` + botocore."""
 import asyncio
+import json
 import time
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -309,10 +310,12 @@ async def test_limit_above_max_is_clamped_with_warning(cfg, logs):
 
 
 async def test_audit_has_no_log_content(cfg, logs):
-    logs.push(page([{**EV, "message": "SECRET-PAYLOAD"}]))
-    await execute_plugin_lambda_logs(cfg=cfg, function_name="f", since_minutes=5)
+    logs.push(page([{**EV, "message": "trace-id SECRET-PAYLOAD"}]))
+    await execute_plugin_lambda_logs(cfg=cfg, function_name="f", since_minutes=5, request_id="trace-id")
     text = (Path(cfg.db_gateway.audit_log_dir) / "db_gateway_audit.log").read_text()
     assert '"tool": "plugin_lambda_logs"' in text and "SECRET-PAYLOAD" not in text
+    record = json.loads(text)
+    assert record["pages_scanned"] == 1 and record["local_filter"] is True and "trace-id" not in text
 
 
 async def test_daemon_timeout_with_session_is_tsh_timeout(cfg, logs):
@@ -363,3 +366,58 @@ async def test_byte_limit_resumes_within_cloudwatch_page_and_filters_events(cfg,
     assert [e["event_id"] for e in second["events"]] == ["second"]
     assert second["complete"] and second["next_token"] is None and second["events"][0]["message"] == text
     assert logs.calls[0] == logs.calls[1]
+
+
+def _serve_events(logs, messages):
+    """Honor the actual raw page limit and offset, including cursor replays."""
+    events = [{**EV, "eventId": str(i), "message": msg} for i, msg in enumerate(messages)]
+
+    def fetch(**params):
+        logs.calls.append(params)
+        start = int(params.get("nextToken", 0))
+        end = start + params["limit"]
+        return page(events[start:end], str(end) if end < len(events) else None)
+
+    logs.filter_log_events = fetch
+
+
+async def test_sparse_local_filter_scans_larger_pages_only_after_rejections(cfg, logs):
+    _serve_events(logs, ["trace abc" if i % 100 == 99 else "other" for i in range(500)])
+    result = await execute_plugin_lambda_logs(
+        cfg=cfg, function_name="f", since_minutes=5, limit=5, request_id="abc",
+        filter_pattern='"trace"', log_stream_names=["s"],
+    )
+    assert result["complete"] and result["pages_scanned"] == len(logs.calls) <= 4
+    assert [e["event_id"] for e in result["events"]] == ["99", "199", "299", "399", "499"]
+    assert logs.calls[0]["limit"] == 5
+    assert all(5 < call["limit"] <= 256 for call in logs.calls[1:])
+    assert all(call["filterPattern"] == '"trace"' and call["logStreamNames"] == ["s"] for call in logs.calls)
+
+
+async def test_dense_local_matches_need_no_extra_scan_or_replay(cfg, logs):
+    _serve_events(logs, ["abc"] * 20)
+    result = await execute_plugin_lambda_logs(
+        cfg=cfg, function_name="f", since_minutes=5, limit=1, request_id="abc",
+    )
+    assert result["next_token"] == "1" and result["event_count"] == 1
+    assert [call["limit"] for call in logs.calls] == [1]
+
+
+async def test_filtered_page_replay_preserves_order_with_changed_limits(cfg, logs):
+    cfg.teleport_tools.lambda_logs.max_limit = 10
+    report = "REPORT RequestId: r"
+    _serve_events(logs, [report, report, "a", report, "b", "c", "d", report, "e", "f", "g", report, "h"])
+    args = dict(cfg=cfg, function_name="f", start_time=1795775460000, end_time=1795775520000,
+                exclude_report_lines=True)
+    token = None
+    found = []
+    for size in (2, 1, 5):
+        result = await execute_plugin_lambda_logs(**args, limit=size, next_token=token)
+        assert result["event_count"] == size
+        found.extend(e["message"] for e in result["events"])
+        token = result["next_token"]
+    assert result["complete"] and token is None
+    assert found == list("abcdefgh")
+    assert logs.calls[0]["limit"] == 2
+    assert logs.calls[1]["limit"] == 10
+    assert logs.calls[1] == logs.calls[2] == logs.calls[3]

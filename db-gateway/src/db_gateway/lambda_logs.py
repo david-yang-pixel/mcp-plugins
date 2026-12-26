@@ -39,6 +39,7 @@ TOOL_NAME = "plugin_lambda_logs"
 FUNCTION_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MIN_TIMESTAMP_MS = 10**11          # smaller numbers are almost certainly seconds
 CLOUDWATCH_MAX_PAGE = 10000
+_FILTER_SCAN_CAP = 256
 _RESPONSE_BYTES = 512 * 1024
 _CURSOR_PREFIX = "db-gateway-v1."
 _BEIJING = ZoneInfo("Asia/Shanghai")
@@ -148,6 +149,17 @@ def _event(raw: dict[str, Any]) -> dict[str, Any]:
         "event_id": raw.get("eventId"),
         "message": raw.get("message"),
     }
+
+
+def _next_page_limit(remaining: int, scanned: int, kept: int, maximum: int) -> int:
+    # A small result quota can degenerate into one AWS round trip per event
+    # when request_id or exclude_report_lines rejects most of a raw page.
+    # Estimate the next scan from this page only, not from previous queries.
+    limit = min(remaining, CLOUDWATCH_MAX_PAGE)
+    if scanned <= kept:
+        return limit
+    estimate = (remaining * scanned + kept - 1) // kept if kept else _FILTER_SCAN_CAP
+    return max(limit, min(estimate, _FILTER_SCAN_CAP, maximum))
 
 
 def _encode_cursor(token: str | None, consumed: int, limit: int) -> str:
@@ -393,6 +405,9 @@ async def execute_plugin_lambda_logs(
             continuation = next_token
             pages = 0
             complete = False
+            # The first request stays small. Replaying an interrupted page
+            # must use exactly the original AWS limit even if the caller's changed.
+            scan_limit = replay_limit or min(page_limit, CLOUDWATCH_MAX_PAGE)
             while True:
                 if time.monotonic() >= deadline:
                     if pages == 0:
@@ -408,7 +423,7 @@ async def execute_plugin_lambda_logs(
                     params["filterPattern"] = filter_pattern
                 if log_stream_names:
                     params["logStreamNames"] = list(log_stream_names)
-                params["limit"] = replay_limit or min(page_limit - len(events), CLOUDWATCH_MAX_PAGE)
+                params["limit"] = scan_limit
                 if token:
                     params["nextToken"] = token
                 data, error, timed_out = await _fetch_page(cfg, params, deadline)
@@ -425,15 +440,19 @@ async def execute_plugin_lambda_logs(
                     break
                 pages += 1
                 raw_events = data.get("events") or []
+                before = len(events)
                 for i in range(skip, len(raw_events)):
-                    event = _event(raw_events[i])
-                    message = str(event["message"] or "")
+                    raw = raw_events[i]
+                    message = str(raw.get("message") or "")
                     if request_id and request_id not in message:
                         continue
                     if exclude_report_lines and _REPORT_LINE.match(message):
                         continue
+                    if len(events) >= page_limit:
+                        break
+                    event = _event(raw)
                     size = _json_bytes(event) + 2
-                    if len(events) >= page_limit or (events and event_bytes + size > _RESPONSE_BYTES):
+                    if events and event_bytes + size > _RESPONSE_BYTES:
                         break
                     events.append(event)
                     event_bytes += size
@@ -444,7 +463,6 @@ async def execute_plugin_lambda_logs(
                     warnings.append("达到响应字节预算或 limit，已在事件边界截断；用 next_token 继续")
                     break
                 token = continuation = data.get("nextToken") or None
-                skip, replay_limit = 0, None
                 if token is None:
                     complete = True
                     break
@@ -454,6 +472,10 @@ async def execute_plugin_lambda_logs(
                 if time.monotonic() - started >= budget * PAGING_BUDGET_FRACTION:
                     warnings.append("时间预算用完，用 next_token 继续")
                     break
+                scan_limit = _next_page_limit(
+                    page_limit - len(events), len(raw_events) - skip, len(events) - before, lc.max_limit,
+                )
+                skip = 0
         except TshDaemonTimeout as e:
             return await fail("TSH_TIMEOUT", f"AWS 代理没有在时间预算内就绪，稍后重试：{str(e)[:400]}")
         except TshDaemonError as e:
@@ -507,7 +529,7 @@ async def execute_plugin_lambda_logs(
     payload["elapsed_ms"] = elapsed()
     await audit_log(log_path=_audit_path(cfg), deadline=deadline, database="", sql="", status="OK",
               row_count=len(events), elapsed_ms=payload["elapsed_ms"], tool=TOOL_NAME,
-              complete=complete, **audit)
+              complete=complete, pages_scanned=pages, local_filter=bool(request_id or exclude_report_lines), **audit)
     logger.info("plugin_lambda_logs", function_name=function_name, events=len(events),
                 complete=complete, pages=pages)
     return payload
