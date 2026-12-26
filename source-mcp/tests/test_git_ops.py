@@ -99,7 +99,7 @@ def test_search_cache_evicts_least_recent_results_by_entries_and_bytes(monkeypat
     monkeypatch.setattr(git_ops, "_SEARCH_CACHE_SIZES", {})
     monkeypatch.setattr(git_ops, "_SEARCH_CACHE_SIZE", 0)
     monkeypatch.setattr(git_ops, "_SEARCH_CACHE_ENTRIES", 2)
-    value = (0, "result", "fixed", None)
+    value = git_ops._index_grep("result", "fixed", None)
     for name in ("first", "second"):
         git_ops._remember_search((name,), value)
     git_ops._SEARCH_CACHE.move_to_end(("first",))
@@ -107,7 +107,7 @@ def test_search_cache_evicts_least_recent_results_by_entries_and_bytes(monkeypat
     assert list(git_ops._SEARCH_CACHE) == [("first",), ("third",)]
 
     monkeypatch.setattr(git_ops, "_SEARCH_CACHE_BYTES", git_ops._SEARCH_CACHE_SIZE)
-    git_ops._remember_search(("new",), (0, "longer result", "fixed", None))
+    git_ops._remember_search(("new",), git_ops._index_grep("longer result", "fixed", None))
     assert list(git_ops._SEARCH_CACHE) == [("new",)]
     assert git_ops._SEARCH_CACHE_SIZE <= git_ops._SEARCH_CACHE_BYTES
 
@@ -404,3 +404,52 @@ def test_git_env_can_disable_lazy_blob_fetch(monkeypatch):
     env = git_ops._git_env(settings, allow_lazy_fetch=False)
 
     assert env["GIT_NO_LAZY_FETCH"] == "1"
+
+
+def test_grep_index_preserves_paths_and_excludes_partial_rows():
+    tree = "a" * 40
+    first = f"{tree}:a:b\nfile\0" + "12\0命中\n"
+    last = f"{tree}:other\0" + "13\0" + "a" * 800
+    output = first + "--\n" + last
+    result = git_ops._index_grep(output, "fixed", None)
+    assert not result.truncated and result.file_count == 2
+    assert git_ops._grep_record(output, result.offsets[0], tree) == ("a:b\nfile", 12, "命中")
+    record = git_ops._grep_record(output, result.offsets[1], tree)
+    assert git_ops._match_entry(*record, 0, {})["text_truncated"]
+    for partial in (last, last[:15], last[:last.index("\0") + 2]):
+        result = git_ops._index_grep(first + partial + git_ops._TRUNCATION_MARKER, "fixed", None)
+        assert result.truncated and len(result.offsets) == result.file_count == 1
+
+
+def test_same_commit_and_glob_share_grep_but_paginate_independently(monkeypatch, tmp_path):
+    settings = Settings(_env_file=None)
+    tree = "b" * 40
+    calls = 0
+
+    async def ensure(*args):
+        return tmp_path
+
+    async def resolve(*args, **kwargs):
+        return {"commit": tree}
+
+    async def grep(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.02)
+        return 0, "".join(f"{tree}:api/f\0{n}\0hit {n}\n" for n in range(1, 21)), ""
+
+    monkeypatch.setattr(git_ops, "ensure_repo", ensure)
+    monkeypatch.setattr(git_ops, "_resolve_ref", resolve)
+    monkeypatch.setattr(git_ops, "run_git", grep)
+
+    async def exercise():
+        return await asyncio.gather(*(
+            git_ops.search_source(repo="sample", ref="HEAD", pattern="hit", glob="api/**",
+                                  offset=i, limit=1, settings=settings, include_matches=True)
+            for i in range(12)
+        ))
+
+    pages = anyio.run(exercise)
+    assert calls == 1
+    assert [p["matches"][0]["line"] for p in pages] == list(range(1, 13))
+    assert all(p["total_matches"] == 20 and p["files_with_matches"] == 1 for p in pages)

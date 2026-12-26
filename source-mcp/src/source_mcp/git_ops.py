@@ -10,12 +10,13 @@ import signal
 import sys
 import time
 import weakref
+from array import array
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from .errors import SourceError
 from .settings import Settings
@@ -781,7 +782,7 @@ async def search_source(
 
     key = (path, tree, effective_pattern, glob, mode, ignore_case)
 
-    async def cached_search() -> tuple[int, str, str, Optional[str]]:
+    async def cached_search() -> _SearchResult:
         cached = _SEARCH_CACHE.get(key)
         if cached is not None:
             _SEARCH_CACHE.move_to_end(key)
@@ -799,32 +800,46 @@ async def search_source(
             if _is_grep_pattern_error(err) or _is_pcre_unavailable(err):
                 raise SourceError("BAD_PATTERN", f"{effective_mode} pattern rejected: {err.strip()}")
             raise SourceError("GIT_GREP_FAILED", err.strip())
-        result = (code, out, effective_mode, fallback)
+        result = _index_grep(out if code == 0 else "", effective_mode, fallback)
         _remember_search(key, result)
         return result
 
-    if _is_broad_glob(glob) and key not in _SEARCH_CACHE:
-        async with _full_repo_search_semaphore(settings):
-            code, out, effective_mode, fallback = await cached_search()
-    else:
-        code, out, effective_mode, fallback = await cached_search()
+    # Resolve the commit before sharing work. An exact-key lock also covers
+    # narrow globs, which intentionally bypass the full-repo semaphore.
+    lock_key = (asyncio.get_running_loop(), key)
+    lock = _SEARCH_LOCKS.setdefault(lock_key, asyncio.Lock())
+    async with lock:
+        if _is_broad_glob(glob) and key not in _SEARCH_CACHE:
+            async with _full_repo_search_semaphore(settings):
+                result = await cached_search()
+        else:
+            result = await cached_search()
 
-    records, output_truncated = ([], False) if code == 1 else _parse_grep_z(out, tree)
-    total = len(records)
-    page = records[offset:offset + limit]
+    effective_mode, fallback = result.mode, result.fallback
+    output_truncated = result.truncated
+    total = len(result.offsets)
+    # Git emits matching lines in file/line order. At most 'context' extra
+    # matches on either side can overlap the displayed context.
+    start = max(0, offset - context)
+    window = [
+        _grep_record(result.output, pos, tree)
+        for pos in result.offsets[start:offset + limit + context]
+    ]
+    page = window[offset - start:offset - start + limit]
     context_lines: dict[str, dict[int, str]] = {}
-    if context and page:
-        page_files = list(dict.fromkeys(record[0] for record in page))
-        ctx_code, ctx_out, _ = await grep(effective_mode, grep_context=context, paths=page_files)
-        if ctx_code == 0:
-            for file, line, text in _parse_grep_z(ctx_out, tree)[0]:
-                context_lines.setdefault(file, {})[line] = text
-    files = {file for file, _, _ in records}
     match_lines: dict[str, set[int]] = {}
-    visible_files = {file for file, _, _ in page}
-    for file, line, _ in (records if context else page):
-        if file in visible_files:
-            match_lines.setdefault(file, set()).add(line)
+    for file, line, _ in window:
+        match_lines.setdefault(file, set()).add(line)
+    if context and page:
+        wanted: dict[str, set[int]] = {}
+        for file, line, _ in page:
+            wanted.setdefault(file, set()).update(range(line - context, line + context + 1))
+        ctx_code, ctx_out, _ = await grep(effective_mode, grep_context=context, paths=list(wanted))
+        if ctx_code == 0:
+            for pos in _grep_offsets(ctx_out):
+                file, line, text = _grep_record(ctx_out, pos, tree)
+                if file in wanted and line in wanted[file]:
+                    context_lines.setdefault(file, {})[line] = text
 
     matches = [
         _match_entry(file, line, text, context, context_lines.get(file, {}))
@@ -832,7 +847,7 @@ async def search_source(
     ]
     returned_end = offset + len(page)
     has_more = returned_end < total or output_truncated
-    if code == 1:
+    if not total and not output_truncated:
         output = (
             f"no matches for {effective_pattern!r} (mode={effective_mode}, "
             f"{'case-insensitive' if ignore_case else 'case-sensitive'})"
@@ -852,7 +867,7 @@ async def search_source(
         "matched": total > 0,
         "total_matches": total,
         "total_exact": not output_truncated,
-        "files_with_matches": len(files),
+        "files_with_matches": result.file_count,
         "offset": offset,
         "limit": limit,
         "returned": len(page),
@@ -872,12 +887,22 @@ async def search_source(
     return data
 
 
-_SEARCH_CACHE: OrderedDict[tuple, tuple[int, str, str, Optional[str]]] = OrderedDict()
+class _SearchResult(NamedTuple):
+    output: str
+    offsets: array
+    file_count: int
+    truncated: bool
+    mode: str
+    fallback: str | None
+
+
+_SEARCH_LOCKS: weakref.WeakValueDictionary[tuple, asyncio.Lock] = weakref.WeakValueDictionary()
+_SEARCH_CACHE: OrderedDict[tuple, _SearchResult] = OrderedDict()
 _SEARCH_CACHE_SIZES: dict[tuple, int] = {}
 _SEARCH_CACHE_SIZE = 0
 
 
-def _remember_search(key: tuple, result: tuple[int, str, str, Optional[str]]) -> None:
+def _remember_search(key: tuple, result: _SearchResult) -> None:
     global _SEARCH_CACHE_SIZE
     size = sum(sys.getsizeof(item) for item in (*key, *result, key, result))
     if size > _SEARCH_CACHE_BYTES:
@@ -901,38 +926,44 @@ def _is_broad_glob(glob: Optional[str]) -> bool:
     return root in ("", ".") or any(char in root for char in "*?[\\")
 
 
-def _parse_grep_z(out: str, tree: str) -> tuple[list[tuple[str, int, str]], bool]:
-    """Parse `git grep -n -z <tree>` output into (file, line, text) records."""
+# Match at the current offset only. Paths can contain colons and newlines.
+_GREP_ROW = re.compile(r"[^\0]+\0[0-9]+\0[^\n]*(?:\n|\Z)")
+
+
+def _grep_offsets(out: str) -> Iterator[int]:
     truncated = out.endswith(_TRUNCATION_MARKER)
-    if truncated:
-        out = out[: -len(_TRUNCATION_MARKER)]
-    prefix = f"{tree}:"
-    records: list[tuple[str, int, str]] = []
+    end = len(out) - len(_TRUNCATION_MARKER) if truncated else len(out)
     pos = 0
-    size = len(out)
-    while pos < size:
+    while pos < end:
         if out.startswith("--\n", pos):
             pos += 3
             continue
-        path_end = out.find("\0", pos)
-        line_end = out.find("\0", path_end + 1) if path_end >= 0 else -1
-        if path_end < 0 or line_end < 0:
+        row = _GREP_ROW.match(out, pos, end)
+        if row is None or (truncated and row.end() == end and out[end - 1] != "\n"):
             break
-        text_end = out.find("\n", line_end + 1)
-        if text_end < 0:
-            if truncated:
-                break  # the final record was cut by the output cap
-            text_end = size
-        name = out[pos:path_end]
-        number = out[path_end + 1:line_end]
-        text = out[line_end + 1:text_end]
-        pos = text_end + 1
-        if name.startswith(prefix):
-            name = name[len(prefix):]
-        if not number.isdigit():
-            continue
-        records.append((name, int(number), text))
-    return records, truncated
+        yield pos
+        pos = row.end()
+
+
+def _index_grep(out: str, mode: str, fallback: str | None) -> _SearchResult:
+    # Store four bytes per hit instead of retaining a Python record per line.
+    offsets = array("I")
+    files = set()
+    for pos in _grep_offsets(out):
+        offsets.append(pos)
+        files.add(out[pos:out.index("\0", pos)])
+    return _SearchResult(out, offsets, len(files), out.endswith(_TRUNCATION_MARKER), mode, fallback)
+
+
+def _grep_record(out: str, pos: int, tree: str) -> tuple[str, int, str]:
+    path_end = out.index("\0", pos)
+    line_end = out.index("\0", path_end + 1)
+    text_end = out.find("\n", line_end + 1)
+    if text_end < 0:
+        text_end = len(out)
+    # One extra character preserves the public text_truncated flag.
+    text = out[line_end + 1:min(text_end, line_end + 2 + _MAX_MATCH_TEXT)]
+    return out[pos:path_end].removeprefix(f"{tree}:"), int(out[path_end + 1:line_end]), text
 
 
 def _clip_text(text: str) -> tuple[str, bool]:
