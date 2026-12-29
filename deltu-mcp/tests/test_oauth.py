@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import html
 import json
 import os
 import re
@@ -33,13 +34,20 @@ assert Path.home() == config
 file = config / 'account'
 if 'login' in sys.argv:
     assert '--headless' in sys.argv and not file.exists()
+    account = (config.parents[1]/'next').read_text()
     print('  ABCD-1234\\n  https://example.test/device', file=sys.stderr, flush=True)
     time.sleep(0.12)
-    file.write_text((config.parents[1]/'next').read_text())
+    if account.startswith('{'):
+        print('  APP-5678\\n  https://example.test/connect', file=sys.stderr, flush=True)
+        time.sleep(0.12)
+    file.write_text(account)
     exit(0)
 if not file.exists():
     exit(3)
 name = file.read_text()
+if name.startswith('{'):
+    print(name)
+    exit(0)
 if 'self' in sys.argv and '--yes' not in sys.argv:
     print(json.dumps(dict(preview=True, picks=['daily'], week='2026-01-05', note=name)))
     exit(2)
@@ -117,10 +125,16 @@ def authorize(c, app, scope="deltu:read deltu:write", resource=ISSUER + "/mcp", 
 
 
 def approve(c, settings, app, who, scope="deltu:read deltu:write", deny=False, codes=None, redirect=CALLBACK):
-    (settings.data_dir / "next").write_text(who)
+    profile = isinstance(who, dict)
+    (settings.data_dir / "next").write_text(json.dumps(who) if profile else who)
     url, verifier = authorize(c, app, scope, redirect=redirect)
     r = c.get(url)
     assert r.status_code == 200, r.text
+    if profile:
+        visible = re.sub(r"<[^>]+>", "", r.text.split("<body>")[1])
+        assert who["name"] not in visible
+        if "id" in who:
+            assert html.escape(str(who["id"])) not in visible
     form = {k: re.search(f'name="{k}" value="([^"]+)"', r.text)[1] for k in ["request", "csrf"]}
     endpoint = ISSUER + "/login/start"
     assert c.post(endpoint, data={**form, "action": "start"}).status_code == 303
@@ -137,9 +151,16 @@ def approve(c, settings, app, who, scope="deltu:read deltu:write", deny=False, c
         time.sleep(0.03)
     if deny:
         assert r.status_code == 403, r.text
-        return
+        assert "location" not in r.headers
+        assert c.get(url).status_code == 404
+        assert c.post(endpoint, data={**form, "action": "approve"}).status_code == 404
+        return r
     assert r.status_code == 303, r.text
-    assert who in c.get(url).text
+    if profile:
+        anonymous = c.get(url, headers={"Cookie": ""})
+        assert anonymous.status_code == 403
+        assert who["name"] not in anonymous.text and str(who["id"]) not in anonymous.text
+    assert (who["name"] if profile else who) in c.get(url).text
     done = c.post(endpoint, data={**form, "action": "approve"})
     assert done.status_code == 303, done.text
     assert done.headers["location"].split("?")[0] == redirect
@@ -222,6 +243,46 @@ def test_read_only_and_allowlist(client, settings):
     )
     settings.allowed_emails.clear()
     assert rpc(client, access).status_code == 401
+
+
+@pytest.mark.parametrize("user_id", ["staff-17", "00017", 17, 2**53 - 1])
+def test_exact_id_without_email(client, settings, user_id):
+    settings.allowed_ids = [str(user_id)]
+    profile = {"name": "private-name", "id": user_id}
+    token = tokens(client, settings, register(client), profile)["access_token"]
+    assert str(call(client, token, "whoami")["id"]) == str(user_id)
+
+
+def test_denied_identity_is_private_and_discarded(client, settings):
+    profile = {"name": "private-name", "id": "u<17>&", "extra": "synthetic-private"}
+    codes = []
+    r = approve(client, settings, register(client), profile, deny=True, codes=codes)
+    assert codes == ["ABCD-1234", "APP-5678"]
+    assert html.escape(profile["id"]) in r.text and profile["id"] not in r.text
+    assert "未返回" in r.text and "邮箱" in r.text
+    for value in [profile["name"], *settings.allowed_ids, *settings.allowed_emails]:
+        assert value not in r.text
+    assert not list(settings.sessions_dir.iterdir())
+
+
+def test_string_id_is_not_an_integer(client, settings):
+    settings.allowed_ids = ["17"]
+    profile = {"name": "private-name", "id": "00017"}
+    assert "00017" in approve(client, settings, register(client), profile, deny=True).text
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [{}, {"id": True}, {"id": 2**53}, {"id": 1.5}, {"id": "bad id"}, {"id": "bad,id"}],
+)
+def test_invalid_id_rejected_even_with_allowed_email(client, settings, identity):
+    profile = {"name": "private-name", "email": "alice@example.org", **identity}
+    r = approve(client, settings, register(client), profile, deny=True)
+    body = r.text.split("<body>")[1]
+    assert "<code" not in body and profile["name"] not in body and profile["email"] not in body
+    if identity:
+        assert str(identity["id"]) not in body
+    assert not list(settings.sessions_dir.iterdir())
 
 
 def test_binding_and_pkce(client, settings):
