@@ -14,7 +14,7 @@ from mcp.server.auth.provider import construct_redirect_uri
 from mcp.server.mcpserver.exceptions import ToolError
 from starlette.responses import HTMLResponse, RedirectResponse
 
-from .cli import CLI
+from .cli import CLI, account_id
 from .oauth import Provider
 from .service import Service
 from .store import digest
@@ -35,6 +35,7 @@ def page(title, body="", *, status=200, refresh=False):
 body{{margin:8vh auto;padding:0 1.5rem;max-width:32rem;font:16px/1.65 system-ui;color:#132d39}}
 header{{color:#167364;font-weight:650}}h1{{font-size:1.55rem}}p{{overflow-wrap:anywhere}}
 code{{display:block;font:bold 1.8rem monospace;letter-spacing:.1em;margin:1rem 0}}
+code.account{{font:1rem monospace;letter-spacing:normal;overflow-wrap:anywhere;user-select:all}}
 button,a{{display:inline-block;background:#106558;color:white;font:inherit;border:0;
 border-radius:.45rem;padding:.5rem 1rem;text-decoration:none;cursor:pointer}}
 </style></head><body><header>Deltu MCP</header><h1>{title}</h1>{body}</body></html>""",
@@ -148,11 +149,23 @@ class Login:
                 me = await pending["service"].read("whoami")
             except ToolError:
                 return page("暂时无法确认身份，请刷新重试", status=503)
-            user_id = me.get("id")
-            email = (me.get("email") or "").strip().lower()
-            if not isinstance(user_id, str) or not self.settings.allows(user_id, email):
+            user_id = account_id(me)
+            if user_id is None:
                 await self.discard(rid)
-                return page("当前账号不在允许列表中", status=403)
+                return page(
+                    "无法确认 Deltu 账号", "<p>Deltu 未返回可用的用户 ID，请联系管理员。</p>", status=403
+                )
+            email = me["email"].strip().lower() if isinstance(me.get("email"), str) else ""
+            if not self.settings.allows(user_id, email):
+                await self.discard(rid)
+                reason = "邮箱与用户 ID 均未匹配。" if email else "Deltu 未返回邮箱，用户 ID 未匹配。"
+                return page(
+                    "当前账号不在允许列表中",
+                    f"<p>{reason}如需开通，请将下方的 Deltu 用户 ID 发给管理员。</p>"
+                    f'<code class="account">{html.escape(user_id)}</code>'
+                    "<p>请勿发送验证码或令牌。开通后，请回到客户端重新连接。</p>",
+                    status=403,
+                )
             pending["identity"] = {
                 "user_id": user_id,
                 "email": email,

@@ -39,6 +39,21 @@ class SignedOut(ToolError):
     pass
 
 
+def account_id(me) -> str | None:
+    """Use the same exact ID for the allowlist, stored grants and later CLI checks."""
+    value = me.get("id") if isinstance(me, dict) else None
+    # The Node CLI parses JSON numbers as JavaScript Numbers. Reject rounded IDs
+    # and booleans rather than binding a grant to a different account.
+    if type(value) is int and abs(value) < 2**53:
+        return str(value)
+    if not isinstance(value, str) or not value or not value.isprintable():
+        return None
+    # Commas and whitespace delimit separate entries in MCP_ALLOWED_USER_IDS.
+    if "," in value or any(ch.isspace() for ch in value):
+        return None
+    return value
+
+
 class CLI:
     def __init__(self, prefix, timeout=90, *, config_dir=None, on_signed_out=None, expected_id=None):
         self.config_dir = config_dir
@@ -108,7 +123,7 @@ class CLI:
             raise ToolError(uncertain if submit else "Deltu CLI 返回了无效 JSON。") from None
         if code != (2 if preview else 0) or (preview and data.get("preview") is not True):
             raise ToolError("Deltu CLI 返回了意外的退出码或预览。")
-        if args[0] == "whoami" and self.expected_id is not None and data.get("id") != self.expected_id:
+        if args[0] == "whoami" and self.expected_id is not None and account_id(data) != self.expected_id:
             if self.on_signed_out:
                 self.on_signed_out()
             raise SignedOut("登录身份与授权不一致，请重新连接。")
